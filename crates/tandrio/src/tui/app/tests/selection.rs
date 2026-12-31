@@ -192,7 +192,9 @@ async fn copying_wrapped_edit_paths_preserves_spaces_and_directory_separators() 
         let y = (body.y..body.bottom())
             .find(|&row| visual_buffer_row(&v, row).contains("docs/reports/"))
             .unwrap();
-        let x = body.x + "Allow Edit to ".len() as u16;
+        let x = (body.x..body.right())
+            .find(|&x| v.test_backend().buffer()[(x, y)].symbol() == "d")
+            .unwrap();
         let end = (body.x + n as u16 + 2 - body.width, y + 2);
         assert_eq!(v.test_backend().buffer()[end].symbol(), "Z");
         assert!(card_has(&v, "␠"));
@@ -324,13 +326,21 @@ async fn permission_gap_stops_before_actions_and_single_character_is_copyable() 
     let mut v = TuiView::headless_for_test(80, 24);
     let c = MemoryClipboard::new();
     v.set_clipboard(c.clone());
-    v.set_permission_ask(Some(("bash", "echo alpha")));
+    let mut card =
+        super::baselines::approval_layout::command_card("echo alpha", Some("echo alpha"));
+    card.summary = "echo alpha".into();
+    v.set_permission_card(Some(&card));
     v.draw().unwrap();
     for (i, (from, to, dy, expected)) in [(0, 6, 1, "echo alpha"), (12, 9, 0, "a")]
         .into_iter()
         .enumerate()
     {
         let body = v.geometry.card_layout.as_ref().unwrap().body;
+        assert_eq!(body.bottom(), body.y + 1);
+        assert_eq!(
+            body.bottom() + 1,
+            v.geometry.card_layout.as_ref().unwrap().footer.y
+        );
         let y = body.y;
         let x = body.x + 2;
         assert_eq!(cell_symbol(&v, x, y), "e");

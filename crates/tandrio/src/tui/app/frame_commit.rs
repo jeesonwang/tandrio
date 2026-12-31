@@ -11,6 +11,7 @@ pub(super) struct FrameCommit {
     pub(super) cue_visible: bool,
     pub(super) cue_button: Rect,
     pub(super) card_layout: Option<CardLayout>,
+    pub(super) approval_layout: Option<super::approval_layout::ApprovalLayout>,
     pub(super) approval_entry: Option<super::permission_navigation::ApprovalEntry>,
     pub(super) offset: usize,
     pub(super) page: u16,
@@ -80,6 +81,7 @@ impl TuiView {
         self.geometry.queue_selection = None;
         self.note_confirmation_frame(false, false);
         self.invalidate_permission_input();
+        self.approval_layout = None;
         self.permission_frame_drawn = false;
         self.queue_interrupt = None;
         self.overlays.modal_chrome.resume_delete_target = None;
@@ -101,6 +103,7 @@ impl TuiView {
             cue_visible,
             cue_button,
             card_layout,
+            approval_layout,
             approval_entry,
             offset,
             page,
@@ -225,6 +228,7 @@ impl TuiView {
         } else {
             Rect::default()
         };
+        self.approval_layout = approval_layout;
         self.commit_approval_navigation(approval_entry);
         self.geometry.card_layout = card_layout;
         self.permission_frame_drawn = self.permission.is_some();

@@ -59,6 +59,7 @@ impl TuiView {
         let size = size.inspect_err(|_| {
             self.painted_slash = None;
             self.invalidate_approval_entry();
+            self.approval_layout = None;
         })?;
         let mut area = Rect::new(0, 0, size.width, size.height);
         let mut retried = false;
@@ -277,6 +278,7 @@ impl TuiView {
         // the old wrapped line count nor the previous frame's cue allocation.
         let cue_active = self.allocate_follow_cue(&mut pass);
         let FramePass {
+            mut approval,
             mut screen,
             toast_wrap,
             status_line,
@@ -401,16 +403,22 @@ impl TuiView {
         };
         let permission_selection_highlights = permission_overlay::selection_highlights(self);
 
-        let permission_hint = self
-            .permission
-            .as_ref()
-            .and_then(|_| permission_overlay::unavailable_hint(self));
-        let mut card = self.prepare_card(
+        let permission_hint = approval.as_ref().and_then(|plan| {
+            if self.permission.as_ref().is_some_and(|s| s.edit_preview)
+                && !self.has_diff_viewport(screen.transcript.height)
+            {
+                Some("Resize")
+            } else {
+                permission_overlay::layout_hint(self, &plan.layout, &plan.body.action)
+            }
+        });
+        let card = self.prepare_card(
             &screen,
             screen.card.width.saturating_sub(2) as usize,
             slash.as_ref(),
             &slash_entries,
             mention_open,
+            approval.as_ref(),
             permission_hint.is_some(),
         );
 
@@ -481,12 +489,13 @@ impl TuiView {
         );
         let mut approval_entry = None;
         let mut approval_title = String::new();
-        if let (Some(state), Some(layout)) = (&self.permission, card.layout.as_ref()) {
-            if state.source_agent_id.is_some() || subagent_active {
-                card.header_lines =
-                    vec![self.approval_tool_line(state, layout.header.width as usize)];
+        if let (Some(state), Some(plan), Some(layout)) =
+            (&self.permission, approval.as_mut(), card.layout.as_ref())
+        {
+            if permission_hint.is_some() {
+                plan.title = self.approval_heading(layout, permission_hint);
             }
-            let title = self.approval_heading(layout, permission_hint);
+            plan.finish_selection(&card.permission_footer_rows);
             // F6 belongs to the reviewed request even when only the safety hints fit.
             let target = self
                 .approval_target()
@@ -496,7 +505,7 @@ impl TuiView {
                 .map(ToString::to_string)
                 .unwrap_or_default();
             let chrome = super::permission_navigation::approval_chrome(
-                &title,
+                &plan.title,
                 layout.header,
                 &hint,
                 action_area,
@@ -1244,6 +1253,7 @@ impl TuiView {
             cue_visible,
             cue_button,
             card_layout,
+            approval_layout: approval.filter(|plan| !plan.layout.outer.is_empty()),
             approval_entry,
             offset,
             page,
@@ -1470,24 +1480,8 @@ impl TuiView {
         if state.edit_preview && !self.has_diff_viewport(pass.screen.transcript.height) {
             return None;
         }
-        let perm_inner = permission_content_width(pass.screen.card.width as usize);
-        let footer_owners = state.footer_row_owners(self.theme, perm_inner);
-        let layout_selected = if state.guidance_active {
-            1
-        } else {
-            state.selected
-        };
-        Some((
-            layout_permission_card(
-                pass.screen.card,
-                pass.request.permission_body_lines,
-                &footer_owners,
-                state.body_scroll,
-                layout_selected,
-                !state.guidance_active,
-            ),
-            pass.permission_action,
-        ))
+        let plan = pass.approval?;
+        Some((plan.layout, plan.body.action))
     }
 
     fn transcript_offsets(&self, page: usize) -> (usize, usize) {
@@ -1541,7 +1535,16 @@ impl TuiView {
         // same pass is used for painting, hit testing and approval validation.
         let preview_rows =
             |screen: &ScreenLayout| screen.card.y.saturating_sub(screen.transcript.y);
-        if preview_rows(&pass.screen) < EDIT_PREVIEW_ROWS
+        // Keep the rows recovered by the combined heading and inline status
+        // available to the diff at the existing split-screen breakpoint.
+        let recovered = pass.approval.as_ref().map_or(0, |plan| {
+            u16::from(plan.tool_line.is_none())
+                + u16::from(plan.body.rows.first().is_some_and(|row| {
+                    row.part == permission_overlay::ApprovalPart::Path && !row.omit.is_empty()
+                }))
+        });
+        let preview_budget = EDIT_PREVIEW_ROWS + recovered;
+        if preview_rows(&pass.screen) < preview_budget
             && (pass.screen.rail.width > 0 || pass.screen.todo_list.height > 0)
         {
             pass = self.allocate_frame(&measure, measure.footer_width, 0, 0);
@@ -1558,6 +1561,7 @@ impl TuiView {
         {
             if let Some(compact) = compact_edit_review(&pass.request) {
                 pass.screen = compact;
+                pass.approval = self.plan_approval(pass.screen.card);
             }
         }
         pass
@@ -1636,17 +1640,7 @@ impl TuiView {
         } else {
             1
         };
-        let (permission_body_lines, permission_action) = self
-            .permission
-            .as_ref()
-            .map(|state| {
-                permission_overlay::body_metrics(
-                    self.theme,
-                    state,
-                    permission_content_width(column_width),
-                )
-            })
-            .unwrap_or_default();
+        let permission_metrics = self.measure_approval(permission_content_width(column_width));
         let estimated = self.layout_composer(column_width.saturating_sub(2), 6, measure.ghost);
         // Preserve the transcript height across agents. Only the child's header
         // may pair an activity and elapsed time with the child's stop shortcut.
@@ -1692,11 +1686,11 @@ impl TuiView {
             .filter(|_| measure.expand_toast && self.height >= 10)
             .map(|toast| toast.wrap_error(column_width))
             .unwrap_or_default();
-        let request = LayoutRequest {
+        let mut request = LayoutRequest {
             width: self.width.max(1),
             height: self.height,
             permission: self.permission.is_some(),
-            permission_body_lines,
+            permission_metrics,
             permission_footer_lines,
             reserve_permission_body: self
                 .permission
@@ -1741,14 +1735,29 @@ impl TuiView {
             input_content_rows: estimated.lines.len() as u16,
             rail_cols,
         };
-        let screen = self.allocate_status_and_queue(&request);
+        let mut screen = self.allocate_status_and_queue(&request);
+        let mut approval = self.plan_approval(screen.card);
+        if let Some(plan) = &mut approval {
+            let final_metrics = plan.metrics();
+            if final_metrics.body_lines < permission_metrics.body_lines {
+                // A smaller minimum can restore the rail. Only reuse the trial
+                // rows when their column width still matches the final card.
+                request.permission_metrics = final_metrics;
+                screen = self.allocate_status_and_queue(&request);
+                if screen.card.width != plan.layout.outer.width {
+                    approval = self.plan_approval(screen.card);
+                } else if screen.card != plan.layout.outer {
+                    plan.reflow(screen.card, self);
+                }
+            }
+        }
         FramePass {
             screen,
             toast_wrap,
             request,
             status_line,
             rail_frame: None,
-            permission_action,
+            approval,
             column_width,
             rail_budget_height: 0,
             rail_layout_suppressed: false,
@@ -1769,7 +1778,7 @@ struct FrameMeasure<'a> {
 
 struct FramePass {
     toast_wrap: Vec<String>,
-    permission_action: std::ops::Range<usize>,
+    approval: Option<super::approval_layout::ApprovalLayout>,
     screen: ScreenLayout,
     request: LayoutRequest,
     status_line: Option<Line<'static>>,

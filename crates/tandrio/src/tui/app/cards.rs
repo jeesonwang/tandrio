@@ -12,6 +12,7 @@ fn require_action_label(layout: &mut CardLayout, width: usize, label: &str) {
 }
 
 impl TuiView {
+    #[allow(clippy::too_many_arguments)] // Approval and completion data belong to separate cards.
     pub(super) fn prepare_card(
         &mut self,
         screen: &ScreenLayout,
@@ -19,6 +20,7 @@ impl TuiView {
         slash: Option<&SlashLayout>,
         slash_entries: &[SlashEntryView],
         mention_open: bool,
+        approval: Option<&super::approval_layout::ApprovalLayout>,
         content_unavailable: bool,
     ) -> CardPresentation {
         let colors = self.theme.colors();
@@ -52,37 +54,21 @@ impl TuiView {
         let mut body_cursor_pos = None;
         let mut search_query = None;
         let mut card_scrollbar = None;
-        if let Some(state) = self.permission.as_ref().filter(|_| screen.card.height > 0) {
-            let perm_inner = permission_content_width(screen.card.width as usize);
-            card_header_lines = vec![state.header_tool_line()];
-            card_body_lines = permission_overlay::body_rows(self.theme, state, perm_inner);
-            card_permission_footer_rows =
-                state.footer_rows(self.theme, perm_inner, content_unavailable);
-            let footer_owners: Vec<usize> = card_permission_footer_rows
-                .iter()
-                .map(|row| row.option_index)
-                .collect();
-            let layout_selected = if state.guidance_active {
-                1
-            } else {
-                state.selected
-            };
-            card_selected = Some(state.selected);
-            let layout = layout_permission_card(
-                screen.card,
-                card_body_lines.len(),
-                &footer_owners,
-                state.body_scroll,
-                layout_selected,
-                !state.guidance_active,
+        if let (Some(state), Some(plan)) = (
+            self.permission.as_mut(),
+            approval.filter(|_| screen.card.height > 0),
+        ) {
+            card_header_lines.extend(plan.tool_line.iter().cloned());
+            card_body_lines = plan.body.rows.iter().map(|r| r.line.clone()).collect();
+            card_permission_footer_rows = state.footer_rows(
+                self.theme,
+                plan.layout.footer.width as usize,
+                content_unavailable,
             );
-            if let Some(state) = self.permission.as_mut() {
-                let vis = layout.body.height as usize;
-                let max = card_body_lines.len().saturating_sub(vis);
-                state.body_scroll = state.body_scroll.min(max);
-            }
+            card_selected = Some(state.selected);
+            state.body_scroll = plan.layout.visible_body.start;
             card_is_permission = true;
-            card_layout = Some(layout);
+            card_layout = Some(plan.layout.clone());
         } else if let Some(state) = self.question.as_ref().filter(|_| screen.card.height > 0) {
             let max_header_rows = screen.card.height.saturating_sub(4).min(4) as usize;
             let (header_lines, question_in_body) =

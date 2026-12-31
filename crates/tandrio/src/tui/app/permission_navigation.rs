@@ -237,6 +237,7 @@ impl TuiView {
 
     pub(crate) fn clear_approval_navigation(&mut self) {
         // Both the captured gesture and double-click window belong to this request.
+        self.approval_layout = None;
         self.approval_navigation = ApprovalNavigation::default();
     }
 
@@ -306,6 +307,7 @@ impl TuiView {
         self.cancel_pointer_capture();
         self.permission_text_selection = None;
         self.pointer_position = None;
+        self.approval_layout = None;
         self.geometry.card_layout = None;
         self.permission_frame_drawn = false;
         let at_root = self.active_subagent_view().is_none();

@@ -1,7 +1,7 @@
 01|  ╭─────────────────────────────────────────────────╮
-02|  │ Permission required                             │
-03|  │ Run                                             │
-04|  │ Untrusted workspace. Approval applies only to   │
+02|  │ Run · Permission required                       │
+03|  │ $ printf approval-probe                         │
+04|  │ Untrusted workspace · Once only                 │
 05|  │ (●) 1. Allow once                               │
 06|  │ (○) 2. Deny                                     │
 07|  │ (○) 3. Deny and tell it what to do differently  │

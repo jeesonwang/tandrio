@@ -5,11 +5,11 @@
 05|  │ $ printf approval-probe
 06|
 07|
-08|  ╭──────────────────────────────────────────────────────────────────────────╮
-09|  │ Permission required                                                      │
-10|  │ Run                                                                      │
-11|  │ Check output                                                             │
-12|  │ $ printf approval-probe                                                  │
+08|
+09|  ╭──────────────────────────────────────────────────────────────────────────╮
+10|  │ Run · Permission required                                                │
+11|  │ $ printf approval-probe                                                  │
+12|  │ Check output                                                             │
 13|  │                                                                          │
 14|  │ (●) 1. Allow once                                                        │
 15|  │ (○) 2. Allow for this session                                            │

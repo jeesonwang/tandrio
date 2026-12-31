@@ -5,12 +5,12 @@
 05|  │
 06|  │ 1 - old_value
 07|  │ 1 + new_value
-08|  ╭──────────────────────────────────────────────────────────────────────────╮
-09|  │ Permission required                                                      │
-10|  │ Edit                                                                     │
-11|  │ Untrusted workspace. Approval applies only to this action.               │
-12|  │ Allow Edit to src/main.rs?                                               │
-13|  │ Waiting for approval — changes have not been applied.                    │
+08|
+09|
+10|  ╭──────────────────────────────────────────────────────────────────────────╮
+11|  │ Edit · Permission required                                               │
+12|  │ src/main.rs  ·  Not applied                                              │
+13|  │ Untrusted workspace · Once only                                          │
 14|  │                                                                          │
 15|  │ (●) 1. Allow once                                                        │
 16|  │ (○) 2. Deny                                                              │

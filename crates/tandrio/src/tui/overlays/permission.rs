@@ -1,3 +1,8 @@
+mod content;
+pub(crate) use content::{
+    approval_content, may_omit_scope, ApprovalContent, ApprovalPart, ApprovalRow,
+};
+
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -8,7 +13,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::overlay_blocks_modified_char;
 use crate::config::ThemePreference;
-use crate::tui::app::{compose_style_with_theme, truncate_cols, TuiView};
+use crate::tui::app::{compose_style_with_theme, TuiView};
 use crate::tui::card::{
     permission_digit_index, truncate_width, wrap_card_lines, PermissionCardState, PermissionChoice,
     PermissionFocus, PERMISSION_DOUBLE_CLICK_MS,
@@ -215,16 +220,17 @@ pub(crate) fn handle_key(
     }
     match key.code {
         // Page through the inline edit and path, then continue in the transcript.
-        KeyCode::PageUp if state.edit_preview && state.body_scroll == 0 => {
+        KeyCode::PageUp if state.edit_preview && !state.expanded && state.body_scroll == 0 => {
             let step = view.transcript_page_step();
             scroll_preview_or_body(view, -step);
             None
         }
         KeyCode::PageDown
             if state.edit_preview
+                && !state.expanded
                 && view
-                    .permission_layout()
-                    .is_some_and(|(layout, path)| layout.visible_body.end >= path.end) =>
+                    .painted_approval_body_len()
+                    .is_some_and(|len| state.body_scroll.saturating_add(page(view)) >= len) =>
         {
             let step = view.transcript_page_step();
             scroll_preview_or_body(view, step);
@@ -286,6 +292,14 @@ pub(crate) fn unavailable_hint(view: &TuiView) -> Option<&'static str> {
     let Some((layout, action)) = view.permission_layout() else {
         return Some("Resize");
     };
+    layout_hint(view, &layout, &action)
+}
+
+pub(crate) fn layout_hint(
+    view: &TuiView,
+    layout: &crate::tui::card::CardLayout,
+    action: &std::ops::Range<usize>,
+) -> Option<&'static str> {
     if action.is_empty()
         && view
             .permission
@@ -376,89 +390,7 @@ pub(crate) fn update_text_selection(view: &mut TuiView, column: u16, row: u16) {
 }
 
 pub(crate) fn selectable_lines(view: &TuiView) -> Option<(Rect, Vec<Option<SelectableLine>>)> {
-    let state = view.permission.as_ref()?;
-    let layout = view.geometry.card_layout.as_ref()?;
-    if layout.outer.width == 0 || layout.outer.height == 0 {
-        return None;
-    }
-    let area = layout.outer;
-    let mut lines = vec![None; area.height as usize];
-    let mut insert = |rect: Rect, row: usize, text: String, joiner: SelectionJoiner| {
-        let y = rect.y.saturating_add(row as u16);
-        let Some(index) = y.checked_sub(area.y).map(usize::from) else {
-            return;
-        };
-        if index >= lines.len() {
-            return;
-        }
-        lines[index] = Some(SelectableLine {
-            text: if state.edit_preview && rect == layout.body {
-                text
-            } else {
-                text.trim_end().to_string()
-            },
-            display_start: rect.x.saturating_sub(area.x) as usize,
-            joiner,
-        });
-    };
-
-    if layout.header.height > 0 {
-        insert(
-            layout.header,
-            0,
-            truncate_cols(
-                &view.approval_heading(layout, unavailable_hint(view)),
-                layout.header.width as usize,
-            ),
-            SelectionJoiner::Newline,
-        );
-    }
-    if layout.header.height > 1 {
-        insert(
-            layout.header,
-            1,
-            view.approval_tool_line(state, layout.header.width as usize),
-            SelectionJoiner::Newline,
-        );
-    }
-
-    let body_lines = body_rows_with_joiners(view.theme, state, layout.body.width as usize).rows;
-    for row in 0..layout.body.height as usize {
-        let text = body_lines
-            .get(layout.visible_body.start.saturating_add(row))
-            .map(|(line, _)| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .unwrap_or_default();
-        let joiner = body_lines
-            .get(layout.visible_body.start.saturating_add(row))
-            .map(|(_, joiner)| *joiner)
-            .unwrap_or(SelectionJoiner::Newline);
-        insert(layout.body, row, text, joiner);
-    }
-
-    let footer_rows = state.footer_rows(
-        view.theme,
-        layout.footer.width as usize,
-        unavailable_hint(view).is_some(),
-    );
-    for (row, entry) in layout
-        .visible_footer
-        .clone()
-        .filter_map(|idx| footer_rows.get(idx))
-        .enumerate()
-    {
-        insert(
-            layout.footer,
-            row,
-            entry.text.clone(),
-            SelectionJoiner::Newline,
-        );
-    }
-    Some((area, lines))
+    view.painted_approval_lines()
 }
 
 pub(crate) fn guidance_cursor_col(state: &PermissionCardState, width: usize) -> Option<u16> {
@@ -607,33 +539,26 @@ pub(crate) fn handle_release(
 pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
     view.permission_text_selection = None;
     view.invalidate_permission_input();
-    let fallback_inner = view.content_cols().saturating_sub(3);
+    let visible = page(view);
+    let delta = view.approval_scroll_step(delta);
+    let Some(mut body_len) = view.painted_approval_body_len() else {
+        return;
+    };
     let Some(state) = view.permission.as_mut() else {
         return;
     };
-    let visible = view
-        .geometry
-        .card_layout
-        .as_ref()
-        .map(|layout| layout.body.height as usize)
-        .unwrap_or(1)
-        .max(1);
-    let inner = view
-        .geometry
-        .card_layout
-        .as_ref()
-        .map(|layout| layout.body.width as usize)
-        .unwrap_or(fallback_inner);
-    let body = body_rows_with_joiners(view.theme, state, inner);
-    let mut body_len = body.rows.len();
-    // Paging a clipped command must reveal the rest even when the card
-    // also has a classifier explanation. Keep short explanations collapsed.
     if !state.edit_preview
         && !state.expanded
-        && (state.classifier_reason.is_none() || body.command_truncated)
+        && (state.plain_ask || !state.uses_approval_layout())
+        && state.classifier_reason.is_none()
     {
         state.expanded = true;
-        let expanded_len = body_rows_with_joiners(view.theme, state, inner).rows.len();
+        let width = view
+            .geometry
+            .card_layout
+            .as_ref()
+            .map_or(0, |layout| layout.body.width as usize);
+        let expanded_len = approval_content(view.theme, state, width, true).rows.len();
         if body_len < expanded_len {
             state.body_scroll = 0;
             return;
@@ -670,29 +595,17 @@ pub(crate) fn selection_highlights(view: &TuiView) -> Option<(Rect, RowCellRange
     Some((state.area, highlights))
 }
 
+#[cfg(test)]
 pub(crate) fn body_rows(
     theme: ThemePreference,
     state: &PermissionCardState,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let mut body = body_rows_with_joiners(theme, state, width);
-    if state.edit_preview {
-        // A space at either edge is indistinguishable from padding. Mark it
-        // only for painting so hit testing and copying retain the real path.
-        for index in body.edit_scope.chain(body.action) {
-            if let Some(span) = body.rows[index].0.spans.first_mut() {
-                let text = span.content.as_ref();
-                if text.starts_with(' ') || text.ends_with(' ') {
-                    let leading = text.len() - text.trim_start_matches(' ').len();
-                    let inner = text.trim_matches(' ');
-                    let trailing = text.len() - leading - inner.len();
-                    span.content =
-                        format!("{}{}{}", "␠".repeat(leading), inner, "␠".repeat(trailing)).into();
-                }
-            }
-        }
-    }
-    body.rows.into_iter().map(|(line, _)| line).collect()
+    approval_content(theme, state, width, true)
+        .rows
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
 }
 
 fn page(view: &TuiView) -> usize {
@@ -749,11 +662,7 @@ fn expand_hint(theme: ThemePreference, width: usize) -> Vec<(Line<'static>, Sele
 }
 
 fn child_agent_scope(state: &PermissionCardState) -> Option<&str> {
-    state
-        .source_agent_path
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| state.source_agent_id.as_deref().filter(|s| !s.is_empty()))
+    state.approval_source()
 }
 
 fn scope_rows(
@@ -855,16 +764,6 @@ struct PermissionBody {
     rows: Vec<(Line<'static>, SelectionJoiner)>,
     action: std::ops::Range<usize>,
     edit_scope: std::ops::Range<usize>,
-    command_truncated: bool,
-}
-
-pub(crate) fn body_metrics(
-    theme: ThemePreference,
-    state: &PermissionCardState,
-    width: usize,
-) -> (usize, std::ops::Range<usize>) {
-    let body = body_rows_with_joiners(theme, state, width);
-    (body.rows.len(), body.action)
 }
 
 /// Locate the first value in the serialized MCP preview. A long preview may
@@ -994,7 +893,7 @@ fn mcp_body_rows(
             .map(|line| (Line::styled(line, style), SelectionJoiner::Newline)),
     );
     let action = value_row.map_or(0..0, |i| start + i..start + i + 1);
-    if state.can_allow_session {
+    if state.can_allow_session && state.requirement.allows_reusable() {
         if let Some(label) = state.grant_label.as_deref() {
             if state.expanded
                 || child_agent_scope(state).is_some()
@@ -1036,7 +935,7 @@ fn review_summary(reason: &str) -> &str {
             "The full request could not be reviewed."
         }
         "workspace is not trusted; once-only confirmation required" => {
-            "Untrusted workspace. Approval applies only to this action."
+            "Untrusted workspace · Once only"
         }
         "Auto already declined this action. Review this retry." => {
             "Auto declined this action before. Review the retry."
@@ -1188,11 +1087,7 @@ fn tool_rows(
         })
 }
 
-fn body_rows_with_joiners(
-    theme: ThemePreference,
-    state: &PermissionCardState,
-    width: usize,
-) -> PermissionBody {
+fn other_body(theme: ThemePreference, state: &PermissionCardState, width: usize) -> PermissionBody {
     if width == 0 {
         return PermissionBody::default();
     }
@@ -1222,6 +1117,7 @@ fn body_rows_with_joiners(
     } else {
         let scope = state.grant_label.as_deref().filter(|label| {
             state.can_allow_session
+                && state.requirement.allows_reusable()
                 && (child_agent_scope(state).is_some()
                     || state.expanded
                     || !non_mcp_scope_clearly_shown(state, label, false, width))
@@ -1255,7 +1151,6 @@ fn body_rows_with_joiners(
             rows: prefix_rows,
             action,
             edit_scope,
-            command_truncated: false,
         };
     };
     let description_rows =
@@ -1288,7 +1183,7 @@ fn body_rows_with_joiners(
     }
     prefix_rows.extend(detail_rows.into_iter().take(detail_keep));
     let action = start..prefix_rows.len();
-    if state.can_allow_session {
+    if state.can_allow_session && state.requirement.allows_reusable() {
         if let Some(label) = state.grant_label.as_deref() {
             if child_agent_scope(state).is_some()
                 || state.expanded
@@ -1304,7 +1199,6 @@ fn body_rows_with_joiners(
     PermissionBody {
         rows: prefix_rows,
         action,
-        command_truncated: truncated && state.command.is_some(),
         ..Default::default()
     }
 }

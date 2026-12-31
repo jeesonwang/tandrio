@@ -1,4 +1,5 @@
 mod activity_rail;
+mod approval_layout;
 mod cards;
 mod chrome;
 mod clipboard_state;
@@ -432,6 +433,7 @@ pub struct TuiView {
     suspended_queue_edit: Option<SuspendedQueueEdit>,
     pub(crate) permission: Option<PermissionCardState>,
     pub(crate) permission_frame_drawn: bool,
+    approval_layout: Option<approval_layout::ApprovalLayout>,
     approval_navigation: permission_navigation::ApprovalNavigation,
     child_reading: HashMap<String, subagent_transcript::ChildReading>,
     pub(crate) question: Option<question_overlay::QuestionCardState>,
@@ -705,6 +707,7 @@ impl TuiView {
             suspended_queue_edit: None,
             permission: None,
             permission_frame_drawn: false,
+            approval_layout: None,
             approval_navigation: Default::default(),
             child_reading: HashMap::new(),
             question: None,

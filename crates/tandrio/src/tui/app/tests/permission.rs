@@ -1006,7 +1006,7 @@ fn permission_edit_preview_is_visible_above_compact_card() {
     let layout = v.geometry.card_layout.as_ref().unwrap();
     let preview_y = find_row(&v, "new_value").expect("pending diff visible");
     assert!(preview_y < layout.outer.y);
-    assert!(buffer_has(&v, "Allow Edit to src/main.rs?"));
+    assert!(buffer_has(&v, "src/main.rs  ·  Not applied"));
     assert!(!buffer_has(&v, "+++ src/main.rs"));
     let text = buffer_row(&v, preview_y);
     let x = UnicodeWidthStr::width(&text[..text.find("new_value").unwrap()]) as u16;
@@ -1024,12 +1024,13 @@ fn permission_edit_preview_is_visible_above_compact_card() {
     let mut v = TuiView::headless_for_test(100, 30);
     v.set_permission_preview("edit_file", &preview);
     v.draw().unwrap();
-    assert!(!buffer_has(&v, "old_value"));
+    assert!(card_has(&v, "old_value"));
+    assert!(find_row_in(&v, v.geometry.transcript_area, "old_value").is_none());
     for _ in 0..10 {
         v.handle_crossterm(key_code(KeyCode::PageUp));
     }
     v.draw().unwrap();
-    assert!(buffer_has(&v, "old_value"));
+    assert!(find_row_in(&v, v.geometry.transcript_area, "old_value").is_some());
     assert!(
         !v.follow,
         "Edit permission must allow inspecting scrollback"
@@ -1223,6 +1224,16 @@ fn permission_edit_preview_jk_scroll_transcript_not_options() {
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
     assert_eq!(v.scroll, scroll_after_j);
+    v.draw().unwrap();
+    for _ in 0..64 {
+        if card_has(&v, "long_diff_59") {
+            break;
+        }
+        assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        v.draw().unwrap();
+        assert_eq!(v.scroll, scroll_after_j);
+    }
+    assert!(card_has(&v, "long_diff_59"));
     assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
     assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
     assert_eq!(
@@ -1476,8 +1487,10 @@ fn approval_boundary_accepts_shortcuts_when_only_diagnostics_fit() {
             terminal_id: None,
             task_id: None,
         }));
-        preview.classifier_reason =
-            Some("structured approval classifier request failed (endpoint-123/model)".into());
+        preview.classifier_reason = Some(format!(
+            "structured approval classifier request failed (endpoint-123/model)\n{}",
+            "Additional warning.\n".repeat(12)
+        ));
         v.set_permission_preview("bash", &preview);
         v.draw().unwrap();
         if expand {
@@ -1486,7 +1499,15 @@ fn approval_boundary_accepts_shortcuts_when_only_diagnostics_fit() {
         }
         let layout = v.geometry.card_layout.as_ref().unwrap();
         assert!(layout.body.height > 0);
-        assert!(!buffer_has(&v, "git status"), "{}", v.test_backend());
+        assert!(card_has(&v, "$ git status --short"), "{}", v.test_backend());
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        assert!(
+            card_has(&v, "Additional warning.") && !card_has(&v, "git status"),
+            "{}",
+            v.test_backend()
+        );
+        let layout = v.geometry.card_layout.as_ref().unwrap();
         let hit = layout.row_hits[0].1;
         assert!(buffer_has(&v, "(●) 1. Allow once"));
         assert_eq!(v.handle_crossterm(mouse_down(hit.x, hit.y)), None);
@@ -1503,10 +1524,10 @@ fn approval_boundary_accepts_shortcuts_when_only_diagnostics_fit() {
             );
         }
         let queued = Instant::now();
-        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.handle_crossterm(key_code(KeyCode::PageUp));
         assert_eq!(v.handle_crossterm(key_enter()), None);
         v.draw().unwrap();
-        assert!(buffer_has(&v, "git status"), "{}", v.test_backend());
+        assert!(card_has(&v, "git status"), "{}", v.test_backend());
         assert!(!buffer_has(&v, "PgDn review"));
         for event in [key_enter(), key('y'), key('1')] {
             assert_eq!(v.handle_crossterm_at(event, queued), None);
@@ -3649,7 +3670,7 @@ async fn permission_scope_clarity_shows_session_approval_only_when_unclear() {
     queue_permission_ask(&mut rt, &mut view, ask_sym);
     view.draw().unwrap();
     assert!(
-        buffer_has(&view, "Session approval: edit_file /outside/secret.txt"),
+        buffer_has(&view, "Scope: edit_file /outside/secret.txt"),
         "symlink-escaped grant path must be clarified collapsed:\n{}",
         view.test_backend()
     );
@@ -4004,7 +4025,7 @@ async fn space_in_path_respects_scope_boundary_deduplication() {
     queue_permission_ask(&mut rt, &mut view, ask1);
     view.draw().unwrap();
     assert!(
-        !buffer_has(&view, "Session approval:"),
+        !buffer_has(&view, "Scope:"),
         "exact space-containing path in summary must suppress duplicate Session approval line:\n{}",
         view.test_backend()
     );
@@ -4072,13 +4093,13 @@ fn child_permission_card_always_states_subagent_session_only_scope() {
     v.draw().unwrap();
     let rendered = buffer_text(&v);
     assert!(
-        rendered.contains("Applies to: cargo test")
-            && rendered.contains("(subagent /root/worker-1 session only)"),
+        rendered.contains("Scope: cargo test")
+            && rendered.contains("Session grant · /root/worker-1 only"),
         "child ask must explicitly scope session grant to subagent session:\n{rendered}"
     );
     assert!(
         !rendered.contains("Session approval:"),
-        "child ask should use `Applies to:` wording rather than ambiguous root wording:\n{rendered}"
+        "child ask should explicitly name the requesting agent:\n{rendered}"
     );
 }
 
@@ -4176,7 +4197,7 @@ mod rail7b2_tests {
                         }
                         assert_eq!(buffer_has(&v, "2. Allow for this session"), reusable);
                         assert_eq!(
-                            buffer_has(&v, "subagent /root/reviewer session only"),
+                            buffer_has(&v, "Session grant · /root/reviewer only"),
                             reusable
                         );
                         assert_eq!(parent(&v), before);

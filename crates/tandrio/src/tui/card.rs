@@ -199,6 +199,8 @@ pub(crate) struct PermissionCardState {
     /// None means the current transcript cannot supply the preview.
     pub(crate) root_edit_visible: Option<bool>,
     pub(crate) classifier_reason: Option<String>,
+    /// The plain text SessionView entry has no preview or grant metadata.
+    pub(crate) plain_ask: bool,
     pub(crate) command: Option<String>,
     pub(crate) details: Option<String>,
     pub(crate) expanded: bool,
@@ -236,6 +238,7 @@ impl PermissionCardState {
             root_edit_entry: None,
             root_edit_visible: None,
             classifier_reason: None,
+            plain_ask: false,
             command: (tool_name == "bash").then(|| summary.to_string()),
             details: None,
             expanded: false,
@@ -245,6 +248,28 @@ impl PermissionCardState {
             selected: 0,
             hovered: None,
         }
+    }
+
+    pub(crate) fn uses_approval_layout(&self) -> bool {
+        self.mcp_display.is_none()
+            && (self.tool_name == "bash" || (self.tool_name == "edit_file" && self.edit_preview))
+    }
+
+    pub(crate) fn approval_source(&self) -> Option<&str> {
+        self.source_agent_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.source_session_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                self.source_agent_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| self.source_agent_id.is_some().then_some("Subagent"))
     }
 
     pub(crate) fn header_tool_line(&self) -> String {
@@ -261,10 +286,7 @@ impl PermissionCardState {
             None => crate::tui::tool_label(&self.tool_name),
         };
         match self
-            .source_agent_path
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.source_agent_id.as_deref().filter(|s| !s.is_empty()))
+            .approval_source()
             .or_else(|| (in_child && self.source_agent_id.is_none()).then_some("/root"))
         {
             Some(agent) => {
@@ -429,7 +451,7 @@ pub(crate) struct LayoutRequest {
     pub width: u16,
     pub height: u16,
     pub permission: bool,
-    pub permission_body_lines: usize,
+    pub permission_metrics: PermissionMetrics,
     pub permission_footer_lines: u16,
     /// Keep a scrollable row below the title and tool name for MCP arguments.
     pub reserve_permission_body: bool,
@@ -689,13 +711,18 @@ pub(crate) fn permission_option_rows(
     rows
 }
 
-// The review hint or title and the tool name each occupy one row.
-const PERMISSION_HEADER_ROWS: u16 = 2;
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PermissionMetrics {
+    pub(crate) header_rows: u16,
+    pub(crate) body_lines: usize,
+    pub(crate) min_body_rows: u16,
+}
+
 const PERMISSION_MIN_OPTION_ROWS: u16 = 4;
 
 pub(crate) fn layout_permission_card(
     area: Rect,
-    body_lines: usize,
+    metrics: PermissionMetrics,
     option_row_owners: &[usize],
     body_scroll: usize,
     selected: usize,
@@ -715,89 +742,33 @@ pub(crate) fn layout_permission_card(
     }
 
     let total_footer_rows = u16::try_from(option_row_owners.len()).unwrap_or(u16::MAX);
-    let min_footer_cap = if clickable_footer {
+    let PermissionMetrics {
+        header_rows,
+        body_lines,
+        min_body_rows,
+    } = metrics;
+    // Reclaim the gap first, then horizontal borders, then scroll choices.
+    // The old two-line tools keep their minimum option viewport.
+    let needed = header_rows.saturating_add(min_body_rows);
+    let framed = area.width >= 3
+        && area.height >= needed.saturating_add(total_footer_rows).saturating_add(2);
+    let edge = u16::from(framed);
+    let content = Rect::new(area.x, area.y + edge, area.width, area.height - edge * 2);
+    let min_options = if !clickable_footer {
+        2
+    } else if header_rows == 2 && (min_body_rows <= 1 || area.height < 7) {
         PERMISSION_MIN_OPTION_ROWS
     } else {
-        2
+        1
     };
-    let min_footer_h = total_footer_rows.min(min_footer_cap);
-
-    // Reserve a full frame only when the header, one body row, and minimum footer fit.
-    // Smaller cards keep their existing content priority and use partial borders.
-    let framed = area.width >= 3
-        && area.height
-            >= PERMISSION_HEADER_ROWS
-                .saturating_add(u16::from(body_lines > 0))
-                .saturating_add(min_footer_h)
-                .saturating_add(2);
-    let edge = u16::from(framed);
-    let content = Rect::new(
-        area.x,
-        area.y.saturating_add(edge),
-        area.width,
-        area.height.saturating_sub(edge * 2),
-    );
-    let mut pad_top = 1u16.saturating_sub(edge);
-    let mut header_h = PERMISSION_HEADER_ROWS;
-    let mut options_h = total_footer_rows
+    let options_h = total_footer_rows
         .min(content.height)
-        .max(u16::from(total_footer_rows > 0));
-    let mut body_h = body_lines.min(content.height as usize) as u16;
-    let mut gap_h = u16::from(body_lines > 0 && total_footer_rows > 0);
-
-    let fits = |pad_top: u16, header_h: u16, body_h: u16, gap_h: u16, options_h: u16| {
-        pad_top
-            .saturating_add(header_h)
-            .saturating_add(body_h)
-            .saturating_add(gap_h)
-            .saturating_add(options_h)
-            <= content.height
-    };
-
-    while !fits(pad_top, header_h, body_h, gap_h, options_h) && body_h > 1 {
-        body_h -= 1;
-    }
-    if !fits(pad_top, header_h, body_h, gap_h, options_h) && pad_top > 0 {
-        pad_top = 0;
-    }
-    if !fits(pad_top, header_h, body_h, gap_h, options_h) && gap_h > 0 {
-        gap_h = 0;
-    }
-    while !fits(pad_top, header_h, body_h, gap_h, options_h) && options_h > min_footer_h {
-        options_h -= 1;
-    }
-    while !fits(pad_top, header_h, body_h, gap_h, options_h) && body_h > 0 {
-        body_h -= 1;
-    }
-    while !fits(pad_top, header_h, body_h, gap_h, options_h) && header_h > 1 {
-        header_h -= 1;
-    }
-    while !fits(pad_top, header_h, body_h, gap_h, options_h) && header_h > 0 {
-        header_h -= 1;
-    }
-    while !fits(pad_top, header_h, body_h, gap_h, options_h) && options_h > 1 {
-        options_h -= 1;
-    }
-    if !fits(pad_top, header_h, body_h, gap_h, options_h) {
-        pad_top = 0;
-        header_h = 0;
-        body_h = 0;
-        gap_h = 0;
-        options_h = content.height;
-    }
-
-    let used = pad_top
-        .saturating_add(header_h)
-        .saturating_add(body_h)
-        .saturating_add(gap_h)
-        .saturating_add(options_h);
-    let extra = content.height.saturating_sub(used);
-    let max_body = body_lines.min(content.height as usize) as u16;
-    let grow_body = max_body.saturating_sub(body_h).min(extra);
-    body_h = body_h.saturating_add(grow_body);
-
+        .min(content.height.saturating_sub(needed).max(min_options));
+    let remaining = content.height - options_h;
+    let header_h = header_rows.min(remaining);
+    let body_h = body_lines.min(usize::from(remaining - header_h)) as u16;
     let (inner_x, inner_w) = permission_content_origin(area);
-    let mut y = content.y.saturating_add(pad_top);
+    let mut y = content.y;
     let header = Rect::new(inner_x, y, inner_w, header_h);
     y = y.saturating_add(header_h);
     let body = Rect::new(inner_x, y, inner_w, body_h);
@@ -1220,9 +1191,10 @@ pub(crate) fn layout_card_with_max_body(
 fn preferred_card_height(req: &LayoutRequest) -> u16 {
     if req.permission {
         let foot = req.permission_footer_lines.max(1);
-        let body = u16::try_from(req.permission_body_lines).unwrap_or(u16::MAX);
+        let body = u16::try_from(req.permission_metrics.body_lines).unwrap_or(u16::MAX);
         let gap = u16::from(body > 0);
-        PERMISSION_HEADER_ROWS
+        req.permission_metrics
+            .header_rows
             .saturating_add(2)
             .saturating_add(body)
             .saturating_add(gap)
@@ -1246,13 +1218,16 @@ fn useful_card_height(req: &LayoutRequest) -> u16 {
         let foot = req
             .permission_footer_lines
             .clamp(1, PERMISSION_MIN_OPTION_ROWS);
-        let body = u16::from(req.permission_body_lines > 0);
-        let header = if req.reserve_permission_body {
-            PERMISSION_HEADER_ROWS
+        let body = req
+            .permission_metrics
+            .min_body_rows
+            .max(u16::from(req.permission_metrics.body_lines > 0));
+        let header: u16 = if req.reserve_permission_body {
+            req.permission_metrics.header_rows
         } else {
             0
         };
-        header + body + foot
+        header.saturating_add(body).saturating_add(foot)
     } else if req.slash_rows > 0 {
         3
     } else {
@@ -1800,7 +1775,8 @@ pub(super) const EDIT_PREVIEW_ROWS: u16 = 6;
 /// An empty composer can yield to the diff during review. Keep all options,
 /// a reviewable body row, and the action footer. Never borrow these for a diff.
 pub(super) fn compact_edit_review(req: &LayoutRequest) -> Option<ScreenLayout> {
-    let min_card = (PERMISSION_HEADER_ROWS + 2 + 1).saturating_add(req.permission_footer_lines);
+    let min_card =
+        (req.permission_metrics.header_rows + 2 + 1).saturating_add(req.permission_footer_lines);
     let available = req.height.checked_sub(1)?;
     let preview = available.checked_sub(min_card)?.min(EDIT_PREVIEW_ROWS);
     if preview < 4 {
@@ -1848,7 +1824,7 @@ pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
     let mut fallback = allocate_stacked_screen(req.clone());
     let mut base_req = req.clone();
     base_req.permission = false;
-    base_req.permission_body_lines = 0;
+    base_req.permission_metrics = PermissionMetrics::default();
     base_req.slash_rows = 0;
     // Keep the composer's existing size when measuring space for an overlay.
     let mut base = allocate_stacked_screen_inner(base_req);
@@ -2147,7 +2123,7 @@ mod tests {
             width,
             height,
             permission: false,
-            permission_body_lines: 0,
+            permission_metrics: test_metrics(0),
             permission_footer_lines: 1,
             reserve_permission_body: false,
             question: false,
@@ -2250,7 +2226,7 @@ mod tests {
     fn tiny_permission_hides_footer_while_completions_preserve_it() {
         let mut perm = req(20, 6);
         perm.permission = true;
-        perm.permission_body_lines = 8;
+        perm.permission_metrics = test_metrics(8);
         perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         let screen = allocate_screen(perm);
         assert_eq!(screen.mode, LayoutMode::PermissionTiny);
@@ -2509,7 +2485,7 @@ mod tests {
         let mut perm = req(80, 16);
         perm.rail_cols = 30;
         perm.permission = true;
-        perm.permission_body_lines = 8;
+        perm.permission_metrics = test_metrics(8);
         perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         perm.cue = true;
         perm.toast_rows = 1;
@@ -2536,7 +2512,7 @@ mod tests {
         let mut normal = req(80, 24);
         normal.rail_cols = 30;
         normal.permission = true;
-        normal.permission_body_lines = 4;
+        normal.permission_metrics = test_metrics(4);
         normal.permission_footer_lines = 4;
         let screen = allocate_screen(normal);
         assert_eq!(screen.mode, LayoutMode::Normal);
@@ -2700,12 +2676,35 @@ mod tests {
         assert_eq!(permission_title(20), "Permission");
     }
 
+    fn test_metrics(body_lines: usize) -> PermissionMetrics {
+        PermissionMetrics {
+            header_rows: 2,
+            body_lines,
+            min_body_rows: u16::from(body_lines > 0),
+        }
+    }
+
+    #[test]
+    fn approval8a_edit_gap_budget() {
+        let owners = [0, 1, 2];
+        let metrics = PermissionMetrics {
+            header_rows: 1,
+            body_lines: 2,
+            min_body_rows: 2,
+        };
+        let full = layout_permission_card(area(80, 9), metrics, &owners, 0, 0, true);
+        assert_eq!(full.footer.y, full.body.bottom() + 1);
+        let short = layout_permission_card(area(80, 8), metrics, &owners, 0, 0, true);
+        assert_eq!(short.footer.y, short.body.bottom());
+        assert_eq!(short.visible_body, 0..2);
+    }
+
     #[test]
     fn permission_layout_keeps_options_and_click_hits() {
         let owners = [0, 1, 2, 3];
-        let layout = layout_permission_card(area(80, 12), 8, &owners, 0, 0, true);
+        let layout = layout_permission_card(area(80, 12), test_metrics(8), &owners, 0, 0, true);
         assert_eq!(layout.header.height, 2);
-        assert_eq!(layout.body.height, 3);
+        assert_eq!(layout.body.height, 4);
         assert_eq!(layout.footer.height, 4);
         assert_eq!(layout.row_hits.len(), 4);
         assert_eq!(layout.row_hits[0].0, 0);
@@ -2719,12 +2718,13 @@ mod tests {
         }
         assert_eq!(
             layout.footer.y,
-            layout.body.bottom() + 1,
-            "normal permission cards keep one blank row before the choices"
+            layout.body.bottom(),
+            "scrolling content uses the optional blank row"
         );
 
         let wrapped_owners = [0, 1, 1, 2, 3, 3, 3];
-        let tiny = layout_permission_card(area(20, 6), 8, &wrapped_owners, 0, 3, true);
+        let tiny =
+            layout_permission_card(area(20, 6), test_metrics(8), &wrapped_owners, 0, 3, true);
         assert_eq!(tiny.header.height, 2);
         assert_eq!(tiny.body.height, 0);
         assert_eq!(tiny.footer.height, 4);
@@ -2743,7 +2743,8 @@ mod tests {
             "scrolled wrapped options must keep selected option 3 rows visible"
         );
 
-        let seven = layout_permission_card(area(20, 7), 8, &wrapped_owners, 0, 3, true);
+        let seven =
+            layout_permission_card(area(20, 7), test_metrics(8), &wrapped_owners, 0, 3, true);
         assert_eq!(seven.header.height, 2);
         assert!(seven.body.height >= 1, "20x7 must retain >= 1 body row");
         assert_eq!(seven.footer.height, 4);
@@ -2753,11 +2754,11 @@ mod tests {
     fn permission_overlay_fits_two_body_lines_and_option_gap() {
         let mut r = req(80, 24);
         r.permission = true;
-        r.permission_body_lines = 2;
+        r.permission_metrics = test_metrics(2);
         r.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         let screen = allocate_screen(r);
         let owners = [0, 1, 2, 3];
-        let layout = layout_permission_card(screen.card, 2, &owners, 0, 0, true);
+        let layout = layout_permission_card(screen.card, test_metrics(2), &owners, 0, 0, true);
         assert_eq!(
             layout.body.height, 2,
             "two-line summaries must not be squeezed to one row; card height={}",
@@ -2859,7 +2860,8 @@ mod tests {
                                 for status in [false, true] {
                                     let mut r = req(w, h);
                                     r.permission = permission;
-                                    r.permission_body_lines = if permission { 20 } else { 0 };
+                                    r.permission_metrics =
+                                        test_metrics(if permission { 20 } else { 0 });
                                     r.permission_footer_lines = if permission {
                                         PERMISSION_CHOICES.len() as u16
                                     } else {
@@ -2948,7 +2950,7 @@ mod tests {
     fn permission_fallback_is_tiny_while_completions_preserve_compact_layout() {
         let mut perm = req(80, 16);
         perm.permission = true;
-        perm.permission_body_lines = 8;
+        perm.permission_metrics = test_metrics(8);
         perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         perm.cue = true;
         perm.toast_rows = 1;
@@ -3009,7 +3011,7 @@ mod tests {
     fn tiny_modes_at_20x6() {
         let mut perm = req(20, 6);
         perm.permission = true;
-        perm.permission_body_lines = 8;
+        perm.permission_metrics = test_metrics(8);
         perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         perm.cue = true;
         perm.toast_rows = 1;
@@ -3024,7 +3026,7 @@ mod tests {
         assert_eq!(screen.footer.height, 0);
         assert_eq!(screen.cue.height, 0);
         assert_eq!(screen.toast.height, 0);
-        let card = layout_permission_card(screen.card, 8, &[0, 1, 2, 3], 0, 0, true);
+        let card = layout_permission_card(screen.card, test_metrics(8), &[0, 1, 2, 3], 0, 0, true);
         assert_eq!(card.header.height, 2);
         assert_eq!(card.body.height, 0);
         assert_eq!(card.footer.height, 4);
@@ -3051,7 +3053,7 @@ mod tests {
     fn permission_tiny_before_cutting_useful_card() {
         let mut perm = req(20, 8);
         perm.permission = true;
-        perm.permission_body_lines = 8;
+        perm.permission_metrics = test_metrics(8);
         perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         let screen = allocate_screen(perm);
         assert_eq!(screen.mode, LayoutMode::PermissionTiny);
@@ -3060,7 +3062,7 @@ mod tests {
         assert_eq!(screen.transcript.height, 0);
         assert_eq!(screen.header.height, 0);
         assert_eq!(screen.status.height, 0);
-        let card = layout_permission_card(screen.card, 8, &[0, 1, 2, 3], 0, 0, true);
+        let card = layout_permission_card(screen.card, test_metrics(8), &[0, 1, 2, 3], 0, 0, true);
         assert_eq!(card.header.height, 2);
         assert!(
             card.body.height >= 1,
@@ -3160,7 +3162,7 @@ mod tests {
     fn cue_row_is_reserved_while_card_requested() {
         let mut r = req(80, 24);
         r.permission = true;
-        r.permission_body_lines = 2;
+        r.permission_metrics = test_metrics(2);
         r.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         r.cue = true;
         r.status = true;
@@ -3186,6 +3188,6 @@ mod tests {
 
         state.source_agent_path = Some(String::new());
         state.source_agent_id = Some(String::new());
-        assert_eq!(state.header_tool_line(), "Run");
+        assert_eq!(state.header_tool_line(), "Run · Subagent");
     }
 }
