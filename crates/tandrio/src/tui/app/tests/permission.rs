@@ -4737,6 +4737,28 @@ mod rail7b2_tests {
     }
 
     #[test]
+    fn rail7b2_new_request_accepts_its_first_navigation_click() {
+        let mut rt = test_runtime();
+        let mut v = approval_view(120, 36, None);
+        let (a, _a) = approval_ask(Some("reviewer"));
+        let (b, mut rx) = approval_ask(Some("b"));
+        queue_permission_ask(&mut rt, &mut v, a);
+        queue_permission_ask(&mut rt, &mut v, b);
+        for path in ["/root/reviewer", "/root/b"] {
+            paint_approval(&rt, &mut v);
+            let (x, y) = position(&v, "F6 View agent");
+            assert_eq!(v.handle_crossterm(mouse_down(x, y)), None);
+            assert_eq!(v.handle_crossterm(mouse_up(x, y)), None);
+            assert_eq!(v.active_subagent_path(), Some(path));
+            if path == "/root/reviewer" {
+                paint_approval(&rt, &mut v);
+                answer_key(&mut rt, &mut v, key('n'));
+            }
+        }
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
     fn rail7b2_removed_view_rejects_captured_input_on_same_prompt() {
         let mut rt = test_runtime();
         let mut v = approval_view(120, 36, Some("/root/b"));

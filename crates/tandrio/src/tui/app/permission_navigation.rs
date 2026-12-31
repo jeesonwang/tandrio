@@ -236,10 +236,8 @@ impl TuiView {
     }
 
     pub(crate) fn clear_approval_navigation(&mut self) {
-        let nav = &mut self.approval_navigation;
-        nav.entry = None;
-        nav.armed = false;
-        nav.switched = ViewTransition::Unchanged;
+        // Both the captured gesture and double-click window belong to this request.
+        self.approval_navigation = ApprovalNavigation::default();
     }
 
     pub(super) fn recheck_approval_entry(&mut self) {
