@@ -1469,11 +1469,11 @@ fn spawn_external_waiter(
                     text.clone()
                 };
                 if !streamed && !final_text.is_empty() {
-                    if let Some(store) = tasks.log_store() {
+                    if let Some(store) = tasks.execution_log_store(&id) {
                         store.append_chunk(&id, final_text.as_bytes());
                     }
                 }
-                if let Some(store) = tasks.log_store() {
+                if let Some(store) = tasks.execution_log_store(&id) {
                     store.mark_incomplete(&id, "completion_unconfirmed");
                     if !matches!(
                         tokio::time::timeout_at(flush_deadline(), store.flush()).await,
@@ -1519,10 +1519,7 @@ fn spawn_external_waiter(
         let output_failed = completion.output_failed || snapshot_failed;
         let (mut text, out_truncated) = match snapshot {
             Some(out) => (command_model_text(&out), out.truncated),
-            None => (
-                tasks.snapshot(&id).map_or_else(String::new, |s| s.output),
-                false,
-            ),
+            None => (output.lock().expect("task output").clone(), false),
         };
         if output_failed {
             if !text.is_empty() && !text.ends_with('\n') {
@@ -1542,11 +1539,11 @@ fn spawn_external_waiter(
                 text.clone()
             };
             if !streamed && !final_text.is_empty() {
-                if let Some(store) = tasks.log_store() {
+                if let Some(store) = tasks.execution_log_store(&id) {
                     store.append_chunk(&id, final_text.as_bytes());
                 }
             }
-            if let Some(store) = tasks.log_store() {
+            if let Some(store) = tasks.execution_log_store(&id) {
                 if !streamed && out_truncated {
                     store.mark_incomplete(&id, "backend_capture_limit");
                 } else {
@@ -1573,11 +1570,11 @@ fn spawn_external_waiter(
             return;
         }
         if !streamed && !text.is_empty() {
-            if let Some(store) = tasks.log_store() {
+            if let Some(store) = tasks.execution_log_store(&id) {
                 store.append_chunk(&id, text.as_bytes());
             }
         }
-        if let Some(store) = tasks.log_store() {
+        if let Some(store) = tasks.execution_log_store(&id) {
             if !streamed {
                 if out_truncated {
                     store.mark_incomplete(&id, "backend_capture_limit");
@@ -2024,11 +2021,14 @@ impl BashTool {
                 }
             }
             ShellLaunchError::check(check_shell_dispatch(ctx))?;
-            let pending = self
+            let (pending, group) = self
                 .tasks
-                .begin_native_spawn()
+                .track_spawn()
                 .ok_or(ShellLaunchError::Cancelled)?;
-            spawn_tracked_pgid_leader(cmd, pending).map_err(ShellLaunchError::Native)
+            let spawned =
+                spawn_tracked_pgid_leader(cmd, pending).map_err(ShellLaunchError::Native)?;
+            group.store(spawned.0.pgid(), std::sync::atomic::Ordering::Release);
+            Ok(spawned)
         })
     }
 
@@ -2525,7 +2525,7 @@ async fn run_background_waiter(
     }
 
     // Observe asynchronous writer failures before publishing the completion event.
-    if let Some(store) = tasks.log_store() {
+    if let Some(store) = tasks.execution_log_store(&id) {
         if !matches!(
             tokio::time::timeout(Duration::from_secs(1), store.flush()).await,
             Ok(Ok(()))

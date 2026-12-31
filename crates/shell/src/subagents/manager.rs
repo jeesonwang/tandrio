@@ -793,8 +793,22 @@ struct TreeTaskSupervisor {
 }
 
 impl TreeTaskSupervisor {
-    fn bind(shared: &Arc<SharedTree>, session: &SessionRef, id: &str, generation: u64) {
+    fn bind(
+        shared: &Arc<SharedTree>,
+        session: &SessionRef,
+        id: &str,
+        generation: u64,
+        parent: Option<String>,
+    ) {
         if let Some(bridge) = session.bridge() {
+            shared.task_directory.bind(
+                tools::OwnerKey {
+                    session_id: id.into(),
+                    generation,
+                },
+                parent,
+                &bridge.tasks,
+            );
             bridge.tasks.set_supervisor(Arc::new(Self {
                 tree: Arc::downgrade(shared),
                 session_id: id.to_owned(),
@@ -855,6 +869,7 @@ struct LiveHandle {
 }
 
 struct SharedTree {
+    task_directory: Arc<tools::TaskDirectory>,
     root_session_id: String,
     root_ref: SessionRef,
     tree: Arc<Mutex<TreeState>>,
@@ -3454,6 +3469,7 @@ impl AgentTreeManager {
         let live_root_policy = root_ref.live_root_policy();
 
         let shared = Arc::new(SharedTree {
+            task_directory: Arc::default(),
             root_session_id,
             root_ref,
             tree: Arc::new(Mutex::new(tree_state)),
@@ -3495,7 +3511,7 @@ impl AgentTreeManager {
             wait_hooks: Mutex::new(WaitTestHooks::default()),
         });
 
-        TreeTaskSupervisor::bind(&shared, &shared.root_ref, &shared.root_session_id, 1);
+        TreeTaskSupervisor::bind(&shared, &shared.root_ref, &shared.root_session_id, 1, None);
         let weak_shared = Arc::downgrade(&shared);
         *root
             .hub()
@@ -4808,7 +4824,13 @@ impl AgentTreeManager {
         let partial_text = Arc::new(Mutex::new(EventTurnState::default()));
         let event_stop = CancellationToken::new();
         let event_done = Arc::new(Notify::new());
-        TreeTaskSupervisor::bind(&self.shared, &child_ref, &child_session_id, runtime_gen);
+        TreeTaskSupervisor::bind(
+            &self.shared,
+            &child_ref,
+            &child_session_id,
+            runtime_gen,
+            Some(caller_session_id.to_owned()),
+        );
         let event_task = spawn_child_event_task(
             Arc::clone(&self.shared),
             child_session_id.clone(),
@@ -6275,7 +6297,7 @@ impl AgentTreeManager {
             origins: reload_origins,
             session_path,
             root_session_id: self.shared.root_session_id.clone(),
-            parent_session_id,
+            parent_session_id: parent_session_id.clone(),
             session_id: target_sid.to_string(),
             agent_path: canonical_path,
             role_catalog: self
@@ -6354,7 +6376,13 @@ impl AgentTreeManager {
         let partial_text = Arc::new(Mutex::new(EventTurnState::default()));
         let event_stop = CancellationToken::new();
         let event_done = Arc::new(Notify::new());
-        TreeTaskSupervisor::bind(&self.shared, &child_ref, target_sid, runtime_gen);
+        TreeTaskSupervisor::bind(
+            &self.shared,
+            &child_ref,
+            target_sid,
+            runtime_gen,
+            Some(parent_session_id),
+        );
         let event_task = spawn_child_event_task(
             Arc::clone(&self.shared),
             target_sid.to_string(),

@@ -1,3 +1,6 @@
+#[path = "task_ownership.rs"]
+pub(crate) mod ownership;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -800,7 +803,17 @@ impl Drop for TaskReservation {
     }
 }
 
+#[derive(Clone)]
+struct NativeReap {
+    token: CancellationToken,
+    pgid: Arc<std::sync::atomic::AtomicI32>,
+}
+
 struct RegistryInner {
+    // Only the original output pump and waiter follow these routes.
+    // Queries, stop requests, observations and cleanup always stay local.
+    forwarded: HashMap<String, TaskRegistry>,
+    incoming: usize,
     supervisor: Option<Arc<dyn TaskSupervisor>>,
     revision: u64,
     tasks: HashMap<String, BackgroundTask>,
@@ -818,7 +831,7 @@ struct RegistryInner {
     shutting_down: bool,
     // Separate from signalable PGIDs and background task capacity. A
     // foreground command may be in its TERM grace period with neither.
-    native_reaps: Vec<CancellationToken>,
+    native_reaps: Vec<NativeReap>,
     event_sink: Option<TaskEventSink>,
     log_store: Option<Arc<TaskLogStore>>,
     owner_session_id: Option<String>,
@@ -866,6 +879,8 @@ impl TaskRegistry {
             stall_notify: Arc::new(Notify::new()),
             native_shutdown: CancellationToken::new(),
             inner: Arc::new(Mutex::new(RegistryInner {
+                forwarded: HashMap::new(),
+                incoming: 0,
                 supervisor: None,
                 revision: 0,
                 tasks: HashMap::new(),
@@ -1154,18 +1169,29 @@ impl TaskRegistry {
         Some(a.snapshot())
     }
 
-    pub fn append_log_chunk(&self, id: &str, chunk: &[u8]) {
-        let store = {
-            let mut inner = self.inner.lock().expect("task registry");
-            if let Some(task) = inner.tasks.get_mut(id).filter(|_| !chunk.is_empty()) {
-                let activity = &mut task.activity;
-                activity.append(chunk.len());
-            }
-            inner.log_store.clone()
-        };
-        if let Some(s) = store {
-            s.append_chunk(id, chunk);
+    fn with_execution<R>(&self, id: &str, op: impl FnOnce(&Self, &mut RegistryInner) -> R) -> R {
+        let mut inner = self.inner.lock().expect("task registry");
+        if let Some(target) = inner.forwarded.get(id).cloned() {
+            drop(inner);
+            target.with_execution(id, op)
+        } else {
+            op(self, &mut inner)
         }
+    }
+
+    pub(crate) fn execution_log_store(&self, id: &str) -> Option<Arc<TaskLogStore>> {
+        self.with_execution(id, |_, inner| inner.log_store.clone())
+    }
+
+    pub fn append_log_chunk(&self, id: &str, chunk: &[u8]) {
+        self.with_execution(id, |_, inner| {
+            if let Some(task) = inner.tasks.get_mut(id).filter(|_| !chunk.is_empty()) {
+                task.activity.append(chunk.len());
+            }
+            if let Some(store) = &inner.log_store {
+                store.append_chunk(id, chunk);
+            }
+        });
     }
 
     pub fn mark_log_truncated(&self, id: &str, dropped: u64) {
@@ -1190,7 +1216,10 @@ impl TaskRegistry {
         if inner.shutting_down
             || inner.commands_in_flight != 0
             || inner.active_count != 0
-            || inner.native_reaps.iter().any(|token| !token.is_cancelled())
+            || inner
+                .native_reaps
+                .iter()
+                .any(|reap| !reap.token.is_cancelled())
         {
             return None;
         }
@@ -1202,15 +1231,29 @@ impl TaskRegistry {
     /// Register before spawning under the same admission lock as shutdown.
     /// A failed spawn drops the guard. A successful one transfers the
     /// notification to the child owner, including any deferred reaper.
+    #[cfg(test)]
     pub(crate) fn begin_native_spawn(&self) -> Option<tokio_util::sync::DropGuard> {
+        self.track_spawn().map(|(guard, _)| guard)
+    }
+
+    pub(crate) fn track_spawn(
+        &self,
+    ) -> Option<(
+        tokio_util::sync::DropGuard,
+        Arc<std::sync::atomic::AtomicI32>,
+    )> {
         let mut inner = self.inner.lock().expect("task registry");
         if inner.shutting_down || inner.command_pauses != 0 {
             return None;
         }
-        inner.native_reaps.retain(|token| !token.is_cancelled());
+        inner.native_reaps.retain(|reap| !reap.token.is_cancelled());
         let reaped = CancellationToken::new();
-        inner.native_reaps.push(reaped.clone());
-        Some(reaped.drop_guard())
+        let pgid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        inner.native_reaps.push(NativeReap {
+            token: reaped.clone(),
+            pgid: pgid.clone(),
+        });
+        Some((reaped.drop_guard(), pgid))
     }
 
     pub(crate) async fn native_shutdown_requested(&self) {
@@ -1229,10 +1272,10 @@ impl TaskRegistry {
         {
             return Err(CapacityError::RecoveryPending);
         }
-        if inner.active_count >= MAX_ACTIVE_TASKS {
+        if inner.active_count + inner.incoming >= MAX_ACTIVE_TASKS {
             return Err(CapacityError::TooManyActive(MAX_ACTIVE_TASKS));
         }
-        if inner.undelivered_count >= MAX_UNDELIVERED_TASKS {
+        if inner.undelivered_count + inner.incoming >= MAX_UNDELIVERED_TASKS {
             return Err(CapacityError::TooManyUndelivered(MAX_UNDELIVERED_TASKS));
         }
         inner.active_count += 1;
@@ -1449,14 +1492,15 @@ impl TaskRegistry {
     // final snapshot or release. Only terminal publication confirms cleanup.
     pub(crate) fn begin_external_settlement(&self, id: &str) -> Instant {
         let deadline = Instant::now() + SHUTDOWN_BUDGET;
-        let mut inner = self.inner.lock().expect("task registry");
-        inner.revision = inner.revision.wrapping_add(1);
-        let Some(task) = inner.tasks.get_mut(id) else {
-            return deadline;
-        };
-        task.activity.alert = false;
-        task.cleanup_unconfirmed.store(true, Ordering::Release);
-        *task.settlement_deadline.get_or_insert(deadline)
+        self.with_execution(id, |_, inner| {
+            inner.revision = inner.revision.wrapping_add(1);
+            let Some(task) = inner.tasks.get_mut(id) else {
+                return deadline;
+            };
+            task.activity.alert = false;
+            task.cleanup_unconfirmed.store(true, Ordering::Release);
+            *task.settlement_deadline.get_or_insert(deadline)
+        })
     }
 
     /// Earliest active external cleanup deadline among this turn's unresolved tasks.
@@ -1475,20 +1519,22 @@ impl TaskRegistry {
         id: &str,
         candidate_natural_exit: TerminationReason,
     ) -> bool {
-        let mut inner = self.inner.lock().expect("task registry");
-        inner.revision = inner.revision.wrapping_add(1);
-        let Some(task) = inner.tasks.get_mut(id) else {
-            return false;
-        };
-        let mut phase = task.phase.lock().expect("task phase");
-        if *phase == TaskPhase::Starting || *phase == TaskPhase::Running {
-            task.activity.alert = false;
-            *phase = TaskPhase::Draining;
-            *task.provisional_exit.lock().expect("provisional exit") = Some(candidate_natural_exit);
-            true
-        } else {
-            false
-        }
+        self.with_execution(id, |_, inner| {
+            inner.revision = inner.revision.wrapping_add(1);
+            let Some(task) = inner.tasks.get_mut(id) else {
+                return false;
+            };
+            let mut phase = task.phase.lock().expect("task phase");
+            if *phase == TaskPhase::Starting || *phase == TaskPhase::Running {
+                task.activity.alert = false;
+                *phase = TaskPhase::Draining;
+                *task.provisional_exit.lock().expect("provisional exit") =
+                    Some(candidate_natural_exit);
+                true
+            } else {
+                false
+            }
+        })
     }
 
     pub fn commit_terminal(
@@ -1518,8 +1564,7 @@ impl TaskRegistry {
         output_drain_incomplete: bool,
         log_avail: Option<LogAvailability>,
     ) -> Option<TaskRecordSnapshot> {
-        let (snapshot, notify) = {
-            let mut inner = self.inner.lock().expect("task registry");
+        let (snapshot, notify) = self.with_execution(id, |owner, inner| {
             inner.revision = inner.revision.wrapping_add(1);
             let (snap, terminal_tx, notify) = {
                 let task = inner.tasks.get_mut(id)?;
@@ -1527,7 +1572,9 @@ impl TaskRegistry {
                 let mut phase = task.phase.lock().expect("task phase");
                 if *phase == TaskPhase::Terminal {
                     drop(phase);
-                    return self.record_snapshot_locked(id, task);
+                    return owner
+                        .record_snapshot_locked(id, task)
+                        .map(|s| (s, task.notify.clone()));
                 }
 
                 let final_reason = candidate_reason;
@@ -1556,7 +1603,7 @@ impl TaskRegistry {
                 });
                 *task.status.lock().expect("task status") = legacy_status;
 
-                let seq = self.completion_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                let seq = owner.completion_counter.fetch_add(1, Ordering::AcqRel) + 1;
                 task.completed_seq.store(seq, Ordering::Release);
 
                 task.cleanup_unconfirmed
@@ -1567,7 +1614,7 @@ impl TaskRegistry {
                     *task.log_availability.lock().expect("log availability") = la;
                 }
 
-                let mut snap = self.record_snapshot_locked(id, task)?;
+                let mut snap = owner.record_snapshot_locked(id, task)?;
                 let terminal_tx = task.terminal_tx.clone();
                 let notify = task.notify.clone();
                 if let Some(log) = inner.log_store.as_ref().and_then(|s| s.record_snapshot(id)) {
@@ -1578,7 +1625,7 @@ impl TaskRegistry {
             };
 
             inner.active_count = inner.active_count.saturating_sub(1);
-            prune_completed_locked(&mut inner);
+            prune_completed_locked(inner);
             if let Some(store) = inner.log_store.clone() {
                 store.mark_terminal_with_snapshot(id, snap.clone());
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1604,8 +1651,8 @@ impl TaskRegistry {
             // wait returns, so the completion must already be queued.
             let _ = terminal_tx.send(Some(snap.clone()));
 
-            (snap, notify)
-        };
+            Some((snap, notify))
+        })?;
 
         notify.notify_waiters();
 
@@ -1613,27 +1660,30 @@ impl TaskRegistry {
     }
 
     pub fn mark_cleanup_unconfirmed(&self, id: &str) {
-        let mut inner = self.inner.lock().expect("task registry");
-        inner.revision = inner.revision.wrapping_add(1);
-        if let Some(task) = inner.tasks.get(id) {
-            task.cleanup_unconfirmed.store(true, Ordering::Release);
-        }
+        self.with_execution(id, |_, inner| {
+            inner.revision = inner.revision.wrapping_add(1);
+            if let Some(task) = inner.tasks.get(id) {
+                task.cleanup_unconfirmed.store(true, Ordering::Release);
+            }
+        })
     }
 
     pub fn stop_notify(&self, id: &str) -> Option<Arc<Notify>> {
-        let inner = self.inner.lock().expect("task registry");
-        let task = inner.tasks.get(id)?;
-        Some(task.stop_notify.clone())
+        self.with_execution(id, |_, inner| {
+            let task = inner.tasks.get(id)?;
+            Some(task.stop_notify.clone())
+        })
     }
 
     pub fn stop_reason(&self, id: &str) -> Option<TerminationReason> {
-        let inner = self.inner.lock().expect("task registry");
-        let task = inner.tasks.get(id)?;
-        let origin = *task.stop_intent.lock().expect("stop intent");
-        origin.map(|origin| match origin {
-            StopOrigin::User => TerminationReason::UserStopped,
-            StopOrigin::Model => TerminationReason::ModelStopped,
-            StopOrigin::SessionClosed => TerminationReason::SessionClosed,
+        self.with_execution(id, |_, inner| {
+            let task = inner.tasks.get(id)?;
+            let origin = *task.stop_intent.lock().expect("stop intent");
+            origin.map(|origin| match origin {
+                StopOrigin::User => TerminationReason::UserStopped,
+                StopOrigin::Model => TerminationReason::ModelStopped,
+                StopOrigin::SessionClosed => TerminationReason::SessionClosed,
+            })
         })
     }
 
@@ -1655,10 +1705,11 @@ impl TaskRegistry {
     }
 
     pub fn attach_waiter(&self, id: &str, waiter: JoinHandle<()>) {
-        let inner = self.inner.lock().expect("task registry");
-        if let Some(task) = inner.tasks.get(id) {
-            *task.waiter.lock().expect("task waiter") = Some(waiter);
-        }
+        self.with_execution(id, |_, inner| {
+            if let Some(task) = inner.tasks.get(id) {
+                *task.waiter.lock().expect("task waiter") = Some(waiter);
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2381,25 +2432,27 @@ impl TaskRegistry {
     }
 
     pub(crate) fn mark_external_unconfirmed(&self, id: &str) {
-        let mut inner = self.inner.lock().expect("task registry");
-        inner.revision = inner.revision.wrapping_add(1);
-        if let Some(task) = inner.tasks.get_mut(id) {
-            task.activity.alert = false;
-            *task.status.lock().expect("task status") = TaskStatus::Unconfirmed;
-            task.cleanup_unconfirmed.store(true, Ordering::Release);
-            task.notify.notify_waiters();
-        }
+        self.with_execution(id, |_, inner| {
+            inner.revision = inner.revision.wrapping_add(1);
+            if let Some(task) = inner.tasks.get_mut(id) {
+                task.activity.alert = false;
+                *task.status.lock().expect("task status") = TaskStatus::Unconfirmed;
+                task.cleanup_unconfirmed.store(true, Ordering::Release);
+                task.notify.notify_waiters();
+            }
+        })
     }
 
     pub(crate) fn mark_external_cleanup_unconfirmed(&self, id: &str, status: TaskStatus) {
-        let mut inner = self.inner.lock().expect("task registry");
-        inner.revision = inner.revision.wrapping_add(1);
-        if let Some(task) = inner.tasks.get_mut(id) {
-            task.activity.alert = false;
-            *task.status.lock().expect("task status") = status;
-            task.cleanup_unconfirmed.store(true, Ordering::Release);
-            task.notify.notify_waiters();
-        }
+        self.with_execution(id, |_, inner| {
+            inner.revision = inner.revision.wrapping_add(1);
+            if let Some(task) = inner.tasks.get_mut(id) {
+                task.activity.alert = false;
+                *task.status.lock().expect("task status") = status;
+                task.cleanup_unconfirmed.store(true, Ordering::Release);
+                task.notify.notify_waiters();
+            }
+        })
     }
 
     pub async fn kill(&self, id: &str) -> KillOutcome {
@@ -2826,7 +2879,7 @@ impl TaskRegistry {
                 task.stop_notify.notify_one();
                 pending.push((id.clone(), task.terminal_rx.clone()));
             }
-            inner.native_reaps.retain(|token| !token.is_cancelled());
+            inner.native_reaps.retain(|reap| !reap.token.is_cancelled());
             let known_tasks = (!inner.native_reaps.is_empty()).then(|| {
                 inner
                     .tasks
@@ -2867,7 +2920,7 @@ impl TaskRegistry {
         let mut timed_out = false;
         // A dropped turn worker can detach its Bash join. Only the actual
         // child wait confirms cleanup. All waiters share the same deadline.
-        for reaped in native_reaps {
+        for NativeReap { token: reaped, .. } in native_reaps {
             if !reaped.is_cancelled()
                 && tokio::time::timeout_at(deadline, reaped.cancelled())
                     .await

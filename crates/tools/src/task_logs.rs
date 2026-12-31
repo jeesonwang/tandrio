@@ -488,7 +488,134 @@ pub struct TaskLogStore {
     recovered_ids: Vec<String>,
 }
 
+/// File preparation runs on the worker before the actor takes its close locks.
+/// The receiver cannot read the file until its ledger entry is published.
+pub(crate) struct PreparedLogs {
+    links: Vec<(PathBuf, PathBuf)>,
+    lengths: Vec<(String, u64)>,
+    committed: bool,
+}
+
+impl Drop for PreparedLogs {
+    fn drop(&mut self) {
+        if self.links.is_empty() {
+            return;
+        }
+        let committed = self.committed;
+        let links = std::mem::take(&mut self.links);
+        let cleanup = move || {
+            for (src, dst) in links {
+                let _ = std::fs::remove_file(if committed { src } else { dst });
+            }
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(cleanup);
+        } else {
+            cleanup();
+        }
+    }
+}
+
 impl TaskLogStore {
+    pub(crate) async fn prepare_transfer(
+        self: &Arc<Self>,
+        target: &Arc<Self>,
+        ids: &[String],
+    ) -> io::Result<PreparedLogs> {
+        let mut prep = PreparedLogs {
+            links: vec![],
+            lengths: vec![],
+            committed: false,
+        };
+        if Arc::ptr_eq(self, target) || self.is_persistent() != target.is_persistent() {
+            return Err(io::Error::other("incompatible task logs"));
+        }
+        {
+            let ledger = self.ledger.lock().unwrap();
+            for id in ids {
+                let entry = ledger
+                    .tasks
+                    .get(id)
+                    .ok_or_else(|| io::Error::other("missing log"))?;
+                prep.lengths.push((id.clone(), entry.total_stream_bytes));
+            }
+        }
+        if !self.is_persistent() {
+            return Ok(prep);
+        }
+        self.flush().await?;
+        target.flush().await?;
+        let source = self.clone();
+        let target = target.clone();
+        tokio::task::spawn_blocking(move || {
+            for (id, _) in &prep.lengths {
+                let src = source
+                    .log_path_for(id)
+                    .ok_or_else(|| io::Error::other("invalid source log"))?;
+                let dst = target
+                    .log_path_for(id)
+                    .ok_or_else(|| io::Error::other("invalid receiver log"))?;
+                if !open_log_file_append(&src)?.metadata()?.is_file() {
+                    return Err(io::Error::other("invalid source log"));
+                }
+                std::fs::hard_link(&src, &dst)?;
+                prep.links.push((src, dst));
+            }
+            Ok(prep)
+        })
+        .await?
+    }
+
+    // Registry locks exclude output publishers. A changed length means there
+    // may be more writes queued on the old FIFO, so reject the stale cut.
+    pub(crate) fn transfer_logs(
+        &self,
+        target: &Self,
+        prepared: &mut PreparedLogs,
+        owner: &str,
+        freeze: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut src = self.ledger.lock().unwrap();
+        let mut dst = target.ledger.lock().unwrap();
+        let mut bytes = 0u64;
+        for (id, version) in &prepared.lengths {
+            let Some(entry) = src.tasks.get(id) else {
+                return false;
+            };
+            if entry.total_stream_bytes != *version
+                || entry.terminal
+                || dst.tasks.contains_key(id)
+                || entry.total_log_bytes > target.config.task_limit_bytes
+            {
+                return false;
+            }
+            bytes = bytes.saturating_add(entry.total_log_bytes);
+        }
+        if bytes
+            > target
+                .config
+                .session_limit_bytes
+                .saturating_sub(target.session_used.load(Ordering::Acquire))
+            || !freeze()
+        {
+            return false;
+        }
+        for (id, _) in &prepared.lengths {
+            let mut entry = src.tasks.remove(id).unwrap();
+            if let Some(snapshot) = entry.snapshot.as_mut() {
+                snapshot.owner_session_id = Some(owner.to_owned());
+                snapshot.owner_agent_path = None;
+            }
+            src.order.retain(|other| other != id);
+            dst.order.push(id.clone());
+            dst.tasks.insert(id.clone(), entry);
+        }
+        self.session_used.fetch_sub(bytes, Ordering::AcqRel);
+        target.session_used.fetch_add(bytes, Ordering::AcqRel);
+        prepared.committed = true;
+        true
+    }
+
     pub fn new_persistent(
         session_path: impl Into<PathBuf>,
         config: TaskLogConfig,

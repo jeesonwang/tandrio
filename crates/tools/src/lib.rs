@@ -28,6 +28,7 @@ mod shell_state;
 mod subagents;
 pub mod task_logs;
 mod tasks;
+pub use tasks::ownership::{OwnerKey, TaskDirectory, TransferError, TransferReservation};
 mod terminal_presentation;
 mod tool;
 pub use terminal_presentation::{
