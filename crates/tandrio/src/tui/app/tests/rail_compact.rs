@@ -1408,12 +1408,15 @@ fn rail7b1_status_and_elapsed() {
     let mut rows = seven_agents();
     let plan = subagent_plan(&rows);
     let lines = paint_group(&plan, 27, ThemePreference::Oscura);
-    assert_eq!(line_text(&lines[2]), "◆ 验证重试策略  approval 2m");
+    assert_eq!(line_text(&lines[2]), "◆ 验证重试策略 2m  approval");
     assert_eq!(line_text(&lines[1]), "⠋ 检查请求日志          44s");
     assert_eq!(line_text(&lines[3]), "◌ 检查变更范围");
     assert_eq!(line_text(&lines[4]), "! 运行集成测试       failed");
     assert_eq!(line_text(&lines[5]), "✓ 定位调用入口");
     assert_eq!(line_text(&lines[7]), "× 核对接口文档     shutdown");
+    rows[1].segment_started_at = Some("2025-12-31T23:52:00Z".into());
+    let elapsed = paint_group(&subagent_plan(&rows), 27, ThemePreference::Oscura);
+    assert_eq!(line_text(&elapsed[2]), "◆ 验证重试策略 10m approval");
     rows[1].segment_started_at = Some("invalid".into());
     rows[1].status = AgentStatus::PendingInit;
     let lines = paint_group(&subagent_plan(&rows), 27, ThemePreference::Oscura);
@@ -1458,8 +1461,8 @@ fn rail7b1_interrupted_and_status_colors() {
         }
         for (x, y, expected) in [
             (24, 1, c.muted),
-            (16, 2, approval),
-            (25, 2, c.muted),
+            (19, 2, approval),
+            (15, 2, c.muted),
             (21, 4, c.accent_error),
             (16, 6, c.muted),
             (19, 7, c.muted),
@@ -1516,14 +1519,14 @@ fn rail7b1_widths_preserve_identity_and_whole_words() {
             assert_eq!(text.contains(suffix), width >= 7, "{width}: {text}");
             assert_eq!(text.contains(" approval"), width >= 16, "{width}: {text}");
             assert_eq!(
-                text.ends_with(" approval 2m"),
+                text.contains(&format!("{suffix} 2m")) && text.ends_with(" approval"),
                 width >= 19,
                 "{width}: {text}"
             );
             let identity = text
-                .trim_end_matches(" 2m")
                 .trim_end_matches(" approval")
                 .trim_end()
+                .trim_end_matches(" 2m")
                 .trim_end_matches(suffix)
                 .trim_start_matches('◆')
                 .trim_start()

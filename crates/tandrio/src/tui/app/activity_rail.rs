@@ -371,14 +371,17 @@ fn subagent_line(
     if !suffix.is_empty() {
         spans.push(styled(suffix, c.muted));
     }
-    if right > 0 {
+    // The clock measures the running segment, not time waiting for approval.
+    // Keep it beside the identity whenever a separate status occupies the right edge.
+    if let Some(time) = elapsed {
+        if status.is_none() {
+            spans.push(Span::raw(" ".repeat(padding)));
+        }
+        spans.push(styled(format!(" {time}"), c.muted));
+    }
+    if let Some(word) = status {
         spans.push(Span::raw(" ".repeat(padding)));
-        if let Some(word) = status {
-            spans.push(styled(format!(" {word}"), status_fg));
-        }
-        if let Some(time) = elapsed {
-            spans.push(styled(format!(" {time}"), c.muted));
-        }
+        spans.push(styled(format!(" {word}"), status_fg));
     }
     Line::from(spans)
 }
