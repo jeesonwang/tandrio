@@ -4700,6 +4700,43 @@ mod rail7b2_tests {
     }
 
     #[test]
+    fn rail7b2_held_shortcut_explains_how_to_retry_after_switching_views() {
+        for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
+            let mut rt = test_runtime();
+            let mut v = approval_view(120, 36, None);
+            let (ask, mut rx) = approval_ask(Some("reviewer"));
+            let id = Some(ask.prompt_id);
+            queue_permission_ask(&mut rt, &mut v, ask);
+            paint_approval(&rt, &mut v);
+            let mut reader = TerminalEventCapture::default();
+            let start = Instant::now();
+            let stale = reader.capture_at(key('y'), id, start);
+            reader
+                .capture(key_code(KeyCode::F(6)), id)
+                .route(&rt, &mut v);
+            assert_eq!(stale.route(&rt, &mut v), None);
+            let held = Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+                kind,
+            ));
+            let now = start + Duration::from_millis(100);
+            assert_eq!(reader.capture_at(held, id, now).route(&rt, &mut v), None);
+            paint_approval(&rt, &mut v);
+            assert!(buffer_has(&v, "Release"), "{kind:?}: {}", v.test_backend());
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+            let retry = reader.capture_at(key('y'), id, now + crate::ui::LEGACY_KEY_IDLE_UNLOCK);
+            assert!(matches!(
+                retry.route(&rt, &mut v),
+                Some(InputEvent::PermissionAction {
+                    action: crate::ui::PermissionAction::AllowOnce,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
     fn rail7b2_removed_view_rejects_captured_input_on_same_prompt() {
         let mut rt = test_runtime();
         let mut v = approval_view(120, 36, Some("/root/b"));

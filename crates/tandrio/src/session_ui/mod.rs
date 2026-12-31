@@ -136,6 +136,8 @@ pub(crate) trait TerminalEvents {
     fn clear_stale_left_release(&mut self) {}
 
     fn permission_shortcut_blocked(&mut self, _prompt_id: uuid::Uuid) {}
+
+    fn permission_shortcut_held(&mut self, _prompt_id: uuid::Uuid) {}
 }
 
 impl TerminalEvents for NullView {}
@@ -164,6 +166,10 @@ impl TerminalEvents for TuiView {
 
     fn permission_shortcut_blocked(&mut self, prompt_id: uuid::Uuid) {
         self.show_permission_shortcut_hint(prompt_id);
+    }
+
+    fn permission_shortcut_held(&mut self, prompt_id: uuid::Uuid) {
+        self.show_permission_hold_hint(prompt_id);
     }
 
     fn can_interrupt_transition(

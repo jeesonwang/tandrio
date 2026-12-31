@@ -620,6 +620,7 @@ impl TerminalEventCapture {
                 }
                 KeyEventKind::Repeat => {
                     prompt_id = self.keys.get_mut(&code).map(|entry| {
+                        held_since = Some(entry.pressed_at);
                         entry.last_seen = now;
                         entry.prompt_id
                     });
@@ -719,6 +720,9 @@ impl CapturedTerminalEvent {
             .held_since
             .is_some_and(|at| view.stale_permission_hold(at))
         {
+            if let Some(id) = self.prompt_id {
+                view.permission_shortcut_held(id);
+            }
             return None;
         }
         // Check F6 against the new entry using the start of the burst,
