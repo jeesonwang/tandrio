@@ -227,6 +227,9 @@ pub(super) fn paint_activity_group(
                     ("■", colors.muted)
                 }
                 RailItemState::Interrupted => ("∥", colors.muted),
+                RailItemState::Shutdown if plan.kind == RailGroupKind::Subagents => {
+                    ("○", colors.muted)
+                }
                 RailItemState::Shutdown => ("×", colors.muted),
                 RailItemState::Unknown => ("?", colors.muted),
             };
@@ -323,7 +326,7 @@ fn subagent_line(
             c.accent_error,
         ),
         RailItemState::Interrupted => (c.muted, c.muted, Some("interrupted"), c.muted),
-        RailItemState::Shutdown => (c.muted, c.muted, Some("shutdown"), c.muted),
+        RailItemState::Shutdown => (c.muted, c.muted, Some("closed"), c.muted),
         RailItemState::Completed => (c.accent_success, c.muted, None, c.muted),
         RailItemState::Running | RailItemState::Draining => (c.running, c.fg, None, c.muted),
         RailItemState::Pending | RailItemState::Unknown => (c.muted, c.fg, None, c.muted),

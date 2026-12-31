@@ -1413,7 +1413,7 @@ fn rail7b1_status_and_elapsed() {
     assert_eq!(line_text(&lines[3]), "◌ 检查变更范围");
     assert_eq!(line_text(&lines[4]), "! 运行集成测试       failed");
     assert_eq!(line_text(&lines[5]), "✓ 定位调用入口");
-    assert_eq!(line_text(&lines[7]), "× 核对接口文档     shutdown");
+    assert_eq!(line_text(&lines[7]), "○ 核对接口文档       closed");
     rows[1].segment_started_at = Some("2025-12-31T23:52:00Z".into());
     let elapsed = paint_group(&subagent_plan(&rows), 27, ThemePreference::Oscura);
     assert_eq!(line_text(&elapsed[2]), "◆ 验证重试策略 10m approval");
@@ -1465,7 +1465,7 @@ fn rail7b1_interrupted_and_status_colors() {
             (15, 2, c.muted),
             (21, 4, c.accent_error),
             (16, 6, c.muted),
-            (19, 7, c.muted),
+            (21, 7, c.muted),
         ] {
             assert_eq!(buf[(x, y)].fg, rgb(expected), "{theme:?} ({x},{y})");
         }
