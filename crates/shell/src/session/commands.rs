@@ -44,6 +44,8 @@ pub enum GuidanceHandoff {
 /// Read-only view of one runtime's input admission state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InboxProbe {
+    /// Read while the admission lock is held, including at final commit.
+    pub receiver: Option<tools::OwnerKey>,
     pub generation: u64,
     pub version: u64,
     pub steer: bool,

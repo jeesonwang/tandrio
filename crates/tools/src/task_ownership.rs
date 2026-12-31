@@ -32,6 +32,7 @@ struct Resident {
 
 #[derive(Default)]
 struct DirectoryState {
+    declined: HashMap<String, OwnerKey>,
     live: HashMap<String, Resident>,
     // Bind to both runtime generations, never to reusable agent paths.
     grants: HashMap<String, (OwnerKey, OwnerKey, u64)>,
@@ -324,6 +325,7 @@ impl TaskDirectory {
         if !transferable(&inner, id, from) {
             return Err(TransferError::Changed);
         }
+        state.declined.remove(id);
         state.serial += 1;
         let serial = state.serial;
         state
@@ -350,6 +352,10 @@ impl TaskDirectory {
                 }
             }
         }
+    }
+
+    pub fn storage_declined(&self, id: &str, from: &OwnerKey) -> bool {
+        self.0.lock().unwrap().declined.get(id) == Some(from)
     }
 
     pub fn receiver(&self, id: &str, from: &OwnerKey) -> Option<OwnerKey> {
@@ -439,15 +445,37 @@ impl TransferReservation {
         let mut state = self.directory.0.lock().unwrap();
         for (id, serial) in self.ids.iter().zip(&self.serials) {
             if state.grants.get(id).is_some_and(|(_, _, s)| s == serial) {
+                state.declined.insert(id.clone(), self.from.clone());
                 state.grants.remove(id);
             }
         }
     }
 
+    /// Called after releasing admission locks and before acknowledging the
+    /// turn. Metadata writers independently publish the same decision first.
+    pub async fn publish(&self) -> Result<(), TransferError> {
+        if !self.committed.load(Ordering::Acquire) {
+            return Err(TransferError::Changed);
+        }
+        let publish = self
+            .prepared
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(PreparedLogs::publisher);
+        if let Some(publish) = publish {
+            tokio::task::spawn_blocking(publish)
+                .await
+                .map_err(|_| TransferError::Storage)?
+                .map_err(|_| TransferError::Storage)?;
+        }
+        Ok(())
+    }
+
     pub async fn prepare(&self) -> Result<(), TransferError> {
         if let Some((src, dst)) = &self.logs {
             let logs = src
-                .prepare_transfer(dst, &self.ids)
+                .prepare_transfer(dst, &self.ids, &self.commit_id, &self.to.session_id)
                 .await
                 .map_err(|_| TransferError::Storage)?;
             *self.prepared.lock().unwrap() = Some(logs);
@@ -492,15 +520,13 @@ impl TransferReservation {
         match (&self.logs, &a.log_store, &b.log_store) {
             (Some((old, new)), Some(s), Some(t)) if Arc::ptr_eq(old, s) && Arc::ptr_eq(new, t) => {
                 let mut prep = self.prepared.lock().unwrap();
-                if !s.transfer_logs(
+                s.transfer_logs(
                     t,
                     prep.as_mut().ok_or(TransferError::Storage)?,
                     &self.to.session_id,
                     &self.commit_id,
                     freeze,
-                ) {
-                    return Err(TransferError::Storage);
-                }
+                )?;
             }
             (None, None, None) => {
                 if !freeze() {
@@ -529,6 +555,8 @@ impl TransferReservation {
                 .services
                 .insert(id.clone(), Some(self.commit_id.clone()));
             b.unobserved.insert(id.clone());
+            a.received.remove(id);
+            b.received.insert(id.clone());
             state.grants.remove(id);
             dst.monitor_output(id, &task);
             if let Some(sink) = &b.event_sink {
@@ -821,6 +849,95 @@ mod tests {
             .is_empty());
     }
 
+    #[tokio::test]
+    async fn bg_p1_review_log_progress_is_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (child, parent) = pair();
+        let (tree, from, to) = tree(&child, &parent);
+        for r in [&child, &parent] {
+            r.set_log_store(Arc::new(
+                TaskLogStore::new_persistent(
+                    dir.path().join(r.owner_session_id().unwrap()),
+                    Default::default(),
+                )
+                .unwrap(),
+            ));
+        }
+        let id = service(&child, 0);
+        tree.authorize_service(&id, &from, &to, true, true).unwrap();
+        let reserve = || {
+            tree.reserve_transfer(std::slice::from_ref(&id), &from, &to)
+                .unwrap()
+        };
+        let old = reserve();
+        old.prepare().await.unwrap();
+        child.append_log_chunk(&id, b"heartbeat");
+        let revision = child.versioned_records().0;
+        assert_eq!(
+            old.commit_at(&child, revision, || panic!("stale writer")),
+            Err(TransferError::Changed)
+        );
+        drop(old);
+        let next = reserve();
+        next.prepare().await.unwrap();
+        next.commit_at(&child, revision, || true).unwrap();
+        assert_eq!(
+            parent.read_task_log_page(&id, 0, 20).unwrap().content,
+            "heartbeat"
+        );
+    }
+
+    #[tokio::test]
+    async fn bg_p1_review_recover_after_persistent_metadata_fault() {
+        for receiver_failure in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (child, parent) = pair();
+            let (directory, from, to) = tree(&child, &parent);
+            let src = root.path().join("child.jsonl");
+            let dst = root.path().join("parent.jsonl");
+            let store = |path: &std::path::Path| {
+                Arc::new(TaskLogStore::new_persistent(path, Default::default()).unwrap())
+            };
+            child.set_log_store(store(&src));
+            parent.set_log_store(store(&dst));
+            let id = service(&child, 0);
+            child.log_store().unwrap().sync_meta().await.unwrap();
+            parent.log_store().unwrap().sync_meta().await.unwrap();
+            let failed = if receiver_failure { &dst } else { &src };
+            let meta = crate::tasks_meta_path_for(failed);
+            let previous = std::fs::read(&meta).unwrap();
+            std::fs::remove_file(&meta).unwrap();
+            std::fs::create_dir(&meta).unwrap();
+            directory
+                .authorize_service(&id, &from, &to, true, true)
+                .unwrap();
+            let batch = directory
+                .reserve_transfer(std::slice::from_ref(&id), &from, &to)
+                .unwrap();
+            batch.prepare().await.unwrap();
+            batch
+                .commit_at(&child, child.versioned_records().0, || true)
+                .unwrap();
+            child.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+            let receiver = parent.log_store().unwrap();
+            let sender = child.log_store().unwrap();
+            assert_eq!(receiver.sync_meta().await.is_err(), receiver_failure);
+            assert_eq!(sender.sync_meta().await.is_err(), !receiver_failure);
+            // Simulate reopening with the last successfully installed metadata.
+            receiver.quiesce_for_delete().await;
+            sender.quiesce_for_delete().await;
+            std::fs::remove_dir(&meta).unwrap();
+            std::fs::write(&meta, previous).unwrap();
+            assert!(TaskLogStore::recover_persisted_tasks(&src)
+                .unwrap()
+                .is_empty());
+            let restored = store(&dst);
+            let recovered = restored.recovered_snapshots();
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(recovered[0].termination, Some(TerminationReason::Exited(7)));
+            assert!(restored.has_transfer(&recovered[0]));
+        }
+    }
     fn sample(registry: &TaskRegistry, name: &str) -> crate::ToolContext {
         let mut ctx = crate::ToolContext::new(Default::default(), Default::default());
         ctx.execution_owner.session_id = registry.owner_session_id().unwrap();

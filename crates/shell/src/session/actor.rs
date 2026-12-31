@@ -2310,7 +2310,11 @@ impl SessionActor {
         let mut result = CommitAnswer::Interrupted;
         let drainer = self.turn_ctx.inbox_drainer.clone();
         with_inbox(&drainer, &input.key, |current| {
-            if current != input.inbox {
+            if current != input.inbox
+                || transfer
+                    .as_ref()
+                    .is_some_and(|batch| current.receiver.as_ref() != Some(&batch.to))
+            {
                 result = CommitAnswer::Retry;
                 return;
             }
@@ -5234,6 +5238,21 @@ impl SessionActor {
         }
         let mut outcome = frozen.candidate.clone();
         for error in worker_error.into_iter().chain(checkpoint_error) {
+            if frozen
+                .report
+                .as_ref()
+                .is_some_and(|report| !report.handoffs.is_empty())
+            {
+                // The owner's obligations have already changed. Surface a
+                // late maintenance failure without rewriting that decision.
+                tracing::warn!(%error,"post-handoff finalization failed");
+                let _ = self.turn_ctx.events.send(SessionEvent::Notice {
+                    text: format!(
+                        "Service handoff committed. Turn cleanup reported an error: {error}"
+                    ),
+                });
+                continue;
+            }
             match &mut outcome {
                 TurnOutcome::Completed { .. } | TurnOutcome::Empty => {
                     outcome = TurnOutcome::Error { message: error }
@@ -11285,7 +11304,16 @@ impl SessionActor {
                 }
                 Some(SessionCommand::CommitBackgroundTurn { ticket, respond_to }) => {
                     if !respond_to.is_closed() {
-                        let _ = respond_to.send(self.commit_background_turn(*ticket));
+                        let transfer = ticket.transfer.clone();
+                        let answer = self.commit_background_turn(*ticket);
+                        if let Some(transfer) =
+                            transfer.filter(|_| matches!(answer, CommitAnswer::Committed(_)))
+                        {
+                            if transfer.publish().await.is_err() {
+                                let _=self.turn_ctx.events.send(SessionEvent::Notice{text:"Service handoff committed in memory. Durable recovery is unconfirmed.".into()});
+                            }
+                        }
+                        let _ = respond_to.send(answer);
                     }
                 }
                 Some(SessionCommand::ClaimBackgroundInput { input, respond_to }) => {
@@ -13546,7 +13574,7 @@ mod tests {
     async fn service_order(exit_first: bool, cancel: bool, retry_delivery: bool) {
         use tools::{OwnerKey, TaskDirectory, TaskRegistry, TerminationReason::Exited};
         let dir = tempfile::tempdir().unwrap();
-        let (mut actor, key, _rx, _events) = bg_actor(&dir).await;
+        let (mut actor, key, rx, _events) = bg_actor(&dir).await;
         actor.turn_ctx.finish_policy = tools::FinishPolicy::ChildBlock;
         let child = actor.turn_ctx.bridge.tasks.clone();
         let parent = Arc::new(TaskRegistry::new());
@@ -13594,6 +13622,17 @@ mod tests {
         directory
             .authorize_service(&id, &from, &to, true, true)
             .unwrap();
+        let inbox = Arc::new(RaceInbox::default());
+        inbox.probe.lock().unwrap().receiver = Some(to.clone());
+        actor.turn_ctx.inbox_drainer = Some(inbox.clone());
+        let stale = bg_ticket(&mut actor, &key);
+        inbox.probe.lock().unwrap().receiver = None;
+        assert!(matches!(
+            actor.commit_background_turn(stale),
+            CommitAnswer::Retry
+        ));
+        assert_eq!(directory.lookup(&id), Some(from.clone()));
+        inbox.probe.lock().unwrap().receiver = Some(to.clone());
         let ticket = bg_ticket(&mut actor, &key);
         // The ticket is the barrier between check and freeze. Commit can
         // race only after the receiver has actually reserved its slot.
@@ -13651,6 +13690,14 @@ mod tests {
             id: id.clone(),
             snapshot: snapshots[0].clone(),
         });
+        if !exit_first && retry_delivery {
+            c.commit_rewind_view(2, &[], r, &Default::default());
+            assert_eq!(
+                c.quarantined_count(),
+                0,
+                "idle receiver owns the task across rewind"
+            );
+        }
         let (draft, ids) = c.reserve_next_batch(1, 16384).unwrap();
         if retry_delivery {
             c.rollback_reservation(&ids, &draft.delivery_id);
@@ -13681,6 +13728,18 @@ mod tests {
         let proof = r.record_snapshot(&id).unwrap().observed.unwrap();
         assert_eq!(proof.anchor.session_id, owner.session_id);
         assert_eq!(proof.delivery.owner_session_id, Some(owner.session_id));
+        if !exit_first {
+            stop_bg_worker(&mut actor).await;
+            actor
+                .handle_turn_finished(TurnFinished {
+                    key,
+                    outcome: TurnOutcome::Empty,
+                    worker_error: None,
+                    checkpoint_error: Some("late failure".into()),
+                })
+                .await;
+            assert!(matches!(rx.await.unwrap(), TurnOutcome::Completed { .. }));
+        }
         close_bg_actor(actor).await;
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

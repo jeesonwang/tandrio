@@ -1,3 +1,7 @@
+#[path = "handoff_journal.rs"]
+mod handoff;
+use crate::TransferError;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -464,6 +468,7 @@ fn expired_ids<'a>(entries: impl Iterator<Item = (&'a String, Option<u64>, bool)
 
 #[derive(Default)]
 struct Ledger {
+    pending: Vec<handoff::Pending>,
     // Charged until the FIFO accepts the deletion. Failed unlinks return here.
     pending_unlinks: Vec<(String, u64)>,
     tasks: HashMap<String, TaskEntry>,
@@ -488,6 +493,7 @@ enum StoreBackend {
 }
 
 pub struct TaskLogStore {
+    transfer_lock: Arc<tokio::sync::Mutex<()>>,
     config: TaskLogConfig,
     backend: StoreBackend,
     ledger: Arc<Mutex<Ledger>>,
@@ -502,9 +508,24 @@ pub struct TaskLogStore {
 /// File preparation runs on the worker before the actor takes its close locks.
 /// The receiver cannot read the file until its ledger entry is published.
 pub(crate) struct PreparedLogs {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    journal: Option<(handoff::Pending, handoff::Pending)>,
     links: Vec<(PathBuf, PathBuf)>,
     lengths: Vec<(String, u64)>,
     committed: bool,
+}
+
+impl PreparedLogs {
+    pub(crate) fn publisher(&self) -> impl FnOnce() -> io::Result<()> + Send + 'static {
+        let decision = self.journal.as_ref().map(|(journal, _)| journal.clone());
+        move || {
+            if let Some(journal) = decision {
+                journal.publish()
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Drop for PreparedLogs {
@@ -514,7 +535,16 @@ impl Drop for PreparedLogs {
         }
         let committed = self.committed;
         let links = std::mem::take(&mut self.links);
+        let guard = self.guard.take();
+        let journal = self.journal.take();
         let cleanup = move || {
+            let _guard = guard;
+            if !committed {
+                if let Some((a, b)) = journal {
+                    let _ = std::fs::remove_file(a.path);
+                    let _ = std::fs::remove_file(b.path);
+                }
+            }
             for (src, dst) in links {
                 let _ = std::fs::remove_file(if committed { src } else { dst });
             }
@@ -532,8 +562,17 @@ impl TaskLogStore {
         self: &Arc<Self>,
         target: &Arc<Self>,
         ids: &[String],
+        commit_id: &str,
+        owner: &str,
     ) -> io::Result<PreparedLogs> {
+        let mut decision = handoff::Decision {
+            owner: owner.into(),
+            commit_id: commit_id.into(),
+            entries: vec![],
+        };
         let mut prep = PreparedLogs {
+            guard: Some(target.transfer_lock.clone().lock_owned().await),
+            journal: None,
             links: vec![],
             lengths: vec![],
             committed: false,
@@ -548,6 +587,12 @@ impl TaskLogStore {
                     .tasks
                     .get(id)
                     .ok_or_else(|| io::Error::other("missing log"))?;
+                let mut snapshot = entry
+                    .snapshot
+                    .clone()
+                    .ok_or_else(|| io::Error::other("missing transfer origin"))?;
+                snapshot.output_bytes = entry.total_stream_bytes;
+                decision.entries.push(snapshot);
                 prep.lengths.push((id.clone(), entry.total_stream_bytes));
             }
         }
@@ -572,6 +617,11 @@ impl TaskLogStore {
                 std::fs::hard_link(&src, &dst)?;
                 prep.links.push((src, dst));
             }
+            let (src, dst) = prep
+                .links
+                .first()
+                .ok_or_else(|| io::Error::other("empty transfer"))?;
+            prep.journal = Some(decision.prepare(src.parent().unwrap(), dst.parent().unwrap())?);
             Ok(prep)
         })
         .await?
@@ -586,20 +636,20 @@ impl TaskLogStore {
         owner: &str,
         commit_id: &str,
         freeze: impl FnOnce() -> bool,
-    ) -> bool {
+    ) -> Result<(), TransferError> {
         let mut src = self.ledger.lock().unwrap();
         let mut dst = target.ledger.lock().unwrap();
         let mut bytes = 0u64;
         for (id, version) in &prepared.lengths {
             let Some(entry) = src.tasks.get(id) else {
-                return false;
+                return Err(TransferError::Storage);
             };
-            if entry.total_stream_bytes != *version
-                || entry.terminal
-                || dst.tasks.contains_key(id)
-                || entry.total_log_bytes > target.config.task_limit_bytes
+            if entry.total_stream_bytes != *version || entry.terminal {
+                return Err(TransferError::Changed);
+            }
+            if dst.tasks.contains_key(id) || entry.total_log_bytes > target.config.task_limit_bytes
             {
-                return false;
+                return Err(TransferError::Storage);
             }
             bytes = bytes.saturating_add(entry.total_log_bytes);
         }
@@ -608,9 +658,15 @@ impl TaskLogStore {
                 .config
                 .session_limit_bytes
                 .saturating_sub(target.session_used.load(Ordering::Acquire))
-            || !freeze()
         {
-            return false;
+            return Err(TransferError::Storage);
+        }
+        if !freeze() {
+            return Err(TransferError::Changed);
+        }
+        if let Some((a, b)) = &prepared.journal {
+            src.pending.push(a.clone());
+            dst.pending.push(b.clone());
         }
         for (id, _) in &prepared.lengths {
             let mut entry = src.tasks.remove(id).unwrap();
@@ -630,7 +686,7 @@ impl TaskLogStore {
         self.session_used.fetch_sub(bytes, Ordering::AcqRel);
         target.session_used.fetch_add(bytes, Ordering::AcqRel);
         prepared.committed = true;
-        true
+        Ok(())
     }
 
     pub fn new_persistent(
@@ -641,7 +697,8 @@ impl TaskLogStore {
         let sidecar_dir = task_dir_for(&session_path);
         create_private_dir(&sidecar_dir)?;
         let mut transfers = HashMap::new();
-        let recovered = Self::load_persisted_tasks(&session_path, &mut transfers)?;
+        let mut pending = vec![];
+        let recovered = Self::load_persisted_tasks(&session_path, &mut transfers, &mut pending)?;
 
         let (writer_tx, mut writer_rx) =
             mpsc::channel::<WriterMsg>(config.writer_queue_capacity.max(1));
@@ -652,7 +709,10 @@ impl TaskLogStore {
         let sidecar_dir_worker = sidecar_dir.clone();
         let session_path_worker = session_path.clone();
 
-        let mut restored = Ledger::default();
+        let mut restored = Ledger {
+            pending,
+            ..Default::default()
+        };
         let mut restored_bytes = 0u64;
         for snapshot in recovered {
             let id = snapshot.id.clone();
@@ -892,6 +952,7 @@ impl TaskLogStore {
             },
             ledger,
             session_used,
+            transfer_lock: Arc::default(),
             meta_sync_lock: tokio::sync::Mutex::new(()),
             metadata_error: AtomicBool::new(false),
             append_lock: Mutex::new(()),
@@ -1019,6 +1080,7 @@ impl TaskLogStore {
             ledger: Arc::new(Mutex::new(Ledger::default())),
             recovery_pending: AtomicBool::new(false),
             session_used: Arc::new(AtomicU64::new(0)),
+            transfer_lock: Arc::default(),
             meta_sync_lock: tokio::sync::Mutex::new(()),
             metadata_error: AtomicBool::new(false),
             append_lock: Mutex::new(()),
@@ -1362,7 +1424,7 @@ impl TaskLogStore {
     pub async fn sync_meta(&self) -> io::Result<()> {
         let _sync = self.meta_sync_lock.lock().await;
         let permit = self.retirement_permit().await;
-        let meta = {
+        let (meta, mut pending) = {
             let mut ledger = self.ledger.lock().unwrap();
             self.retire_history(&mut ledger, permit);
             let mut list = Vec::new();
@@ -1419,12 +1481,36 @@ impl TaskLogStore {
                     list.push(snap);
                 }
             }
-            PersistedTasksFormat::Wrapped {
-                tasks: list,
-                transfers,
-                local_groups,
+            let mut pending = ledger.pending.clone();
+            for journal in &mut pending {
+                if journal.receiver {
+                    for entry in &mut journal.decision.entries {
+                        if let Some(latest) = list.iter().find(|s| s.id == entry.id) {
+                            *entry = latest.clone();
+                        }
+                    }
+                }
             }
+            (
+                PersistedTasksFormat::Wrapped {
+                    tasks: list,
+                    transfers,
+                    local_groups,
+                },
+                pending,
+            )
         };
+        // Persist one shared decision before either independent index changes.
+        // Never hold a task, ledger, or tree lock while publishing it.
+        if !pending.is_empty() {
+            pending = tokio::task::spawn_blocking(move || -> io::Result<_> {
+                for journal in &pending {
+                    journal.publish()?;
+                }
+                Ok(pending)
+            })
+            .await??;
+        }
         let content = serde_json::to_vec_pretty(&meta)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -1450,6 +1536,30 @@ impl TaskLogStore {
                     "meta writer channel dropped",
                 ))
             });
+            if !pending.is_empty() {
+                let success = result.is_ok();
+                let ledger = self.ledger.clone();
+                tokio::task::spawn_blocking(move || -> io::Result<()> {
+                    for journal in pending {
+                        if success {
+                            match std::fs::remove_file(&journal.path) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                                Err(e) => return Err(e),
+                            }
+                            ledger
+                                .lock()
+                                .unwrap()
+                                .pending
+                                .retain(|p| p.path != journal.path);
+                        } else {
+                            journal.save_result()?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await??;
+            }
             self.metadata_error
                 .store(result.is_err(), Ordering::Release);
             return result;
@@ -1907,12 +2017,13 @@ impl TaskLogStore {
 
     /// Return the same visible history as a reopened session, without changing its sidecar.
     pub fn recover_persisted_tasks(session_path: &Path) -> io::Result<Vec<TaskRecordSnapshot>> {
-        Self::load_persisted_tasks(session_path, &mut HashMap::new())
+        Self::load_persisted_tasks(session_path, &mut HashMap::new(), &mut vec![])
     }
 
     fn load_persisted_tasks(
         session_path: &Path,
         stamps: &mut HashMap<String, TransferStamp>,
+        pending: &mut Vec<handoff::Pending>,
     ) -> io::Result<Vec<TaskRecordSnapshot>> {
         let sidecar_dir = task_dir_for(session_path);
         let dir_meta = match std::fs::symlink_metadata(&sidecar_dir) {
@@ -1928,25 +2039,18 @@ impl TaskLogStore {
         }
 
         let meta_path = tasks_meta_path_for(session_path);
-        let file_meta = match std::fs::symlink_metadata(&meta_path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        let parsed = match std::fs::symlink_metadata(&meta_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => PersistedTasksFormat::List(vec![]),
             Err(e) => return Err(e),
+            Ok(m) if m.is_file() => serde_json::from_reader(open_log_file_read(&meta_path)?)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "tasks.meta.json is a symlink or not a file",
+                ))
+            }
         };
-        if file_meta.file_type().is_symlink() || !file_meta.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "tasks.meta.json is a symlink or not a file",
-            ));
-        }
-
-        let mut file = open_log_file_read(&meta_path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-
-        let parsed: PersistedTasksFormat = serde_json::from_slice(&bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
         let (mut tasks, local_groups) = match parsed {
             PersistedTasksFormat::Wrapped {
                 tasks,
@@ -1960,6 +2064,7 @@ impl TaskLogStore {
             PersistedTasksFormat::Map(map) => (map.into_values().collect(), HashMap::new()),
         };
 
+        *pending = handoff::recover(&sidecar_dir, &mut tasks, stamps)?;
         let mut seen = std::collections::HashSet::new();
         if tasks.iter().any(|task| !seen.insert(&task.id)) {
             return Err(io::Error::new(

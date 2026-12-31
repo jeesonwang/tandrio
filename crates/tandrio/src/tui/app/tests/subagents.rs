@@ -2917,6 +2917,35 @@ fn child_task_activity_is_scoped_by_owner_and_outlives_the_agent_turn() {
 }
 
 #[test]
+fn bg_p1_review_handoff_removes_old_task_from_rail() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    let child = running_snapshot(AgentStatus::Running);
+    v.bind_rail_tasks(&child.root_session_id, 1);
+    v.set_subagents(std::slice::from_ref(&child));
+    v.seed_child_tasks(HashSet::from([
+        (OPEN_AGENT_SID.into(), "b-service".into()),
+        ("sibling".into(), "b-service".into()),
+    ]));
+    let report = serde_json::from_value(serde_json::json!({
+        "owner_agent_path":OPEN_AGENT,
+        "handoffs":[{"commit_id":"handoff","previous_session_id":OPEN_AGENT_SID,
+        "owner_session_id":child.root_session_id,"task":{"task_id":"b-service","status":"running"}}]
+    }))
+    .unwrap();
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "end".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "ok".into(),
+        },
+        report: Some(Arc::new(report)),
+    }));
+    assert_eq!(
+        v.child_tasks,
+        HashSet::from([("sibling".into(), "b-service".into())])
+    );
+}
+
+#[test]
 fn child_task_activity_unload_clears_old_owner_even_after_fast_reload() {
     let mut v = TuiView::headless_for_test(90, 24);
     let mut child = running_snapshot(AgentStatus::Completed);

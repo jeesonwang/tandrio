@@ -135,6 +135,10 @@ impl TaskCheckSnapshot {
         let ids: Vec<_> = self.actions.keys().cloned().collect();
         let mut target = None;
         for id in &ids {
+            if directory.storage_declined(id, &from) {
+                self.report.handoff_error = Some(tools::TransferError::Storage.to_string());
+                return None;
+            }
             let receiver = directory.receiver(id, &from);
             let purpose = if receiver.is_some() {
                 Purpose::RetainedService

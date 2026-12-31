@@ -818,6 +818,7 @@ struct NativeReap {
 struct RegistryInner {
     // Only the original output pump and waiter follow these routes.
     // Queries, stop requests, observations and cleanup always stay local.
+    received: std::collections::HashSet<String>,
     management: ownership::Management,
     forwarded: HashMap<String, TaskRegistry>,
     incoming: usize,
@@ -886,6 +887,7 @@ impl TaskRegistry {
             stall_notify: Arc::new(Notify::new()),
             native_shutdown: CancellationToken::new(),
             inner: Arc::new(Mutex::new(RegistryInner {
+                received: Default::default(),
                 management: Default::default(),
                 forwarded: HashMap::new(),
                 incoming: 0,
@@ -2076,6 +2078,16 @@ impl TaskRegistry {
     }
 
     /// A restored log has no process handle for this registry to manage.
+    pub fn received_service(&self, id: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.received.contains(id)
+            || inner.log_store.as_ref().is_some_and(|store| {
+                store.record_snapshot(id).is_some_and(|s| {
+                    s.owner_session_id == inner.owner_session_id && store.has_transfer(&s)
+                })
+            })
+    }
+
     pub fn is_log_only(&self, id: &str) -> bool {
         let inner = self.inner.lock().expect("task registry");
         !inner.tasks.contains_key(id)
@@ -3171,6 +3183,7 @@ fn prune_completed_locked(inner: &mut RegistryInner) {
     }
     for (id, _) in eligible.into_iter().take(remove_count) {
         inner.tasks.remove(&id);
+        inner.received.remove(&id);
         inner.terminal_at.remove(&id);
     }
     // The log index outlives the in-memory task. Keep confirmations for

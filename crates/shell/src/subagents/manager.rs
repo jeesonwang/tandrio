@@ -2270,7 +2270,19 @@ impl NodeInboxDrainer {
         {
             return false;
         }
+        let receiver = node.parent_session_id.as_ref().and_then(|parent| {
+            let live = state.runtimes_by_session.get(parent)?;
+            (!live.stopping
+                && state.nodes_by_session.get(parent).is_some_and(|n| {
+                    !matches!(n.status, AgentStatus::Shutdown | AgentStatus::PendingInit)
+                }))
+            .then(|| tools::OwnerKey {
+                session_id: parent.clone(),
+                generation: live.runtime_gen,
+            })
+        });
         visit(crate::InboxProbe {
+            receiver,
             generation: self.runtime_gen,
             version: node.inbox.revision,
             steer: node.inbox.has_pending_steer(),

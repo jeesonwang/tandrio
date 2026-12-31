@@ -1305,7 +1305,12 @@ impl SessionTaskCoordinator {
         let mut discarded = Vec::new();
         let mut confirmed = Vec::new();
         for record in self.tasks.values_mut() {
-            let retained_call = surviving_launches.contains(&record.task_id)
+            // A transferred service has no receiver-side launch call. Its
+            // obligation survives rewind independently of an imported call ID.
+            // Discarded tasks and invalidated submission proofs still follow
+            // the normal branch checks below.
+            let retained_call = registry.received_service(&record.task_id)
+                || surviving_launches.contains(&record.task_id)
                 || record
                     .origin_bash_call_id
                     .as_ref()

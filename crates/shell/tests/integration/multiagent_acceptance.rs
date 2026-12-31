@@ -14728,3 +14728,123 @@ with socket.create_connection(('127.0.0.1',int(Path('address').read_text())),tim
     assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
     f.root_handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn bg_p1_review_host_supervision_after_interrupt() {
+    let started = Arc::new(Notify::new());
+    let (kill, _, tx) = deferred_call();
+    let f = HostFixture::new(
+        vec![kill, completed("emergency stop requested")],
+        vec![(
+            "default",
+            vec![vec![
+                calls_response(vec![tool_call(
+                    "cmd",
+                    "bash",
+                    json!({"command":"sleep 60","block_until_ms":0}),
+                )]),
+                gated_text(started.clone(), Arc::new(Notify::new()), "discard"),
+            ]],
+        )],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w.with_background_task_auto_wake(false),
+    )
+    .await;
+    f.root_handle.begin_idle_checkpoint_for_test(1);
+    let ctrl = f.control();
+    spawn_worker(ctrl.as_ref()).await;
+    timeout(Duration::from_secs(6), started.notified())
+        .await
+        .unwrap();
+    let child = snap_by_path(ctrl.as_ref(), WORKER).await;
+    let tasks = f.observed(&child.session_id).tasks.unwrap();
+    let id = tasks.running_snapshots()[0].id.clone();
+    assert!(f
+        .root_handle
+        .authorize_supervised_stop(&child.session_id, &id)
+        .is_err());
+    ctrl.cancel_agent(WORKER).await.unwrap();
+    wait_for_status(ctrl.as_ref(), WORKER, AgentStatus::Interrupted).await;
+    f.root_handle
+        .authorize_supervised_stop(&child.session_id, &id)
+        .unwrap();
+    answer_call(tx, tool_call("rescue", "kill_task", json!({"task_id":id})));
+    let result = prompt_outcome(&f.root_handle, "rescue", "supervise the failed child").await;
+    assert!(
+        matches!(result, TurnOutcome::Completed { .. }),
+        "{result:?}"
+    );
+    let record = tasks.record_snapshot(&id).unwrap();
+    assert_eq!(
+        record.termination,
+        Some(tools::TerminationReason::ModelStopped)
+    );
+    assert!(record.observed.is_none());
+    assert!(f
+        .root_handle
+        .tasks()
+        .unwrap()
+        .record_snapshot(&id)
+        .is_none());
+    assert!(tool_result_by_id(
+        &f.root_probe.captured_requests().last().unwrap().items,
+        "rescue"
+    )
+    .content
+    .contains("Verification remains"));
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bg_p1_review_receiver_observes_exit_seven() {
+    let dir = tempfile::tempdir().unwrap();
+    let (answer, started, tx) = deferred_call();
+    let f = HostFixture::new(
+        vec![completed("reviewed")],
+        vec![(
+            "default",
+            vec![vec![barrier_bash(dir.path(), "service", 7), answer]],
+        )],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w.with_background_task_auto_wake(false),
+    )
+    .await;
+    f.root_handle.begin_idle_checkpoint_for_test(1);
+    spawn_worker(f.control().as_ref()).await;
+    timeout(Duration::from_secs(6), started.notified())
+        .await
+        .unwrap();
+    let child = snap_by_path(f.control().as_ref(), WORKER).await;
+    let old = f.observed(&child.session_id).tasks.unwrap();
+    let id = old.running_snapshots()[0].id.clone();
+    f.root_handle
+        .authorize_retained_service(&child.session_id, &id, true)
+        .unwrap();
+    tx.send(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant("ready", vec![]),
+    }])
+    .unwrap();
+    let result = worker_result(&f, "ready").await;
+    let parent = f.root_handle.tasks().unwrap();
+    assert_eq!(
+        result.background_tasks.unwrap().handoffs[0].task.task_id,
+        id
+    );
+    std::fs::write(dir.path().join("service.release"), "").unwrap();
+    wait_until("parent receives exit 7", || {
+        parent.record_snapshot(&id).unwrap().termination
+            == Some(tools::TerminationReason::Exited(7))
+    })
+    .await;
+    assert!(old.record_snapshot(&id).is_none());
+    assert!(parent.record_snapshot(&id).unwrap().observed.is_none());
+    let outcome = prompt_outcome(&f.root_handle, "verify", "check service").await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    let proof = parent.record_snapshot(&id).unwrap().observed.unwrap();
+    assert_eq!(proof.anchor.turn_id, "verify");
+    assert_eq!(proof.delivery.owner_session_id, parent.owner_session_id());
+    let requests = f.root_probe.captured_requests();
+    assert_eq!(requests.iter().filter(|q|q.items.iter().any(|i|matches!(i,ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|e|e.task_id==id && e.exit_code==Some(7))))).count(),1);
+    f.root_handle.shutdown().await.unwrap();
+}
