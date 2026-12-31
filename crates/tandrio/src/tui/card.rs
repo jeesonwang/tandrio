@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
+use super::overlays::permission::ApprovalAnchor;
 use super::wrap_display;
 use crate::config::ThemePreference;
 #[cfg(test)]
@@ -208,6 +209,8 @@ pub(crate) struct PermissionCardState {
     /// Diff carried by this prompt when the visible transcript does not own the edit.
     pub(crate) inline_edit: Vec<super::tool_display::ToolLogicalLine>,
     pub(crate) body_scroll: usize,
+    pub(crate) body_anchor: Option<ApprovalAnchor>,
+    pub(crate) collapsed_anchor: Option<ApprovalAnchor>,
     pub(crate) selected: usize,
     pub(crate) hovered: Option<usize>,
 }
@@ -245,6 +248,8 @@ impl PermissionCardState {
             edit_preview: false,
             inline_edit: Vec::new(),
             body_scroll: 0,
+            body_anchor: None,
+            collapsed_anchor: None,
             selected: 0,
             hovered: None,
         }

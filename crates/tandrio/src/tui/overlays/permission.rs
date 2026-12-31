@@ -1,6 +1,12 @@
 mod content;
+mod paging;
 pub(crate) use content::{
-    approval_content, may_omit_scope, ApprovalContent, ApprovalPart, ApprovalRow,
+    approval_content, command_rows, may_omit_scope, ApprovalAnchor, ApprovalContent, ApprovalPart,
+    ApprovalRow, PLAIN_COMMAND_LIMIT,
+};
+use paging::page_approval;
+pub(crate) use paging::{
+    anchor_row, command_page, set_approval_expanded, CommandPage, CommandViewport,
 };
 
 use std::time::Instant;
@@ -21,8 +27,8 @@ use crate::tui::card::{
 use crate::tui::clipboard::CopyKind;
 use crate::tui::input_box::edit_window;
 use crate::tui::text_selection::{
-    drag_hit, drag_range, selected_cell_range, selected_text, Edge, SelectableLine,
-    SelectionJoiner, TextHit, TextSelection,
+    drag_hit, drag_range, selected_cell_range, selected_segments, selected_text,
+    selected_text_with_omissions, Edge, SelectableLine, SelectionJoiner, TextHit, TextSelection,
 };
 use crate::tui::wrap::{wrap_spans_with_options, WrapOptions};
 use crate::tui::{LineStyle, MdSpan};
@@ -36,6 +42,7 @@ pub(crate) struct PermissionTextSelectionState {
     pub started_blank: bool,
     pub area: Rect,
     pub lines: Vec<Option<SelectableLine>>,
+    pub omissions: Vec<Vec<std::ops::Range<usize>>>,
 }
 
 pub(crate) fn set_guidance_active(view: &mut TuiView, active: bool) {
@@ -74,26 +81,15 @@ pub(crate) fn scroll_preview_or_body(view: &mut TuiView, step: i32) {
 }
 
 fn handle_guidance_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent> {
-    match key.code {
-        KeyCode::PageUp => {
-            let step = if view.permission.as_ref().is_some_and(|s| s.edit_preview) {
-                view.transcript_page_step()
-            } else {
-                page(view) as i32
-            };
-            scroll_preview_or_body(view, -step);
-            return None;
+    if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+        let direction = if key.code == KeyCode::PageUp { -1 } else { 1 };
+        if view.permission.as_ref()?.edit_preview {
+            let step = view.transcript_page_step();
+            scroll_preview_or_body(view, direction * step);
+        } else {
+            page_approval(view, direction);
         }
-        KeyCode::PageDown => {
-            let step = if view.permission.as_ref().is_some_and(|s| s.edit_preview) {
-                view.transcript_page_step()
-            } else {
-                page(view) as i32
-            };
-            scroll_preview_or_body(view, step);
-            return None;
-        }
-        _ => {}
+        return None;
     }
     if overlay_blocks_modified_char(&key) {
         return None;
@@ -219,23 +215,6 @@ pub(crate) fn handle_key(
         return None;
     }
     match key.code {
-        // Page through the inline edit and path, then continue in the transcript.
-        KeyCode::PageUp if state.edit_preview && !state.expanded && state.body_scroll == 0 => {
-            let step = view.transcript_page_step();
-            scroll_preview_or_body(view, -step);
-            None
-        }
-        KeyCode::PageDown
-            if state.edit_preview
-                && !state.expanded
-                && view
-                    .painted_approval_body_len()
-                    .is_some_and(|len| state.body_scroll.saturating_add(page(view)) >= len) =>
-        {
-            let step = view.transcript_page_step();
-            scroll_preview_or_body(view, step);
-            None
-        }
         KeyCode::Up | KeyCode::Char('k' | 'K') if state.edit_preview => {
             scroll_preview_or_body(view, -1);
             None
@@ -245,11 +224,11 @@ pub(crate) fn handle_key(
             None
         }
         KeyCode::PageUp => {
-            scroll(view, -(page(view) as i32));
+            page_approval(view, -1);
             None
         }
         KeyCode::PageDown => {
-            scroll(view, page(view) as i32);
+            page_approval(view, 1);
             None
         }
         KeyCode::Up | KeyCode::Char('k' | 'K') => {
@@ -261,11 +240,7 @@ pub(crate) fn handle_key(
             None
         }
         KeyCode::Left | KeyCode::Right if state.classifier_reason.is_some() => {
-            view.invalidate_permission_input();
-            let state = view.permission.as_mut()?;
-            state.expanded = key.code == KeyCode::Right;
-            state.body_scroll = 0;
-            view.permission_text_selection = None;
+            set_approval_expanded(view, key.code == KeyCode::Right);
             None
         }
         KeyCode::Left | KeyCode::Right => None,
@@ -332,6 +307,7 @@ pub(crate) fn begin_text_selection(view: &mut TuiView, column: u16, row: u16) {
         held: true,
         started_blank: anchor.is_none(),
         area,
+        omissions: view.painted_approval_omissions(),
         lines,
     });
 }
@@ -350,10 +326,13 @@ pub(crate) fn copy_selection(view: &mut TuiView) -> bool {
     let Some(selection) = state.selection else {
         return false;
     };
-    let lines = state.lines.clone();
-    let Some(text) = selected_text(selection, |line| {
-        lines.get(line).and_then(|line| line.clone())
-    }) else {
+    let line = |i: usize| state.lines.get(i)?.clone();
+    let text = if state.omissions.iter().all(Vec::is_empty) {
+        selected_text(selection, line)
+    } else {
+        selected_text_with_omissions(selection, line, |i| state.omissions[i].clone())
+    };
+    let Some(text) = text else {
         return false;
     };
     if text.is_empty() {
@@ -540,7 +519,13 @@ pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
     view.permission_text_selection = None;
     view.invalidate_permission_input();
     let visible = page(view);
-    let delta = view.approval_scroll_step(delta);
+    if let Some(next) = view.approval_scroll_target(delta, false) {
+        if let Some(state) = view.permission.as_mut() {
+            state.body_scroll = next;
+            state.body_anchor = None;
+        }
+        return;
+    }
     let Some(mut body_len) = view.painted_approval_body_len() else {
         return;
     };
@@ -549,6 +534,8 @@ pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
     };
     if !state.edit_preview
         && !state.expanded
+        // A plain card below the usable size still has its legacy wheel
+        // expansion. It has no command viewport until the next usable frame.
         && (state.plain_ask || !state.uses_approval_layout())
         && state.classifier_reason.is_none()
     {
@@ -565,6 +552,7 @@ pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
         }
         body_len = expanded_len;
     }
+    state.body_anchor = None;
     state.scroll_by(delta, visible, body_len);
 }
 
@@ -584,14 +572,21 @@ type RowCellRanges = Vec<(usize, std::ops::Range<usize>)>;
 pub(crate) fn selection_highlights(view: &TuiView) -> Option<(Rect, RowCellRanges)> {
     let state = view.permission_text_selection.as_ref()?;
     let selection = state.selection?;
-    let highlights = state
-        .lines
-        .iter()
-        .enumerate()
-        .filter_map(|(row, line)| {
-            selected_cell_range(selection, row, line.as_ref()?).map(|cells| (row, cells))
-        })
-        .collect();
+    let mut highlights = Vec::new();
+    for (row, line) in state.lines.iter().enumerate() {
+        if let Some(line) = line {
+            if state.omissions[row].is_empty() {
+                if let Some(cells) = selected_cell_range(selection, row, line) {
+                    highlights.push((row, cells));
+                }
+            } else {
+                highlights.extend(
+                    selected_segments(selection, row, line, &state.omissions[row])
+                        .map(|(_, cells)| (row, cells)),
+                );
+            }
+        }
+    }
     Some((state.area, highlights))
 }
 

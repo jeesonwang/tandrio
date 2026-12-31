@@ -193,8 +193,13 @@ apply once the card has focus. With an empty composer, the card takes focus
 immediately. The available choices depend on the requested action and
 workspace policy.
 
-You can answer the active request from any conversation. The tool line identifies
-the requester. A subagent's session grant applies only to that subagent.
+You can answer the active request from any conversation. Look for the
+requester in the title or on a separate line. A subagent's session grant
+applies only to that subagent. Check the full command or path next to
+`Scope:` before allowing reuse. A root request can omit this line when
+the entire operation is visible and matches the grant exactly. Expand
+details to check the grant. `Scope unavailable` means the request did
+not supply a label for the grant.
 `N more pending` counts other requests still waiting, excluding the current one.
 On narrow screens the count shortens to `N more` or `+N`.
 
@@ -232,11 +237,19 @@ interrupt the current conversation while the new view is waiting to draw.
 | `Esc` | Deny the request, or leave the guidance editor |
 | `Ctrl+C` | Cancel the request |
 
-You can allow a command or edit from the first page. On a small screen,
-the first page may show only a warning or explanation. Use `PageUp` and
-`PageDown` to inspect the full command or edit.
-Paging and switching conversations do not change the available choices.
-Keyboard shortcuts work even when a choice is outside the visible area.
+The first page starts with the command or edit path. You can decide
+immediately. `↑↓ select` moves between choices and `↑↓ diff` scrolls the
+edit in the conversation. With very little room, the card may show only
+one line of the operation and some choices. Choice shortcuts still work
+when their rows are out of view.
+
+Use `PageDown` and `PageUp` to read a long command. The title shows the
+current page and total when space permits, and a trailing `…` indicates
+more command text. Keep paging to see any remaining warnings and scope.
+For edits, paging reaches the end of the card before the next key scrolls
+the conversation. Use `Ctrl+F` for optional details, including the full
+automatic check. Page keys stay in the expanded card until you collapse
+it, which returns you to your previous position.
 
 If the card says `Resize`, enlarge the terminal to show the request.
 `Incomplete arguments` means the MCP request lacks displayable argument

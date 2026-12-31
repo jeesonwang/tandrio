@@ -461,30 +461,44 @@ impl TuiView {
         if let (Some(state), Some(plan), Some(layout)) =
             (&self.permission, approval.as_mut(), card.layout.as_ref())
         {
-            if permission_hint.is_some() {
-                plan.title = self.approval_heading(layout, permission_hint);
-            }
-            plan.finish_selection(&card.permission_footer_rows);
-            // F6 belongs to the reviewed request even when only the safety hints fit.
+            use super::permission_navigation::{approval_chrome, approval_header_budget};
+            // Keyboard navigation remains available even without a visible label.
             let target = self
                 .approval_target()
                 .filter(|_| startup.is_none() && !layout.outer.is_empty());
-            let mut chrome = super::permission_navigation::approval_chrome(
-                &plan.title,
-                layout.header,
-                target
-                    .as_ref()
-                    .filter(|_| self.height >= 7 && self.width >= 20),
-                state.pending_count,
-            );
+            let shown = target
+                .as_ref()
+                .filter(|_| self.height >= 7 && self.width >= 20);
+            if permission_hint.is_some() {
+                plan.title = self.approval_heading(layout, permission_hint);
+                plan.page_label.clear();
+                plan.budget = approval_header_budget(
+                    &plan.title,
+                    layout.header.width as usize,
+                    shown,
+                    state.pending_count,
+                );
+            }
+            let budget = &plan.budget;
+            let nav = budget.label.filter(|_| budget.footer_nav);
             let hint = self.approval_hint_text(
                 state,
                 action_area.width as usize,
                 permission_hint.is_some(),
                 Some(plan),
-                chrome.footer_nav,
+                nav,
             );
-            chrome.place_footer_nav(&hint, action_area);
+            if nav.is_some() && (action_area.is_empty() || !hint.contains("F6 ")) {
+                let fallback =
+                    approval_header_budget(&plan.title, layout.header.width as usize, shown, 0);
+                if !fallback.footer_nav {
+                    plan.page_label.clear();
+                    plan.budget = fallback;
+                }
+            }
+            let title = format!("{}{}", plan.title, plan.page_label);
+            let chrome = approval_chrome(&title, layout.header, &hint, action_area, &plan.budget);
+            plan.finish_selection(&card.permission_footer_rows, &chrome.title);
             approval_hint = Some(hint);
             approval_title = chrome.title;
             approval_entry = target.and_then(|target| self.approval_entry(target, chrome.nav_rect));
@@ -1751,10 +1765,8 @@ impl TuiView {
                 // rows when their column width still matches the final card.
                 request.permission_metrics = final_metrics;
                 screen = self.allocate_status_and_queue(&request);
-                if screen.card.width != plan.layout.outer.width {
+                if screen.card != plan.layout.outer {
                     approval = self.plan_approval(screen.card);
-                } else if screen.card != plan.layout.outer {
-                    plan.reflow(screen.card, self);
                 }
             }
         }

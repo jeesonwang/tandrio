@@ -2,9 +2,19 @@
 //! logical segment, never terminal columns or the full request.
 use super::*;
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+
+pub(crate) const PLAIN_COMMAND_LIMIT: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ApprovalAnchor {
+    pub(crate) part: ApprovalPart,
+    pub(crate) byte: usize,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ApprovalPart {
+    Requester,
     Source,
     Command,
     Path,
@@ -161,68 +171,177 @@ impl ApprovalContent {
         }
     }
 
-    fn command(&mut self, theme: ThemePreference, command: &str, width: usize) {
-        let command = crate::tui::transcript::sanitize_user_visible(command);
-        if command.trim().is_empty() {
-            return;
+    pub(crate) fn take_short_notice(&mut self, remaining: usize) -> Option<String> {
+        let i = self
+            .rows
+            .iter()
+            .position(|r| r.part == ApprovalPart::Reason)?;
+        let text = &self.rows[i].text;
+        if !matches!(
+            text.as_str(),
+            "Untrusted workspace · Once only" | "This action only"
+        ) || self
+            .rows
+            .get(i + 1)
+            .is_some_and(|r| r.part == ApprovalPart::Reason)
+            || " · ".width() + text.width() > remaining
+        {
+            return None;
         }
-        let logical = crate::tui::tool_renderers::command_line(&command);
-        let mut offset = 0;
-        for wrapped in wrap_spans_with_options(
-            &logical.spans,
-            WrapOptions {
-                width,
-                hanging_indent: logical.hanging_indent,
-                preserve_whitespace: true,
-            },
-        ) {
-            let spans = wrapped.spans.into_iter().map(|span| {
-                Span::styled(
-                    span.text,
-                    compose_style_with_theme(
-                        theme,
-                        LineStyle::ToolOutput,
-                        &span.style,
-                        None,
-                        false,
-                    ),
-                )
-            });
-            let mut row = ApprovalRow::new(
-                (Line::from(spans.collect::<Vec<_>>()), wrapped.joiner),
-                ApprovalPart::Command,
-            );
-            let prefix = match row.joiner {
-                SelectionJoiner::Boundary => 2.min(row.text.len()),
-                SelectionJoiner::Empty | SelectionJoiner::Space => 2.min(width - 1),
-                SelectionJoiner::Newline => {
-                    offset += 1;
-                    0
-                }
-            };
-            if prefix > 0 {
-                row.omit.push(0..prefix);
-            }
-            row.source = Some(offset..offset + row.text.len() - prefix);
-            offset += row.text.len() - prefix;
-            self.rows.push(row);
+        let notice = self.rows.remove(i);
+        if !self.scope.is_empty() {
+            self.scope.start -= 1;
+            self.scope.end -= 1;
         }
-        self.action = 0..self.rows.len();
+        Some(format!(" · {}", notice.text))
+    }
+
+    pub(crate) fn append_requester(&mut self, who: &str, width: usize, theme: ThemePreference) {
+        let start = self.rows.len();
+        self.append_text(
+            ApprovalPart::Requester,
+            who,
+            width,
+            rgb(theme.colors().accent_primary),
+        );
+        // Keep the operation first, with its identity before the reason and grant.
+        let count = self.rows.len() - start;
+        self.rows[self.action.end..].rotate_right(count);
+        if !self.scope.is_empty() {
+            self.scope.start += count;
+            self.scope.end += count;
+        }
     }
 
     pub(crate) fn fold_command(&mut self, keep: usize) {
-        if self.action.len() <= keep {
-            return;
-        }
         let removed = self.action.len() - keep;
-        self.rows.drain(self.action.start + keep..self.action.end);
-        self.action.end -= removed;
+        self.rows.drain(keep..self.action.end);
+        self.action.end = keep;
         if !self.scope.is_empty() {
             self.scope.start -= removed;
             self.scope.end -= removed;
         }
-        self.truncated = true;
     }
+
+    pub(crate) fn replace_command(&mut self, rows: Vec<ApprovalRow>) {
+        let old = self.action.end;
+        self.action.end = rows.len();
+        self.rows.splice(..old, rows);
+        if !self.scope.is_empty() {
+            self.scope =
+                self.scope.start - old + self.action.end..self.scope.end - old + self.action.end;
+        }
+    }
+}
+
+// Split the sanitized string before slicing syntax spans. Highlighting boundaries
+// are not necessarily grapheme boundaries. Spaces at word breaks belong to the
+// preceding row, including when it is the last row on a page.
+fn command_ranges(command: &str, width: usize) -> Vec<(Range<usize>, SelectionJoiner)> {
+    let mut rows = Vec::new();
+    let mut offset = 0;
+    let mut joiner = SelectionJoiner::Boundary;
+    for line in command.split('\n') {
+        let mut rest = line;
+        loop {
+            let budget = width.saturating_sub(2).max(1);
+            let mut used = 0;
+            let mut split = 0;
+            let mut boundary = 0;
+            for (i, g) in rest.grapheme_indices(true) {
+                used += g.width();
+                if used > budget && i > 0 {
+                    // Leading spaces alone aren't a word break. Keep them
+                    // with the following graphemes, including at a page edge.
+                    if !rest[..boundary].trim().is_empty() {
+                        split = boundary;
+                    }
+                    break;
+                }
+                split = i + g.len();
+                if g == " " {
+                    boundary = split;
+                }
+            }
+            rows.push((offset..offset + split, joiner));
+            offset += split;
+            rest = &rest[split..];
+            if rest.is_empty() {
+                break;
+            }
+            joiner = SelectionJoiner::Empty;
+        }
+        offset += 1;
+        joiner = SelectionJoiner::Newline;
+    }
+    rows
+}
+
+pub(crate) fn command_rows(
+    theme: ThemePreference,
+    command: &str,
+    width: usize,
+    height: usize,
+) -> Vec<ApprovalRow> {
+    let command = crate::tui::transcript::sanitize_user_visible(command);
+    if width == 0 || command.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = command_ranges(&command, width);
+    if height > 0 && ranges.len() > height && width >= 6 {
+        ranges = command_ranges(&command, width - 2);
+    }
+    let logical = crate::tui::tool_renderers::command_line(&command);
+    let style = |span: &MdSpan| {
+        compose_style_with_theme(theme, LineStyle::ToolOutput, &span.style, None, false)
+    };
+    let mut spans = logical.spans.iter();
+    let prompt = spans.next().expect("command_line starts with a prompt");
+    let mut spans = spans.peekable();
+    let mut base = 0;
+    ranges
+        .into_iter()
+        .map(|(source, joiner)| {
+            let mut line = Line::default();
+            let prefix = if width < 4 || source.is_empty() {
+                ""
+            } else if joiner == SelectionJoiner::Boundary {
+                "$ "
+            } else {
+                "  "
+            };
+            if !prefix.is_empty() {
+                line.push_span(Span::styled(prefix, style(prompt)));
+            }
+            let mut cursor = source.start;
+            while cursor < source.end {
+                let Some(span) = spans.peek() else {
+                    // Even a short highlighter result must not hide any of the command.
+                    line.push_span(Span::raw(command[cursor..source.end].to_owned()));
+                    break;
+                };
+                let end = base + span.text.len();
+                if end <= cursor {
+                    base = end;
+                    spans.next();
+                    continue;
+                }
+                // Keep the whole grapheme in the style of its first character.
+                let next = command[cursor..source.end]
+                    .grapheme_indices(true)
+                    .find_map(|(i, _)| (cursor + i >= end).then_some(cursor + i))
+                    .unwrap_or(source.end);
+                line.push_span(Span::styled(command[cursor..next].to_owned(), style(span)));
+                cursor = next;
+            }
+            let mut row = ApprovalRow::new((line, joiner), ApprovalPart::Command);
+            if !prefix.is_empty() {
+                row.omit.push(0..prefix.len());
+            }
+            row.source = Some(source);
+            row
+        })
+        .collect()
 }
 
 pub(crate) fn approval_content(
@@ -253,7 +372,8 @@ pub(crate) fn approval_content(
     if state.edit_preview {
         body.path(&state.summary, width, theme);
     } else if let Some(command) = &state.command {
-        body.command(theme, command, width);
+        body.rows = command_rows(theme, command, width, usize::MAX);
+        body.action = 0..body.rows.len();
     } else {
         let text = state.details.as_deref().unwrap_or(&state.summary);
         if !text.trim().is_empty() {
@@ -302,20 +422,31 @@ pub(crate) fn approval_content(
         }
     }
     if state.root_edit_visible != Some(true) {
+        let mut byte = 0;
         for line in &state.inline_edit {
-            body.rows.extend(
-                tool_rows(theme, line, width).map(|p| ApprovalRow::new(p, ApprovalPart::Diff)),
-            );
+            let mut offset = byte;
+            for (index, pair) in tool_rows(theme, line, width).enumerate() {
+                let mut row = ApprovalRow::new(pair, ApprovalPart::Diff);
+                let mut indent = 0;
+                if index > 0 {
+                    offset += usize::from(row.joiner != SelectionJoiner::Empty);
+                    if matches!(row.joiner, SelectionJoiner::Empty | SelectionJoiner::Space) {
+                        indent = line.hanging_indent.min(width.saturating_sub(1));
+                    }
+                }
+                let end = offset + row.text.len().saturating_sub(indent);
+                row.source = Some(offset..end);
+                offset = end;
+                body.rows.push(row);
+            }
+            byte += line.spans.iter().map(|span| span.text.len()).sum::<usize>() + 1;
         }
     }
 
     if state.plain_ask && state.command.is_some() {
-        const PLAIN_COMMAND_LIMIT: usize = 4;
         body.plain_command_rows = body.action.len();
         body.expandable = body.plain_command_rows > PLAIN_COMMAND_LIMIT;
-        if !state.expanded {
-            body.fold_command(PLAIN_COMMAND_LIMIT);
-        }
+        body.truncated = !state.expanded && body.expandable;
     }
     if state
         .command
@@ -339,7 +470,7 @@ pub(crate) fn approval_content(
             );
         }
     }
-    if body.truncated {
+    if body.truncated && !body.rows.iter().any(|r| r.part == ApprovalPart::Summary) {
         body.rows.extend(
             expand_hint(theme, width)
                 .into_iter()

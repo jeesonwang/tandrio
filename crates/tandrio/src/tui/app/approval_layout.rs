@@ -1,23 +1,30 @@
 //! Resolve the approval against the final stack width. Only a successful
 //! frame commit publishes these lines to mouse selection.
+use super::permission_navigation::{approval_header_budget, HeaderBudget};
 use super::*;
 use crate::tui::card::{PermissionMetrics, PermissionOptionRenderRow};
 use crate::tui::text_selection::{SelectableLine, SelectionJoiner};
 use permission_overlay::{
-    approval_content, may_omit_scope, ApprovalContent, ApprovalPart, ApprovalRow,
+    anchor_row, approval_content, command_page, command_rows, may_omit_scope, ApprovalAnchor,
+    ApprovalContent, ApprovalPart, CommandPage, CommandViewport, PLAIN_COMMAND_LIMIT,
 };
+use std::ops::Range;
 
 pub(super) struct ApprovalLayout {
     pub(super) layout: CardLayout,
     pub(super) title: String,
+    pub(super) page_label: String,
     pub(super) tool_line: Option<String>,
     pub(super) body: ApprovalContent,
     pub(super) selectable: Vec<Option<SelectableLine>>,
     details: bool,
-    // A folded first screen reserves space for the grant. Later pages use
-    // the complete collapsed text, without enabling classifier details.
-    hidden_command_rows: usize,
-    first_command_rows: Option<usize>,
+    pub(super) budget: HeaderBudget,
+    pub(super) command_page: Option<CommandPage>,
+    pub(super) first_anchor: Option<ApprovalAnchor>,
+    pub(super) omissions: Vec<Vec<Range<usize>>>,
+    measured: PermissionMetrics,
+    body_len: usize,
+    command: Option<CommandViewport>,
 }
 
 fn metrics(header_rows: u16, body: &ApprovalContent) -> PermissionMetrics {
@@ -35,6 +42,7 @@ fn metrics(header_rows: u16, body: &ApprovalContent) -> PermissionMetrics {
         u16::from(!body.rows.is_empty())
     };
     for part in [
+        ApprovalPart::Requester,
         ApprovalPart::Reason,
         ApprovalPart::Scope,
         ApprovalPart::Source,
@@ -44,145 +52,191 @@ fn metrics(header_rows: u16, body: &ApprovalContent) -> PermissionMetrics {
     }
     PermissionMetrics {
         header_rows,
-        body_lines: body.rows.len(),
+        body_lines: if body.truncated && body.plain_command_rows > 0 {
+            body.rows.len() - body.action.len() + PLAIN_COMMAND_LIMIT
+        } else {
+            body.rows.len()
+        },
         min_body_rows,
     }
 }
 
 impl ApprovalLayout {
-    fn body_len(&self) -> usize {
-        self.body.rows.len() + self.hidden_command_rows
-    }
-
     pub(super) fn pageable(&self) -> bool {
-        // Plain asks fold before layout. Their first PgDn opens the full command,
-        // so count those rows for the hint without changing the scroll step.
-        self.body_len().max(self.body.plain_command_rows) > self.layout.visible_body.len()
+        self.command_page.is_some() || self.body_len > self.layout.visible_body.len()
     }
 
     pub(super) fn has_details(&self) -> bool {
         self.details
     }
 
-    pub(super) fn reflow(&mut self, area: Rect, view: &TuiView) {
-        if let Some(state) = &view.permission {
-            let owners =
-                state.footer_row_owners(view.theme, permission_content_width(area.width as usize));
-            self.layout = layout_permission_card(
-                area,
-                self.metrics(),
-                &owners,
-                state.body_scroll,
-                if state.guidance_active {
-                    1
-                } else {
-                    state.selected
-                },
-                !state.guidance_active,
-            );
-        }
-    }
     pub(super) fn metrics(&self) -> PermissionMetrics {
-        metrics(if self.tool_line.is_some() { 2 } else { 1 }, &self.body)
+        self.measured
     }
 
-    pub(super) fn finish_selection(&mut self, footer: &[PermissionOptionRenderRow]) {
+    pub(super) fn finish_selection(
+        &mut self,
+        footer: &[PermissionOptionRenderRow],
+        painted_title: &str,
+    ) {
         let layout = &self.layout;
         let area = layout.outer;
         let mut lines = vec![None; area.height as usize];
-        let mut insert =
-            |rect: Rect, i: usize, text: String, joiner: SelectionJoiner, prefix: usize| {
-                if i >= rect.height as usize {
-                    return;
-                }
-                let index = usize::from(rect.y - area.y) + i;
-                lines[index] = Some(SelectableLine {
-                    text,
-                    display_start: usize::from(rect.x - area.x) + prefix,
-                    joiner,
-                });
-            };
+        let mut omissions = vec![Vec::new(); lines.len()];
+        let mut insert = |rect: Rect,
+                          i: usize,
+                          text: String,
+                          joiner: SelectionJoiner,
+                          omit: Vec<Range<usize>>| {
+            if i >= rect.height as usize {
+                return;
+            }
+            let index = usize::from(rect.y - area.y) + i;
+            omissions[index] = omit;
+            lines[index] = Some(SelectableLine {
+                text,
+                display_start: usize::from(rect.x - area.x),
+                joiner,
+            });
+        };
+        let mut omit = Vec::new();
+        if self.title.len() < painted_title.len() {
+            omit.push(self.title.len()..painted_title.len());
+        }
         insert(
             layout.header,
             0,
-            self.title.clone(),
+            painted_title.into(),
             SelectionJoiner::Newline,
-            0,
+            omit,
         );
         if let Some(tool) = &self.tool_line {
-            insert(layout.header, 1, tool.clone(), SelectionJoiner::Newline, 0);
+            insert(
+                layout.header,
+                1,
+                tool.clone(),
+                SelectionJoiner::Newline,
+                Vec::new(),
+            );
         }
         for (i, row) in self.body.rows[layout.visible_body.clone()]
             .iter()
             .enumerate()
         {
-            let (text, prefix) = selectable_text(row);
-            insert(layout.body, i, text, row.joiner, prefix);
-        }
-        for (i, index) in layout.visible_footer.clone().enumerate() {
             insert(
-                layout.footer,
+                layout.body,
                 i,
-                footer[index].text.trim_end().into(),
-                SelectionJoiner::Newline,
-                0,
+                row.text.clone(),
+                row.joiner,
+                row.omit.clone(),
             );
         }
+        for (i, index) in layout.visible_footer.clone().enumerate() {
+            let row = &footer[index];
+            let text = row.line.to_string();
+            let mut omit = Vec::new();
+            let end = row.text.trim_end().len();
+            if end < text.len() {
+                omit.push(end..text.len());
+            }
+            insert(layout.footer, i, text, SelectionJoiner::Newline, omit);
+        }
         self.selectable = lines;
+        self.omissions = omissions;
     }
 }
 
-fn selectable_text(row: &ApprovalRow) -> (String, usize) {
-    let prefix = row
-        .omit
-        .first()
-        .filter(|range| range.start == 0)
-        .map_or(0, |range| range.end);
-    let end = row
-        .source
-        .as_ref()
-        .map_or(row.text.len(), |range| prefix + range.len());
-    (row.text[prefix..end].to_owned(), row.text[..prefix].width())
+struct Heading {
+    subject: String,
+    separate: Option<String>,
+    budget: HeaderBudget,
+    header: u16,
+    local: bool,
 }
 
 impl TuiView {
-    fn approval_header_rows(&self, state: &PermissionCardState) -> u16 {
-        // Cross-session requests still use the established navigation row.
-        if state.uses_approval_layout()
-            && !state.plain_ask
-            && self.height >= 7
-            && self.width >= 20
-            && state.approval_source().is_none()
-            && self.active_subagent_view().is_none()
-            && state.pending_count == 0
-        {
-            1
-        } else {
-            2
+    fn approval_subject(&self, state: &PermissionCardState, width: usize) -> Heading {
+        let target = self.approval_target();
+        let budget =
+            |s: &str| approval_header_budget(s, width, target.as_ref(), state.pending_count);
+        if !state.uses_approval_layout() || state.plain_ask || self.height < 7 || self.width < 20 {
+            let subject = crate::tui::card::permission_title((width + 4) as u16).to_owned();
+            return Heading {
+                budget: budget(&subject),
+                subject,
+                separate: None,
+                header: 2,
+                local: false,
+            };
         }
+        let tool = crate::tui::tool_label(&state.tool_name);
+        let source = state
+            .approval_source()
+            .or_else(|| self.active_subagent_view().map(|_| "/root"));
+        let mut subject = tool.to_owned();
+        let mut separate = None;
+        if let Some(who) = source {
+            let full = format!("{tool} · {who}");
+            let trial = budget(&full);
+            if full.width() <= width
+                && !trial.footer_nav
+                && (state.pending_count == 0 || !trial.count.is_empty())
+            {
+                subject = full;
+            } else {
+                separate = Some(who.to_owned());
+            }
+        }
+        Heading {
+            budget: budget(&subject),
+            subject,
+            separate,
+            header: 1,
+            local: source.is_none(),
+        }
+    }
+
+    fn approval_trial(
+        &self,
+        state: &PermissionCardState,
+        width: usize,
+    ) -> (Heading, ApprovalContent) {
+        let heading = self.approval_subject(state, width);
+        let mut body = approval_content(self.theme, state, width, true);
+        if let Some(who) = &heading.separate {
+            body.append_requester(who, width, self.theme);
+        }
+        (heading, body)
     }
 
     pub(super) fn measure_approval(&self, width: usize) -> PermissionMetrics {
         let Some(state) = &self.permission else {
             return PermissionMetrics::default();
         };
-        metrics(
-            self.approval_header_rows(state),
-            &approval_content(self.theme, state, width, true),
-        )
+        let (heading, body) = self.approval_trial(state, width);
+        metrics(heading.header, &body)
     }
 
     pub(super) fn plan_approval(&self, area: Rect) -> Option<ApprovalLayout> {
         let state = self.permission.as_ref()?;
         let width = permission_content_width(area.width as usize);
-        let header = self.approval_header_rows(state);
+        let (
+            Heading {
+                subject: mut title,
+                budget,
+                header,
+                local,
+                ..
+            },
+            mut body,
+        ) = self.approval_trial(state, width);
         let owners = state.footer_row_owners(self.theme, width);
-        let arrange = |body: &ApprovalContent| {
+        let arrange = |body: &ApprovalContent, first| {
             layout_permission_card(
                 area,
                 metrics(header, body),
                 &owners,
-                state.body_scroll,
+                first,
                 if state.guidance_active {
                     1
                 } else {
@@ -191,92 +245,139 @@ impl TuiView {
                 !state.guidance_active,
             )
         };
-        let mut body = approval_content(self.theme, state, width, true);
-        // Capture optional content before compacting the first page.
         let details = permission_overlay::has_approval_details(state, &body);
-        let trial = arrange(&body);
-        let mut hidden_command_rows = 0;
-        let mut first_command_rows = None;
+        let trial = arrange(&body, 0);
         let tool_line = (header == 2).then(|| self.approval_tool_line(state, width));
-        let tool = crate::tui::tool_label(&state.tool_name);
-        let mut title = self.approval_heading(&trial, None);
+        let mut remaining = budget.remaining;
+        let mut moved = false;
         if state.uses_approval_layout() {
             // Always judge the first screen with the grant still in place.
             if trial.header.height == header
-                && tool_line.as_ref().is_none_or(|line| line.starts_with(tool))
-                && may_omit_scope(state, &body, 0..trial.visible_body.len(), width)
+                && may_omit_scope(state, &body, trial.visible_body.clone(), width)
             {
                 body.rows.drain(body.scope.clone());
                 body.scope = 0..0;
                 body.scope_omitted = true;
             }
-            if header == 1 {
-                title = [
-                    format!("{tool} · Permission required"),
-                    format!("{tool} · Permission"),
-                ]
-                .into_iter()
-                .find(|s| s.width() <= width)
-                .unwrap_or_else(|| truncate_cols(tool, width));
-                if !state.expanded
-                    && usize::from(area.height)
-                        < 1 + owners.len() + usize::from(metrics(header, &body).min_body_rows)
-                {
-                    if let Some(i) = body
-                        .rows
-                        .iter()
-                        .position(|r| r.part == ApprovalPart::Reason)
-                    {
-                        let text = &body.rows[i].text;
-                        let combined = format!("{tool} · {text}");
-                        if matches!(
-                            text.as_str(),
-                            "Untrusted workspace · Once only" | "This action only"
-                        ) && combined.width() <= width
-                            && body
-                                .rows
-                                .get(i + 1)
-                                .is_none_or(|r| r.part != ApprovalPart::Reason)
-                        {
-                            title = combined;
-                            body.rows.remove(i);
-                            if !body.scope.is_empty() {
-                                body.scope.start -= 1;
-                                body.scope.end -= 1;
-                            }
-                        }
-                    }
+            if header == 1
+                && !state.expanded
+                && usize::from(area.height)
+                    < 1 + owners.len() + usize::from(metrics(header, &body).min_body_rows)
+            {
+                if let Some(extra) = body.take_short_notice(remaining) {
+                    moved = true;
+                    remaining -= extra.width();
+                    title.push_str(&extra);
                 }
             }
-            if !state.expanded {
-                let layout = arrange(&body);
-                let visible = layout.visible_body.len();
-                let required = usize::from(metrics(header, &body).min_body_rows);
-                if state.command.is_some() && !body.scope_omitted && required > 1 {
-                    let keep = visible.saturating_sub(required - 1).max(1);
-                    if body.action.len() > keep {
-                        first_command_rows = Some(keep);
-                        if state.body_scroll == 0 {
-                            hidden_command_rows = body.action.len() - keep;
-                            body.fold_command(keep);
-                        }
-                    }
-                }
-                if body.rows.len() > visible {
-                    body.rows.retain(|r| r.part != ApprovalPart::Summary);
-                }
+            if !state.expanded
+                && metrics(header, &body).body_lines > arrange(&body, 0).visible_body.len()
+            {
+                body.rows.retain(|r| r.part != ApprovalPart::Summary);
             }
         }
-        let layout = arrange(&body);
+        let measured = metrics(header, &body);
+        let visible = arrange(&body, 0).visible_body.len();
+        let mut command = None;
+        if let Some(cmd) = state.command.as_deref().filter(|_| {
+            state.uses_approval_layout()
+                && !state.expanded
+                && visible > 0
+                && !body.scope_omitted
+                && self.width >= 20
+                && self.height >= 7
+        }) {
+            let reserved = usize::from(measured.min_body_rows.saturating_sub(1));
+            let mut height = visible.saturating_sub(reserved).max(1);
+            if body.truncated {
+                height = height.min(PLAIN_COMMAND_LIMIT);
+            }
+            if body.action.len() > height {
+                body.replace_command(command_rows(self.theme, cmd, width, height));
+                command = Some(CommandViewport {
+                    height,
+                    lines: body.action.len(),
+                    viewport: visible,
+                });
+            }
+        }
+        let body_len = body.rows.len();
+        let first = state
+            .body_anchor
+            .and_then(|a| anchor_row(&body.rows, a))
+            .unwrap_or(state.body_scroll);
+        let mut layout = arrange(&body, first);
+        let page = command.as_ref().and_then(|c| {
+            let tail = first >= c.lines && body_len > c.lines;
+            let start = if tail {
+                first.min(body_len.saturating_sub(visible).max(c.lines))
+            } else {
+                first.min(c.lines - 1)
+            };
+            let page = if tail {
+                None
+            } else {
+                command_page(c.lines, c.height, start)
+            };
+            if let Some(p) = page.as_ref().filter(|p| p.more) {
+                let row = &mut body.rows[p.visible.end - 1];
+                if !row.text.trim().is_empty() && row.text.width() + 2 <= width {
+                    let end = row.text.len();
+                    row.text.push_str(" …");
+                    row.omit.push(end..row.text.len());
+                    row.line.push_span(Span::styled(
+                        " …",
+                        Style::default().fg(rgb(self.theme.colors().dim)),
+                    ));
+                }
+                body.fold_command(p.visible.end);
+            }
+            layout.visible_body = start..(start + visible).min(body.rows.len());
+            layout.body.height = layout.visible_body.len() as u16;
+            page
+        });
+        let first_anchor = body.rows[layout.visible_body.clone()]
+            .first()
+            .and_then(|r| {
+                r.source.as_ref().map(|range| ApprovalAnchor {
+                    part: r.part,
+                    byte: range.start,
+                })
+            });
+        let number = page
+            .as_ref()
+            .map(|p| format!("{}/{}", p.index, p.total))
+            .filter(|s| s.width() < remaining);
+        if let Some(number) = &number {
+            remaining -= number.width() + 1;
+        }
+        if local && !moved {
+            if let Some(extra) = [" · Permission required", " · Permission"]
+                .into_iter()
+                .find(|s| s.width() <= remaining)
+            {
+                remaining -= extra.width();
+                title.push_str(extra);
+            }
+        }
+        let page_label = number
+            .map(|number| format!("{}{number}", " ".repeat(remaining + 1)))
+            .unwrap_or_default();
         Some(ApprovalLayout {
             layout,
             title,
+            page_label,
             tool_line,
             body,
             selectable: Vec::new(),
+            omissions: Vec::new(),
             details,
-            hidden_command_rows,
-            first_command_rows,
+            budget,
+            command_page: page,
+            first_anchor,
+            measured,
+            body_len,
+            command,
         })
     }
 
@@ -285,25 +386,25 @@ impl TuiView {
         Some((painted.layout.outer, painted.selectable.clone()))
     }
 
-    pub(crate) fn painted_approval_body_len(&self) -> Option<usize> {
-        let plan = self.approval_layout.as_ref()?;
-        Some(plan.body_len())
+    pub(crate) fn painted_approval_omissions(&self) -> Vec<Vec<Range<usize>>> {
+        self.approval_layout
+            .as_ref()
+            .map(|plan| plan.omissions.clone())
+            .unwrap_or_default()
     }
 
-    pub(crate) fn approval_scroll_step(&self, delta: i32) -> i32 {
-        let Some(plan) = self.approval_layout.as_ref() else {
-            return delta;
-        };
-        let mut step = delta;
-        if let Some(first) = plan.first_command_rows {
-            let start = plan.layout.visible_body.start;
-            // Do not skip the lines displaced by the grant in either direction.
-            if start == 0 && delta > 0 {
-                step = delta.min(first as i32);
-            } else if delta < 0 && start > first && start <= delta.unsigned_abs() as usize {
-                step = -((start - first) as i32);
-            }
-        }
-        step
+    pub(crate) fn painted_approval_body_len(&self) -> Option<usize> {
+        Some(self.approval_layout.as_ref()?.body_len)
+    }
+
+    pub(crate) fn approval_scroll_target(&self, direction: i32, by_page: bool) -> Option<usize> {
+        let plan = self.approval_layout.as_ref()?;
+        let command = plan.command.as_ref()?;
+        Some(command.step(
+            self.permission.as_ref()?.body_scroll,
+            plan.body_len,
+            direction,
+            by_page,
+        ))
     }
 }

@@ -481,7 +481,12 @@ fn approval8a_final_width_matches_painted_command_and_scope() {
             let line = lines[usize::from(y - area.y)].as_ref().unwrap();
             let start = area.x + line.display_start as u16;
             let painted = buffer_row_in(&v, Rect::new(start, y, body.right() - start, 1), y);
-            selected.push_str(&line.text);
+            let omitted = v.painted_approval_omissions();
+            let mut text = line.text.clone();
+            for range in omitted[usize::from(y - area.y)].iter().rev() {
+                text.replace_range(range.clone(), "");
+            }
+            selected.push_str(&text);
             assert!(
                 painted.starts_with(&line.text),
                 "{width}x11: body={body:?} selected={line:?}\n{}",
@@ -718,4 +723,287 @@ fn approval8b_footer_nav_budget() {
         approval_hints(state, 36, true, true, true, Some("F6 Root")),
         "n/Esc deny · F6 View root"
     );
+}
+
+#[test]
+fn approval8c_one_row_command_pages() {
+    let cmd = "cargo test --locked -p tandrio --lib tui::app::tests::permission -- --test-threads=2 --nocapture";
+    let mut v = show(55, 14, &command_card(cmd, None));
+    let scroll = v.scroll;
+    for (i, (page, part)) in [
+        ("1/3", "cargo test"),
+        ("2/3", "tui::app::tests::permission"),
+        ("3/3", "--nocapture"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let layout = v.geometry.card_layout.as_ref().unwrap();
+        assert!(
+            buffer_row_in(&v, layout.header, layout.header.y).contains(page),
+            "{}",
+            v.test_backend()
+        );
+        let line = buffer_row_in(&v, layout.body, layout.body.y);
+        assert!(line.contains(part), "{line}");
+        assert_eq!(line.trim_end().ends_with(" …"), i < 2);
+        assert!(card_has(&v, "Untrusted workspace · Once only"));
+        assert!(!card_has(&v, "PgDn review") && !card_has(&v, "[-]"));
+        let mut fresh = show(55, 14, &command_card(cmd, None));
+        for _ in 0..i {
+            fresh.handle_crossterm(key_code(KeyCode::PageDown));
+            fresh.draw().unwrap();
+        }
+        assert_permission_action(&mut fresh, key('y'), PermissionAction::AllowOnce);
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        assert_eq!(v.scroll, scroll);
+    }
+    for page in ["3/3", "2/3", "1/3"] {
+        assert!(card_has(&v, page), "{}", v.test_backend());
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.draw().unwrap();
+    }
+    resize_view(&mut v, 80, 24);
+    assert!(!card_has(&v, "1/") && card_has(&v, "--nocapture"));
+    resize_view(&mut v, 40, 12);
+    assert!(card_has(&v, "1/5"), "{}", v.test_backend());
+    for page in ["2/5", "3/5", "4/5", "5/5"] {
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        assert!(card_has(&v, page), "{}", v.test_backend());
+    }
+    assert!(card_has(&v, "--nocapture"));
+}
+
+#[test]
+fn approval8c_detail_owns_page_keys() {
+    for edit in [false, true] {
+        let mut card = if edit {
+            session_edit(&format!("{}file.rs", "directory/".repeat(35)))
+        } else {
+            command_card(&("cargo test ".repeat(42) + "CMD_END"), Some("grant"))
+        };
+        card.grant_label = Some("grant ".repeat(48) + "SCOPE_END");
+        card.preview.as_mut().unwrap().classifier_reason =
+            Some("check\n".repeat(12) + "REASON_END");
+        let mut v = view(55, 18);
+        for i in 0..40 {
+            v.echo_user(&format!("record {i}"));
+        }
+        v.begin_turn();
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        let collapsed = v.permission.as_ref().unwrap().body_scroll;
+        assert!(collapsed > 0);
+        let toggle = || key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL);
+        v.handle_crossterm(toggle());
+        v.draw().unwrap();
+        let transcript_before = v.scroll;
+        let selected_before = v.permission.as_ref().unwrap().selected;
+        let seen = pages(&mut v).join("");
+        assert!(
+            seen.contains("REASON_END") && seen.contains("SCOPE_END"),
+            "{seen}"
+        );
+        assert_eq!(v.scroll, transcript_before);
+        for _ in 0..32 {
+            v.handle_crossterm(key_code(KeyCode::PageUp));
+            v.draw().unwrap();
+            if v.permission.as_ref().unwrap().body_scroll == 0 {
+                break;
+            }
+        }
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.draw().unwrap();
+        assert_eq!(v.permission.as_ref().unwrap().body_scroll, 0);
+        assert_eq!(v.scroll, transcript_before);
+        assert_eq!(v.permission.as_ref().unwrap().selected, selected_before);
+        v.handle_crossterm(toggle());
+        v.draw().unwrap();
+        assert_eq!(v.permission.as_ref().unwrap().body_scroll, collapsed);
+        for up in [key_code(KeyCode::Up), key('k')] {
+            v.handle_crossterm(up);
+            v.draw().unwrap();
+        }
+        assert_eq!(!v.follow, edit);
+        for down in [key_code(KeyCode::Down), key('j')] {
+            v.handle_crossterm(down);
+            v.draw().unwrap();
+        }
+        assert_eq!(
+            v.permission.as_ref().unwrap().selected,
+            if edit { 0 } else { 2 }
+        );
+        for _ in 0..32 {
+            if v.permission.as_ref().unwrap().body_scroll == 0 {
+                break;
+            }
+            v.handle_crossterm(key_code(KeyCode::PageUp));
+            v.draw().unwrap();
+            assert!(v.follow);
+        }
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.draw().unwrap();
+        assert_eq!(!v.follow, edit);
+    }
+}
+
+#[test]
+fn approval8c_scope_after_command_and_back() {
+    let command = (0..13)
+        .map(|i| format!("echo row{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let grant = (0..15)
+        .map(|i| format!("entry{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut card = command_card(&command, Some(&grant));
+    card.summary = "long description ".repeat(35);
+    card.preview.as_mut().unwrap().summary = card.summary.clone();
+    let mut v = show(55, 18, &card);
+    let body = v.geometry.card_layout.as_ref().unwrap().body;
+    let height = usize::from(body.height) - 1;
+    assert!(height > 1 && height < 13);
+    let wheel = |kind| mouse_scroll(kind, body.x, body.y);
+    v.handle_crossterm(wheel(MouseEventKind::ScrollDown));
+    v.draw().unwrap();
+    assert_eq!(v.permission.as_ref().unwrap().body_scroll, 1);
+    assert!(card_has(&v, "row01"));
+    v.handle_crossterm(wheel(MouseEventKind::ScrollUp));
+    v.draw().unwrap();
+    let mut seen = Vec::new();
+    for start in (0..13).step_by(height) {
+        let plan = v.approval_layout.as_ref().unwrap();
+        assert_eq!(
+            plan.command_page.as_ref().unwrap().visible,
+            start..(start + height).min(13)
+        );
+        assert!(card_has(&v, "Scope: entry00"));
+        assert!(card_rows(&v).join("").matches("Ctrl-F").count() <= 1);
+        for y in body.y..body.bottom() {
+            let line = buffer_row_in(&v, body, y);
+            if let Some((_, suffix)) = line.split_once("row") {
+                seen.push(suffix[..2].to_owned());
+            }
+        }
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+    }
+    assert_eq!(seen, (0..13).map(|i| format!("{i:02}")).collect::<Vec<_>>());
+    assert!(v.approval_layout.as_ref().unwrap().command_page.is_none());
+    let scope = pages(&mut v).join("");
+    for i in 0..15 {
+        assert!(scope.contains(&format!("entry{i:02}")), "{scope}");
+    }
+    for _ in 0..15 {
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.draw().unwrap();
+        if v.approval_layout.as_ref().unwrap().command_page.is_some() {
+            break;
+        }
+    }
+    assert!(card_has(&v, "row12"));
+    assert_permission_action(&mut v, key('a'), PermissionAction::AllowSession);
+}
+
+#[test]
+fn approval8c_guidance_keys_page_the_command() {
+    let card = command_card(&"echo guide\n".repeat(30), None);
+    let mut v = show(55, 18, &card);
+    v.set_permission_guidance(card.prompt_id, true);
+    v.draw().unwrap();
+    for c in "try again".chars() {
+        v.handle_crossterm(key(c));
+    }
+    v.draw().unwrap();
+    let height = v
+        .approval_layout
+        .as_ref()
+        .unwrap()
+        .command_page
+        .as_ref()
+        .unwrap()
+        .visible
+        .len();
+    assert!(height >= 2);
+    let before = v.scroll;
+    for (key, start) in [
+        (KeyCode::PageDown, height),
+        (KeyCode::PageDown, 2 * height),
+        (KeyCode::PageUp, height),
+        (KeyCode::PageUp, 0),
+    ] {
+        assert_eq!(v.handle_crossterm(key_code(key)), None);
+        v.draw().unwrap();
+        let state = v.permission.as_ref().unwrap();
+        assert!(state.guidance_active);
+        assert_eq!(state.focus, PermissionFocus::Review);
+        assert_eq!(state.guidance_editor.buffer, "try again");
+        assert_eq!(v.scroll, before);
+        assert_eq!(state.body_scroll, start);
+        assert_eq!(
+            v.approval_layout
+                .as_ref()
+                .unwrap()
+                .command_page
+                .as_ref()
+                .unwrap()
+                .visible,
+            start..start + height
+        );
+    }
+}
+
+#[test]
+fn approval8c_wheel_crosses_scope_one_row_at_a_time() {
+    let command = "echo 0\necho 1\necho 2\necho 3\necho 4\necho 5";
+    let mut v = show(
+        55,
+        18,
+        &command_card(command, Some("first\nsecond\nthird\nfourth\nfifth")),
+    );
+    let body = v.geometry.card_layout.as_ref().unwrap().body;
+    assert_eq!(body.height, 4, "{}", v.test_backend());
+    let before = v.scroll;
+    let mut wheel = |kind, start, top: &str| {
+        v.handle_crossterm(mouse_scroll(kind, body.x, body.y));
+        v.draw().unwrap();
+        assert_eq!(
+            v.permission.as_ref().unwrap().body_scroll,
+            start,
+            "{}",
+            v.test_backend()
+        );
+        assert!(
+            buffer_row_in(&v, body, body.y).contains(top),
+            "{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            v.approval_layout.as_ref().unwrap().command_page.is_some(),
+            start < 6
+        );
+        assert_eq!(v.scroll, before);
+    };
+    let first = [
+        "echo 0",
+        "echo 1",
+        "echo 2",
+        "echo 3",
+        "echo 4",
+        "echo 5",
+        "Scope: first",
+        "second",
+    ];
+    for (i, line) in first.iter().enumerate().skip(1) {
+        wheel(MouseEventKind::ScrollDown, i, line);
+    }
+    wheel(MouseEventKind::ScrollDown, 7, "second");
+    for (i, line) in first[..7].iter().enumerate().rev() {
+        wheel(MouseEventKind::ScrollUp, i, line);
+    }
 }

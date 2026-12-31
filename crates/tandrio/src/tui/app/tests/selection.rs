@@ -822,3 +822,232 @@ async fn cancel_pointer_capture_clears_input_click_range() {
     v.cancel_pointer_capture();
     assert!(v.input_click_range.is_none());
 }
+
+#[tokio::test]
+async fn approval8c_copy_wraps_without_decorations() {
+    for cmd in [
+        r#"printf  '%s' "alpha  beta" 'keep …' --tag "chapter 8" --path "src/a b/file.rs""#,
+        "echo '同名 e\u{301} …'\nprintf '同名 e\u{301} …'  --target '目录/文件.rs'",
+    ] {
+        for reverse in [false, true] {
+            let mut v = TuiView::headless_for_test(55, 32);
+            let clipboard = MemoryClipboard::new();
+            v.set_clipboard(clipboard.clone());
+            v.set_permission_card(Some(&super::baselines::approval_layout::command_card(
+                cmd, None,
+            )));
+            v.draw().unwrap();
+            let body = v.geometry.card_layout.as_ref().unwrap().body;
+            let end = (body.y..body.bottom())
+                .find(|&y| visual_buffer_row(&v, y).contains(".rs"))
+                .unwrap();
+            let literal = (body.x..body.right())
+                .find(|&x| v.test_backend().buffer()[(x, body.y)].symbol() == "…")
+                .unwrap();
+            let mut from = (body.x, body.y);
+            let mut to = (body.right() - 1, end);
+            if reverse {
+                std::mem::swap(&mut from, &mut to);
+            }
+            v.handle_crossterm(mouse_down(from.0, from.1));
+            v.handle_crossterm(mouse_drag(to.0, to.1));
+            v.draw().unwrap();
+            assert!(!reversed_columns(&v, body.y).contains(&body.x));
+            assert!(reversed_columns(&v, body.y).contains(&literal));
+            v.handle_crossterm(mouse_up(to.0, to.1));
+            v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+            wait_clipboard(&mut v, &clipboard, 1).await;
+            assert_eq!(clipboard.texts(), [cmd.to_owned()]);
+        }
+    }
+}
+
+fn visible_approval_ranges(
+    v: &TuiView,
+    part: permission_overlay::ApprovalPart,
+) -> Vec<std::ops::Range<usize>> {
+    let plan = v.approval_layout.as_ref().unwrap();
+    plan.body.rows[plan.layout.visible_body.clone()]
+        .iter()
+        .filter(|row| row.part == part)
+        .filter_map(|row| row.source.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn approval8c_repeated_unicode_anchor_and_copy() {
+    use permission_overlay::ApprovalPart::{Command, Path};
+    let cmd = format!(
+        "echo '同名 e\u{301} …'\n{}printf '同名 e\u{301} …'  --target '目录/文件.rs'",
+        " --repeat '同名 e\u{301} …' ".repeat(18)
+    );
+    let card = super::baselines::approval_layout::command_card(&cmd, None);
+    let mut v = TuiView::headless_for_test(55, 14);
+    v.begin_turn();
+    v.set_permission_card(Some(&card));
+    v.draw().unwrap();
+    let mut previous = 0;
+    for _ in 0..32 {
+        let ranges = visible_approval_ranges(&v, Command);
+        assert_eq!(ranges.len(), 1, "{}", v.test_backend());
+        let range = ranges[0].clone();
+        assert_eq!(
+            &cmd[previous..range.start],
+            if previous == "echo '同名 e\u{301} …'".len() {
+                "\n"
+            } else {
+                ""
+            }
+        );
+        previous = range.end;
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        let clipboard = MemoryClipboard::new();
+        v.set_clipboard(clipboard.clone());
+        select_permission_body(&mut v, body.x, body.right() - 1, body.y);
+        v.draw().unwrap();
+        let reversed = reversed_columns(&v, body.y);
+        assert!(!reversed.contains(&body.x));
+        assert!(!reversed.contains(&(body.x + 2 + cmd[range.clone()].width() as u16)));
+        assert_eq!(
+            v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            None
+        );
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        assert_eq!(clipboard.texts(), [cmd[range.clone()].to_owned()]);
+        // Expire the copy notification before measuring the next fixed-height page.
+        v.tick(Instant::now() + Duration::from_secs(10));
+        if range.end == cmd.len() {
+            break;
+        }
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+    }
+    assert_eq!(previous, cmd.len());
+
+    for part in [Command, Path] {
+        let mut v = TuiView::headless_for_test(55, 14);
+        v.begin_turn();
+        let anchor_byte = if part == Command {
+            v.set_permission_card(Some(&card));
+            cmd.rfind("同名").unwrap()
+        } else {
+            let path = format!(
+                "{}second/{}/file.rs",
+                "same/".repeat(23),
+                "same/".repeat(52)
+            );
+            v.set_permission_preview("edit_file", &edit_permission_preview(&path));
+            path.find("second/").unwrap()
+        };
+        v.draw().unwrap();
+        for _ in 0..32 {
+            if visible_approval_ranges(&v, part)
+                .iter()
+                .any(|r| r.contains(&anchor_byte))
+            {
+                break;
+            }
+            v.handle_crossterm(key_code(KeyCode::PageDown));
+            v.draw().unwrap();
+        }
+        assert!(
+            visible_approval_ranges(&v, part)
+                .iter()
+                .any(|r| r.contains(&anchor_byte)),
+            "{}",
+            v.test_backend()
+        );
+        assert!(
+            card_has(&v, if part == Path { "second" } else { "printf" }),
+            "{}",
+            v.test_backend()
+        );
+        for width in [40, 80, 55] {
+            let before = visible_approval_ranges(&v, part)[0].start;
+            super::rail::resize_view(&mut v, width, 14);
+            let visible_ranges = visible_approval_ranges(&v, part);
+            assert!(
+                visible_ranges.iter().any(|r| r.contains(&before)),
+                "{part:?} {width}: {before} {visible_ranges:?}\n{}",
+                v.test_backend()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn approval8c_decorations_are_not_selected() {
+    let mut v = TuiView::headless_for_test(55, 14);
+    let clipboard = MemoryClipboard::new();
+    v.set_clipboard(clipboard.clone());
+    v.begin_turn();
+    v.set_permission_card(Some(&super::baselines::approval_layout::command_card(
+        &"printf '…'  ".repeat(10),
+        None,
+    )));
+    v.draw().unwrap();
+    let layout = v.geometry.card_layout.as_ref().unwrap().clone();
+    let y = layout.body.y;
+    let x = (layout.body.x..layout.body.right())
+        .rev()
+        .find(|&x| cell_symbol(&v, x, y) == "…")
+        .unwrap();
+    let right = layout.header.right() - 1;
+    for (from, to, row) in [
+        (x - 1, x, y),
+        (right - 2, right, layout.header.y),
+        (right - 2, right, layout.footer.y),
+    ] {
+        select_permission_body(&mut v, from, to, row);
+        v.draw().unwrap();
+        assert!(!reversed_columns(&v, row)
+            .iter()
+            .any(|col| (from..=to).contains(col)));
+        assert!(!permission_overlay::copy_selection(&mut v));
+    }
+    select_permission_body(&mut v, layout.body.x, layout.body.right() - 1, y);
+    v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    wait_clipboard(&mut v, &clipboard, 1).await;
+    assert_eq!(
+        clipboard.texts(),
+        ["printf '…'  printf '…'  printf '…'  printf "]
+    );
+}
+
+#[tokio::test]
+async fn approval8c_space_at_wrap_stays_with_the_next_word() {
+    let command = "x".repeat(43) + " " + &"y".repeat(43);
+    let card = super::baselines::approval_layout::command_card(&command, None);
+    let clipboard = MemoryClipboard::new();
+    for (page, range) in [(1, 0..43), (2, 43..86), (3, 86..87)] {
+        // The copy notification changes the available height. Reach each
+        // page from the same 55x14 frame before exercising its selection.
+        let mut v = TuiView::headless_for_test(55, 14);
+        v.begin_turn();
+        v.set_permission_card(Some(&card));
+        v.set_clipboard(clipboard.clone());
+        v.draw().unwrap();
+        for _ in 1..page {
+            v.handle_crossterm(key_code(KeyCode::PageDown));
+            v.draw().unwrap();
+        }
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        let line = buffer_row_in(&v, body, body.y);
+        assert!(
+            card_has(&v, &format!("{page}/3")),
+            "page {page}: {}",
+            v.test_backend()
+        );
+        assert!(line.contains(&command[range.clone()]), "{line:?}");
+        assert_eq!(line.trim_end().ends_with(" …"), page < 3);
+        assert_eq!(
+            visible_approval_ranges(&v, permission_overlay::ApprovalPart::Command),
+            [range.clone()]
+        );
+        select_permission_body(&mut v, body.x, body.right() - 1, body.y);
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        wait_clipboard(&mut v, &clipboard, page).await;
+        assert_eq!(clipboard.texts()[page - 1], command[range]);
+    }
+    assert_eq!(clipboard.texts().concat(), command);
+}

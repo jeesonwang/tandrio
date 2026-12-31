@@ -228,6 +228,12 @@ impl TuiView {
         } else {
             Rect::default()
         };
+        if let (Some(state), Some(plan)) = (&mut self.permission, &approval_layout) {
+            if !plan.layout.visible_body.is_empty() {
+                state.body_anchor = plan.first_anchor;
+                state.body_scroll = plan.layout.visible_body.start;
+            }
+        }
         self.approval_layout = approval_layout;
         self.commit_approval_navigation(approval_entry);
         self.geometry.card_layout = card_layout;

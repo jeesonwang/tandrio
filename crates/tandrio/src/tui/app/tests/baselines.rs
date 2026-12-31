@@ -836,7 +836,16 @@ fn edit_review_keeps_invisible_filename_characters_out_of_terminal_control_flow(
             v.test_backend()
         );
         let (_, lines) = permission_overlay::selectable_lines(&v).unwrap();
-        assert!(lines.iter().flatten().any(|line| line.text == expected));
+        let omissions = v.painted_approval_omissions();
+        assert!(lines
+            .iter()
+            .enumerate()
+            .any(|(i, line)| line
+                .as_ref()
+                .is_some_and(
+                    |line| line.text.strip_prefix(expected) == Some("  ·  Not applied")
+                        && omissions[i].contains(&(expected.len()..line.text.len()))
+                )));
     }
 }
 

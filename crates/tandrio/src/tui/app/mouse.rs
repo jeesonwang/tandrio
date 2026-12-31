@@ -108,9 +108,12 @@ impl TuiView {
                 }
                 if let Some(card) = self.geometry.card_layout.as_ref() {
                     if card.body.contains(position)
-                        && self.permission.as_ref().is_some_and(|s| s.edit_preview)
+                        && self
+                            .permission
+                            .as_ref()
+                            .is_some_and(|s| s.edit_preview || s.uses_approval_layout())
                     {
-                        // A one-row path viewport must not skip components.
+                        // Advance one physical row, even in a one-row viewport.
                         permission_overlay::scroll(self, dir);
                         return None;
                     }

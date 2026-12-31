@@ -36,74 +36,96 @@ pub(super) struct ApprovalNavigation {
     last_click: Option<(Rect, Instant)>,
 }
 
-#[derive(Default)]
+pub(super) struct HeaderBudget {
+    pub(super) count: String,
+    pub(super) label: Option<&'static str>,
+    pub(super) footer_nav: bool,
+    pub(super) remaining: usize,
+}
+
+pub(super) fn approval_header_budget(
+    subject: &str,
+    width: usize,
+    target: Option<&ApprovalTarget>,
+    pending: usize,
+) -> HeaderBudget {
+    let labels = target.map(|target| match target {
+        ApprovalTarget::Root => ("F6 Root", "F6 View root"),
+        ApprovalTarget::Agent { .. } => ("F6 Agent", "F6 View agent"),
+    });
+    let mut remaining = width.saturating_sub(subject.width());
+    let minimum = if pending > 0 {
+        format!(" +{pending}")
+    } else {
+        String::new()
+    };
+    let nav = labels.map_or(0, |(short, _)| short.width() + 1);
+    let footer_nav = labels.is_some() && nav + minimum.width() > remaining;
+    if !footer_nav {
+        remaining = remaining.saturating_sub(nav);
+    }
+    let mut count = String::new();
+    if pending > 0 {
+        count = [
+            format!(" · {pending} more pending"),
+            format!(" · {pending} more"),
+            minimum,
+        ]
+        .into_iter()
+        .find(|s| s.width() <= remaining)
+        .unwrap_or_default();
+        remaining -= count.width();
+    }
+    let label = labels.map(|(short, long)| {
+        let extra = long.width() - short.width();
+        if !footer_nav && remaining >= extra {
+            remaining -= extra;
+            long
+        } else {
+            short
+        }
+    });
+    HeaderBudget {
+        count,
+        label,
+        footer_nav,
+        remaining,
+    }
+}
+
 pub(super) struct ApprovalChrome {
     pub(super) title: String,
-    pub(super) footer_nav: Option<&'static str>,
     pub(super) nav_rect: Option<Rect>,
 }
 
 pub(super) fn approval_chrome(
     title: &str,
     header: Rect,
-    target: Option<&ApprovalTarget>,
-    pending: usize,
+    hint: &str,
+    hint_area: Rect,
+    budget: &HeaderBudget,
 ) -> ApprovalChrome {
-    let mut result = ApprovalChrome::default();
-    let title_budget = header.width as usize;
-    let mut left = title.to_owned();
-    let labels = target.map(|target| match target {
-        ApprovalTarget::Root => ["F6 View root", "F6 Root"],
-        ApprovalTarget::Agent { .. } => ["F6 View agent", "F6 Agent"],
-    });
-    if pending > 0 {
-        // Reserve a whole count before choosing how much of the F6 label fits.
-        let available = title_budget.saturating_sub(title.width());
-        let short = format!(" +{pending}");
-        let minimum_nav = labels.map_or(0, |[_, short]| 1 + short.width());
-        let budget = available.saturating_sub(minimum_nav);
-        if let Some(count) = [
-            format!(" · {pending} more pending"),
-            format!(" · {pending} more"),
-        ]
-        .into_iter()
-        .find(|count| count.width() <= budget)
-        {
-            left.push_str(&count);
-        } else if short.width() <= available {
-            left.push_str(&short);
-        }
-    }
-    if let Some(labels) = labels {
-        if let Some(label) = labels
-            .iter()
-            .find(|label| !header.is_empty() && left.width() + 1 + label.width() <= title_budget)
-        {
-            let x = header.right() - label.width() as u16;
-            result.nav_rect = Some(Rect::new(x, header.y, label.width() as u16, 1));
-            left.push_str(&" ".repeat(title_budget - left.width() - label.width()));
-            left.push_str(label);
-        } else {
-            result.footer_nav = Some(labels[1]);
-        }
-    }
-    result.title = left;
-    result
-}
-
-impl ApprovalChrome {
-    // Only the label actually retained by the footer budget owns a hit target.
-    pub(super) fn place_footer_nav(&mut self, hint: &str, area: Rect) {
-        if self.footer_nav.is_none() || area.is_empty() {
-            return;
-        }
-        if let Some((prefix, label)) = hint.rsplit_once(" · ") {
-            if label.starts_with("F6 ") && hint.width() <= area.width as usize {
-                let x = area.x + (prefix.width() + " · ".width()) as u16;
-                self.nav_rect = Some(Rect::new(x, area.y, label.width() as u16, 1));
+    let mut title = format!("{title}{}", budget.count);
+    let mut nav_rect = None;
+    if let Some(label) = budget.label {
+        if budget.footer_nav {
+            if !hint_area.is_empty() && hint.width() <= usize::from(hint_area.width) {
+                if let Some((prefix, nav)) = hint
+                    .rsplit_once(" · ")
+                    .filter(|(_, s)| s.starts_with("F6 "))
+                {
+                    let x = hint_area.x + (prefix.width() + " · ".width()) as u16;
+                    nav_rect = Some(Rect::new(x, hint_area.y, nav.width() as u16, 1));
+                }
             }
+        } else if !header.is_empty() && title.width() + label.width() < usize::from(header.width) {
+            let x = header.right() - label.width() as u16;
+            nav_rect = Some(Rect::new(x, header.y, label.width() as u16, 1));
+            title.push_str(&" ".repeat(header.width as usize - title.width() - label.width()));
+            title.push_str(label);
         }
     }
+    ApprovalChrome { title, nav_rect }
 }
 
 impl TuiView {
@@ -374,5 +396,40 @@ impl TuiView {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn approval8c_header_budget_boundaries() {
+        let subject = "Run · /root/reviewer";
+        let agent = ApprovalTarget::Agent {
+            session_id: "a".into(),
+            path: "/root/reviewer".into(),
+        };
+        for (target, short, long) in [
+            (&agent, "F6 Agent", "F6 View agent"),
+            (&ApprovalTarget::Root, "F6 Root", "F6 View root"),
+        ] {
+            for n in [0, 2, 12] {
+                for width in 20..=80 {
+                    let b = approval_header_budget(subject, width, Some(target), n);
+                    let min_count = if n == 0 { 0 } else { format!(" +{n}").width() };
+                    let fits = width >= 20 + short.width() + 1 + min_count;
+                    assert_eq!(b.footer_nav, !fits);
+                    if fits {
+                        assert_eq!(b.count.is_empty(), n == 0);
+                        let room = width - 20 - b.count.width();
+                        assert_eq!(
+                            b.label,
+                            Some(if room > long.width() { long } else { short })
+                        );
+                        assert_eq!(b.remaining + b.label.unwrap().width() + 1, room);
+                    }
+                }
+            }
+        }
     }
 }

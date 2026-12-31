@@ -1169,25 +1169,40 @@ async fn pty_approval_numbers_follow_workspace_trust_and_return_to_the_composer(
         pty.wait_for_screen(timeout, "ready", |_, footer| footer.contains("? help"))
             .await;
         pty.send_line("check the terminal");
+        let guide = if trusted {
+            "4. Deny and guide"
+        } else {
+            "3. Deny and guide"
+        };
         pty.wait_for_screen(timeout, "approval and shortcuts", |text, footer| {
-            text.contains("printf approval-probe") && footer.contains("c deny & guide")
+            text.contains("printf approval-probe")
+                && text
+                    .lines()
+                    .any(|line| line.contains(guide) && line.contains("[c]"))
+                && footer.contains("↑↓ select · Enter confirm · Esc deny")
         })
         .await;
         let screen = pty.screen_text();
-        assert!(screen.contains("1. Allow once"), "{screen}");
-        assert_eq!(
-            screen.contains("2. Allow for this session"),
-            trusted,
-            "{screen}"
-        );
-        assert_eq!(screen.contains("a allow for session"), trusted, "{screen}");
-        assert!(screen.contains(&format!("{deny}. Deny ")), "{screen}");
-        let guide = if trusted {
-            "4. Deny and"
+        let rows: Vec<_> = screen
+            .lines()
+            .filter_map(|line| {
+                let row = line.trim().trim_matches('│').trim();
+                let action = row
+                    .strip_prefix("(●) ")
+                    .or_else(|| row.strip_prefix("(○) "))?;
+                let (label, key) = action.rsplit_once(' ')?;
+                Some((label.trim_end(), key))
+            })
+            .collect();
+        let mut expected = vec![("1. Allow once", "[y]")];
+        if trusted {
+            expected.push(("2. Allow for this session", "[a]"));
+            expected.push(("3. Deny", "[n]"));
         } else {
-            "3. Deny and"
-        };
-        assert!(screen.contains(guide), "{screen}");
+            expected.push(("2. Deny", "[n]"));
+        }
+        expected.push((guide, "[c]"));
+        assert_eq!(rows, expected, "{screen}");
         probe_focus(&mut pty, b"\x1b[B", &format!("(●) {guide}")).await;
         pty.send_bytes(deny.as_bytes());
         pty.wait_for_screen(timeout, "denied and ready", |text, footer| {

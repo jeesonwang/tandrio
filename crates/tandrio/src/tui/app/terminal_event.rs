@@ -423,11 +423,8 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
-                self.invalidate_permission_input();
-                if let Some(state) = self.permission.as_mut() {
-                    state.expanded = !state.expanded;
-                    state.body_scroll = 0;
-                    self.permission_text_selection = None;
+                if let Some(state) = self.permission.as_ref() {
+                    permission_overlay::set_approval_expanded(self, !state.expanded);
                 }
                 None
             }
