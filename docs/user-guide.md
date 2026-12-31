@@ -211,7 +211,9 @@ Only visible labels are clickable.
 
 Switching conversations keeps the request open and preserves your place
 in the card as far as the new layout allows. Keystrokes and clicks from
-the previous view are ignored.
+the previous view are ignored. If a shortcut was held during the switch,
+release it, wait one second and try again. A fresh `Ctrl+C` can still
+interrupt the current conversation while the new view is waiting to draw.
 
 | Key | Action |
 | --- | --- |
@@ -343,6 +345,15 @@ Headless `-p` runs one turn. If the prompt is rejected before sampling starts, T
 The TUI and ACP display the host’s task report separately from the agent’s reply. Check the owner and task ID before following up. If Tandrio cannot verify the origin of a restored task, it warns you and excludes that task from verification. Inspect it in `/tasks` before relying on its results.
 
 ## Subagent transcript view
+
+The sidebar counts subagents that have not been closed. Use `See all` to
+include historical rows marked `○ closed`. A red `! failed` indicates an
+error, and a gray `■ interrupted` indicates an interrupted turn.
+
+The heading first shows how many subagents need approval. If none do, it
+shows how many are running, or how many are starting if none are running.
+The approval card counts pending requests separately. One subagent can
+have several requests.
 
 Open `/subagents` and select a child to follow its work. In a headless `-p` run, unfinished subagent work detected just before session cleanup produces a warning on stderr and exit code 1. The parent answer may already be on stdout. See [collecting results](subagents.md#send-follow-ups-and-collect-results).
 
