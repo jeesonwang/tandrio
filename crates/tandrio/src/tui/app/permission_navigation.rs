@@ -54,13 +54,37 @@ pub(super) fn approval_chrome(
     let mut result = ApprovalChrome::default();
     let mut title_label = None;
     let mut title_budget = header.width as usize;
+    let mut left = title.to_owned();
+    if pending > 0 {
+        // Reserve a whole count before choosing how much of the F6 label fits.
+        // Keep room for at least the arrow when it can share the heading.
+        let available = title_budget.saturating_sub(title.width());
+        let short = format!(" +{pending}");
+        let minimum_nav = if target.is_some() {
+            " F6 ↗".width()
+        } else {
+            0
+        };
+        let budget = available.saturating_sub(minimum_nav);
+        if let Some(count) = [
+            format!(" · {pending} more pending"),
+            format!(" · {pending} more"),
+        ]
+        .into_iter()
+        .find(|count| count.width() <= budget)
+        {
+            left.push_str(&count);
+        } else if short.width() <= available {
+            left.push_str(&short);
+        }
+    }
     if let Some(target) = target {
         let labels = match target {
             ApprovalTarget::Root => ["F6 View root", "F6 Root", "F6 ↖"],
             ApprovalTarget::Agent { .. } => ["F6 View agent", "F6 Agent", "F6 ↗"],
         };
         for (area, used, in_title) in [
-            (header, title.width(), true),
+            (header, left.width(), true),
             (hint_area, hint.width(), false),
         ] {
             if area.is_empty() {
@@ -81,13 +105,6 @@ pub(super) fn approval_chrome(
                 }
                 break;
             }
-        }
-    }
-    let mut left = title.to_owned();
-    if pending > 0 {
-        let count = format!(" · {pending} more pending");
-        if left.width() + count.width() <= title_budget {
-            left.push_str(&count);
         }
     }
     if let Some(label) = title_label {

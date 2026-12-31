@@ -4468,6 +4468,54 @@ mod rail7b2_tests {
     }
 
     #[test]
+    fn rail7b2_pending_count_survives_shorter_navigation_labels() {
+        let mut rt = test_runtime();
+        let mut v = approval_view(60, 24, None);
+        let (a, mut rx) = approval_ask(Some("reviewer"));
+        let (b, _b) = approval_ask(Some("b"));
+        let (c, _c) = approval_ask(None);
+        for ask in [a, b, c] {
+            queue_permission_ask(&mut rt, &mut v, ask);
+        }
+        super::super::rail::resize_view(&mut v, 40, 24);
+        assert!(
+            buffer_has(&v, "Permission required +2"),
+            "{}",
+            v.test_backend()
+        );
+        for width in 45..=58 {
+            super::super::rail::resize_view(&mut v, width, 24);
+            rt.publish_presented_permission(&v);
+            let header = v.geometry.card_layout.as_ref().unwrap().header;
+            let title = buffer_row_in(&v, header, header.y);
+            assert!(
+                title.starts_with("Permission required · 2 more"),
+                "{width}: {title}"
+            );
+            assert_eq!(title.matches("F6 ").count(), 1, "{width}: {title}");
+            if (45..=49).contains(&header.width) {
+                assert!(
+                    title.contains("2 more pending") && title.ends_with("F6 Agent"),
+                    "{width}: {title}"
+                );
+            }
+        }
+        super::super::rail::resize_view(&mut v, 55, 24);
+        rt.publish_presented_permission(&v);
+        let (x, y) = position(&v, "F6 Agent");
+        let (count, _) = position(&v, "2 more pending");
+        v.handle_crossterm(mouse_down(count, y));
+        v.handle_crossterm(mouse_up(count, y));
+        assert_eq!(v.active_subagent_path(), None);
+        v.handle_crossterm(mouse_down(x, y));
+        v.handle_crossterm(mouse_up(x, y));
+        assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
+        paint_approval(&rt, &mut v);
+        assert!(buffer_has(&v, "2 more pending") && buffer_has(&v, "F6 Root"));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
     fn rail7b2_geometry() {
         let mut rt = test_runtime();
         let mut v = approval_view(120, 36, None);
@@ -4498,8 +4546,15 @@ mod rail7b2_tests {
                 usize::from(w >= 40),
                 "{w}x{h}: {text}"
             );
-            if w <= 55 {
-                assert!(!text.contains("more pending"));
+            if w >= 40 {
+                let header = v.geometry.card_layout.as_ref().unwrap().header;
+                let title = buffer_row_in(&v, header, header.y);
+                if header.width >= 41 {
+                    assert!(title.contains("2 more pending"), "{text}");
+                } else {
+                    // A shorter safety hint can leave room for the longer count.
+                    assert!(title.contains("2 more") || title.contains("+2"), "{text}");
+                }
             }
             if h > 0 && w <= 55 {
                 if w >= 40 {

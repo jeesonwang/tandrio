@@ -196,9 +196,12 @@ workspace policy.
 You can answer the active request from any conversation. The tool line identifies
 the requester. A subagent's session grant applies only to that subagent.
 `N more pending` counts other requests still waiting, excluding the current one.
+On narrow screens the count shortens to `N more` or `+N`.
 
 While reviewing, press `F6` or click its label to view the requesting subagent.
 From that conversation, or for a root request, the shortcut returns to root.
+The shortcut also works from a historical conversation and when the label
+does not fit. Only visible labels are clickable.
 Switching conversations keeps the same request open and restarts review from
 the beginning. Page through the request again before allowing it.
 

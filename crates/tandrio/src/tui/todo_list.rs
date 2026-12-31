@@ -183,23 +183,30 @@ fn top_border(
     palette: TodoPalette,
 ) -> Line<'static> {
     let inner = width.saturating_sub(2);
-    let (label, full_title) = title_spans(inner, completed, total, palette);
-    let remaining = inner.saturating_sub(spans_cols(&label));
+    let progress = format!("{completed}/{total}");
     let below = total.saturating_sub(start + visible);
-    let counts = match (start, below) {
+    let mut counts = match (start, below) {
         (0, 0) => String::new(),
         (0, n) => format!("↓{n}"),
         (n, 0) => format!("↑{n}"),
         (up, down) => format!("↑{up} ↓{down}"),
     };
-    // Keep both directions together, giving up border strokes before the counts.
-    let counts = if !full_title || counts.is_empty() || counts.width() > remaining {
-        String::new()
-    } else if counts.width() + 2 <= remaining {
-        format!(" {counts} ")
-    } else {
-        counts
-    };
+    // Compress the separator and title before dropping any offscreen information.
+    if " ≡ Todos  ".width() + progress.width() + counts.width() > inner {
+        counts.retain(|c| c != ' ');
+    }
+    let count_budget = inner.saturating_sub(progress.width() + 1);
+    if counts.width() > count_budget {
+        counts.retain(|c| matches!(c, '↑' | '↓'));
+        if counts.width() > count_budget {
+            counts.clear();
+        }
+    }
+    let label = title_spans(inner - counts.width(), &progress, palette);
+    let remaining = inner - spans_cols(&label);
+    if !counts.is_empty() && counts.width() + 2 <= remaining {
+        counts = format!(" {counts} ");
+    }
     let strokes = remaining - counts.width();
     let left = strokes.min(1);
     let right = usize::from(!counts.is_empty() && strokes > left);
@@ -214,53 +221,27 @@ fn top_border(
     Line::from(spans)
 }
 
-fn title_spans(
-    max_cols: usize,
-    completed: usize,
-    total: usize,
-    palette: TodoPalette,
-) -> (Vec<Span<'static>>, bool) {
-    if max_cols == 0 {
-        return (Vec::new(), false);
+fn title_spans(max_cols: usize, progress: &str, palette: TodoPalette) -> Vec<Span<'static>> {
+    let accent = title_style(palette.header_accent);
+    let room = max_cols.saturating_sub(progress.width());
+    let mut spans = Vec::new();
+    if room >= "Todos  ".width() {
+        let prefix = if room >= " ≡ Todos  ".width() {
+            " ≡ "
+        } else if room >= " Todos  ".width() {
+            " "
+        } else {
+            ""
+        };
+        spans.push(Span::styled(prefix, accent));
+        spans.push(Span::styled("Todos ", title_style(palette.header_title)));
+    } else if room >= 2 {
+        spans.push(Span::raw(" "));
     }
-    let progress = format!("{completed}/{total}");
-    let mark = "≡";
-    let title = "Todos";
-    for keep in (0..=title.len()).rev() {
-        let styled = paint_title(mark, &title[..keep], &progress, palette);
-        if spans_cols(&styled) <= max_cols {
-            return (styled, keep == title.len());
-        }
+    spans.push(Span::styled(clip_body(progress, max_cols), accent));
+    if room > 0 {
+        spans.push(Span::raw(" "));
     }
-    let count = Span::styled(
-        clip_body(&progress, max_cols),
-        title_style(palette.header_accent),
-    );
-    (vec![count], false)
-}
-
-fn paint_title(
-    mark: &str,
-    title: &str,
-    progress: &str,
-    palette: TodoPalette,
-) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(
-        format!(" {mark} "),
-        title_style(palette.header_accent),
-    )];
-    if !title.is_empty() {
-        spans.push(Span::styled(
-            title.to_string(),
-            title_style(palette.header_title),
-        ));
-        spans.push(Span::styled(" ", title_style(palette.header_title)));
-    }
-    spans.push(Span::styled(
-        progress.to_string(),
-        title_style(palette.header_accent),
-    ));
-    spans.push(Span::styled(" ", title_style(palette.header_accent)));
     spans
 }
 
@@ -475,6 +456,20 @@ mod tests {
         assert!(header.contains("Todos 25/25"));
         assert!(header.contains("↑10 ↓10"));
 
+        for width in 14..=24 {
+            let header = text_of(&render_todo_list(&items, width, palette, 10)[0]);
+            assert_eq!(header.width(), width);
+            assert!(
+                header.contains("25/25") && header.contains("↑10") && header.contains("↓10"),
+                "{header}"
+            );
+        }
+        let header = text_of(&render_todo_list(&items, 13, palette, 10)[0]);
+        assert!(
+            header.contains("25/25") && header.contains("↑↓"),
+            "{header}"
+        );
+
         let short = [
             item("one", TodoStatus::Completed),
             item("two", TodoStatus::Completed),
@@ -501,9 +496,9 @@ mod tests {
                 continue;
             }
             assert!(header.contains("0/7"), "{header}");
-            if header.contains(['↑', '↓']) {
+            if width >= 10 {
                 assert!(
-                    header.contains("Todos 0/7") && header.contains("↑1 ↓1"),
+                    header.contains("↑1 ↓1") || header.contains("↑1↓1"),
                     "{header}"
                 );
             }
@@ -527,12 +522,20 @@ mod tests {
             };
             assert_eq!(body, expected, "{row}");
         }
-        for width in 5..15 {
+        for width in 8..=15 {
             let header = text_of(&render_todo_list(&items, width, palette, 2)[0]);
-            assert!(!header.contains('↑'), "{header}");
+            assert!(header.contains("↑2") && !header.contains('↓'), "{header}");
         }
+        let header = text_of(&render_todo_list(&items, 19, palette, 1)[0]);
+        assert!(
+            header.contains("≡ Todos 0/7") && header.contains("↑1↓1"),
+            "{header}"
+        );
         let header = text_of(&render_todo_list(&items, 18, palette, 1)[0]);
-        assert!(header.contains("≡ Todos 0/7") && !header.contains(['↑', '↓']));
+        assert!(
+            header.contains("Todos 0/7") && header.contains("↑1") && header.contains("↓1"),
+            "{header}"
+        );
     }
 
     #[test]
