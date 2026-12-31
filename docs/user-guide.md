@@ -350,10 +350,11 @@ The sidebar counts subagents that have not been closed. Use `See all` to
 include historical rows marked `○ closed`. A red `! failed` indicates an
 error, and a gray `■ interrupted` indicates an interrupted turn.
 
-The heading first shows how many subagents need approval. If none do, it
-shows how many are running, or how many are starting if none are running.
-The approval card counts pending requests separately. One subagent can
-have several requests.
+In the sidebar, `N waiting` counts subagents waiting for approval. On the
+approval card, `+N` counts requests after the current one. For example, if
+two subagents have four pending requests between them, the sidebar shows
+`2 waiting` and the card shows `+3`. When nobody is waiting, the heading
+shows how many subagents are running or, if none are running, starting.
 
 Open `/subagents` and select a child to follow its work. In a headless `-p` run, unfinished subagent work detected just before session cleanup produces a warning on stderr and exit code 1. The parent answer may already be on stdout. See [collecting results](subagents.md#send-follow-ups-and-collect-results).
 

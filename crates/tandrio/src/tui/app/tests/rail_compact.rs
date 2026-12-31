@@ -1364,13 +1364,13 @@ fn rail7b1_counts_before_filter() {
             .filter(|(control, _)| matches!(control, RailControl::OpenSubagent(_)))
             .count()
     };
-    assert_eq!(title(&v), "Subagents 6    1 approval ▾");
+    assert_eq!(title(&v), "Subagents 6     1 waiting ▾");
     assert_eq!(hits(&v), 3);
     click_control(&mut v, RailControl::ToggleFilter(kind));
     assert_eq!(hits(&v), 7);
-    assert_eq!(title(&v), "Subagents 6    1 approval ▾");
+    assert_eq!(title(&v), "Subagents 6     1 waiting ▾");
     click_control(&mut v, RailControl::ToggleGroup(kind));
-    assert_eq!(title(&v), "Subagents 6    1 approval ▸");
+    assert_eq!(title(&v), "Subagents 6     1 waiting ▸");
     assert_eq!(hits(&v), 0);
     click_control(&mut v, RailControl::ToggleGroup(kind));
     click_control(&mut v, RailControl::ToggleFilter(kind));
@@ -1411,7 +1411,7 @@ fn rail7b1_title_prioritizes_waits_and_keeps_closed_history_accessible() {
         line_text(&lines[0])
     };
     rows[2].waiting_for_approval = true;
-    assert_eq!(title(&rows), "Subagents 6   2 approvals ▾");
+    assert_eq!(title(&rows), "Subagents 6     2 waiting ▾");
     rows[2].waiting_for_approval = false;
     rows[1].waiting_for_approval = false;
     assert_eq!(title(&rows), "Subagents 6     2 running ▾");
@@ -1527,7 +1527,7 @@ fn rail7b1_widths_preserve_identity_and_whole_words() {
             lines[0].width() <= width as usize && title.ends_with('▾'),
             "{width}: {title}"
         );
-        assert_eq!(title.contains(" 2 approvals "), width >= 25);
+        assert_eq!(title.contains(" 2 waiting "), width >= 23);
         for (line, suffix) in lines[1..=2].iter().zip([" (a)", " (b)"]) {
             let text = line_text(line);
             assert!(
