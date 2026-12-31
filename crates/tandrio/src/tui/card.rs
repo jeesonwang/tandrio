@@ -194,8 +194,8 @@ pub(crate) struct PermissionCardState {
     pub(crate) root_session_id: String,
     pub(crate) pending_count: usize,
     pub(crate) root_edit_entry: Option<super::EntryId>,
-    /// None uses the inline preview. On return to its root entry, track whether
-    /// the viewport actually includes structured preview content.
+    /// Only Some(true) replaces the inline preview with a fully visible root diff.
+    /// None means the current transcript cannot supply the preview.
     pub(crate) root_edit_visible: Option<bool>,
     pub(crate) classifier_reason: Option<String>,
     pub(crate) command: Option<String>,

@@ -728,10 +728,7 @@ pub(super) fn long_edit_review() -> TuiView {
     edit_review_with_lines(approval("edit_file", false))
 }
 
-fn edit_review_with_lines(mut card: PermissionCardSnapshot) -> TuiView {
-    let mut v = view(80, 24);
-    v.echo_user("Review the replacement");
-    v.begin_turn();
+fn add_edit_lines(card: &mut PermissionCardSnapshot) {
     let Some(ToolDisplayData::Edit(edit)) = card.preview.as_mut().unwrap().display.as_mut() else {
         unreachable!();
     };
@@ -744,6 +741,13 @@ fn edit_review_with_lines(mut card: PermissionCardSnapshot) -> TuiView {
             kind: tools::DiffLineKind::Insert,
             text: format!("added_line_{i:02}"),
         }));
+}
+
+fn edit_review_with_lines(mut card: PermissionCardSnapshot) -> TuiView {
+    let mut v = view(80, 24);
+    v.echo_user("Review the replacement");
+    v.begin_turn();
+    add_edit_lines(&mut card);
     v.set_permission_card(Some(&card));
     v.draw().unwrap();
     v
@@ -1935,44 +1939,37 @@ fn rail7b2_root_edit_single_preview() {
         if scrolled {
             assert!(!v.follow && buffer_has(&v, "earlier message 0"));
         }
-        if collapsed {
-            let id = v.permission.as_ref().unwrap().root_edit_entry.unwrap();
-            assert!(matches!(
-                v.transcript.entry(id),
-                Some(TranscriptEntry::Tool {
-                    collapsed: true,
-                    ..
-                })
-            ));
-            let body = v.geometry.card_layout.as_ref().unwrap().body;
-            assert!(
-                (body.y..body.bottom()).any(|y| buffer_row(&v, y).contains("1 + new_value")),
-                "missing inline diff for collapsed root edit"
-            );
-        } else if scrolled {
-            assert!(!buffer_has(&v, "1 + new_value"));
-            assert!(buffer_has(&v, "PgDn review"));
-            let unseen = Instant::now();
-            assert_eq!(v.handle_crossterm(key('y')), None, "unseen root diff");
-            assert_eq!(v.handle_crossterm(key('a')), None);
+        let id = v.permission.as_ref().unwrap().root_edit_entry.unwrap();
+        assert!(matches!(
+            v.transcript.entry(id),
+            Some(TranscriptEntry::Tool { collapsed: actual, .. }) if *actual == collapsed
+        ));
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        assert_eq!(
+            (body.y..body.bottom()).any(|y| buffer_row(&v, y).contains("1 + new_value")),
+            collapsed || scrolled,
+            "only a fully visible transcript can replace the inline diff"
+        );
+        if scrolled && !collapsed {
+            // A short diff can move between the two surfaces. Neither surface
+            // inherits an approval key captured while the other was visible.
+            let inline = Instant::now();
             for _ in 0..32 {
-                if buffer_has(&v, "1 + new_value") {
+                if !card_has(&v, "new_value") {
                     break;
                 }
                 v.handle_crossterm(key_code(KeyCode::PageDown));
                 assert_eq!(v.handle_crossterm(key('y')), None);
                 v.draw().unwrap();
             }
-            assert_eq!(v.handle_crossterm_at(key('y'), unseen), None);
-            let reviewed = v.permission.as_ref().unwrap().review_presented_at.unwrap();
+            assert!(!card_has(&v, "new_value") && buffer_has(&v, "new_value"));
+            assert_eq!(v.handle_crossterm_at(key('y'), inline), None);
+            let transcript = Instant::now();
             v.handle_crossterm(key_code(KeyCode::PageUp));
-            assert_eq!(v.handle_crossterm(key('y')), None, "pending root scroll");
+            assert_eq!(v.handle_crossterm(key('y')), None);
             v.draw().unwrap();
-            assert!(!buffer_has(&v, "1 + new_value"));
-            assert!(v.permission.as_ref().unwrap().review_presented_at.is_none());
-            v.handle_crossterm(key_code(KeyCode::PageDown));
-            v.draw().unwrap();
-            assert_eq!(v.handle_crossterm_at(key('y'), reviewed), None);
+            assert!(card_has(&v, "new_value"));
+            assert_eq!(v.handle_crossterm_at(key('y'), transcript), None);
         }
         assert_eq!(
             buffer_text(&v).matches("1 + new_value").count(),
@@ -1988,4 +1985,106 @@ fn rail7b2_root_edit_single_preview() {
             })
         );
     }
+}
+
+#[test]
+fn rail7b2_partial_root_diff_requires_contiguous_inline_review() {
+    let mut v = super::subagents::approval_view(80, 24, None);
+    v.open_live_subagent("/root/b".into());
+    let mut card = approval("edit_file", true);
+    add_edit_lines(&mut card);
+    v.set_permission_card(Some(&card));
+    v.draw().unwrap();
+    assert_eq!(v.handle_crossterm(key('y')), None);
+    v.handle_crossterm(key_code(KeyCode::F(6)));
+    v.draw().unwrap();
+    assert_eq!(v.active_subagent_path(), None);
+    let area = v.geometry.transcript_area;
+    let transcript = (area.y..area.bottom())
+        .map(|y| buffer_row(&v, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        transcript.contains("added_line_24") && !transcript.contains("old_value"),
+        "{transcript}"
+    );
+    let first = Instant::now();
+    for event in [key('y'), key('a'), key('1'), key('2'), key_enter()] {
+        assert_eq!(
+            v.handle_crossterm(event),
+            None,
+            "partial transcript must not authorize"
+        );
+    }
+    let mut seen = String::new();
+    for _ in 0..32 {
+        let layout = v.geometry.card_layout.as_ref().unwrap();
+        for y in layout.body.y..layout.body.bottom() {
+            seen.push_str(&buffer_row(&v, y));
+        }
+        let state = v.permission.as_ref().unwrap();
+        if state.review_presented_at.is_some() {
+            break;
+        }
+        let end = state.edit_seen_end;
+        assert!(end > 0);
+        for _ in 0..4 {
+            v.handle_crossterm(key_code(KeyCode::PageDown));
+        }
+        assert!(v.permission.as_ref().unwrap().body_scroll <= end);
+        assert_eq!(v.handle_crossterm(key('y')), None);
+        v.draw().unwrap();
+    }
+    assert!(
+        seen.contains("old_value") && seen.contains("new_value"),
+        "{seen}"
+    );
+    for i in 2..=24 {
+        assert!(
+            seen.contains(&format!("added_line_{i:02}")),
+            "missed line {i}: {seen}"
+        );
+    }
+    assert_eq!(v.handle_crossterm_at(key('y'), first), None);
+    assert_eq!(
+        v.handle_crossterm(key('a')),
+        Some(InputEvent::PermissionAction {
+            prompt_id: card.prompt_id,
+            action: PermissionAction::AllowSession,
+        })
+    );
+}
+
+#[test]
+fn rail7b2_root_edit_resize_switches_review_source_without_reusing_evidence() {
+    let mut v = super::subagents::approval_view(80, 60, Some("/root/b"));
+    let mut card = approval("edit_file", true);
+    add_edit_lines(&mut card);
+    v.set_permission_card(Some(&card));
+    v.draw().unwrap();
+    v.handle_crossterm(key_code(KeyCode::F(6)));
+    v.draw().unwrap();
+    assert_eq!(v.active_subagent_path(), None);
+    for _ in 0..2 {
+        assert_eq!(buffer_text(&v).matches("added_line_12").count(), 1);
+        assert!(!card_has(&v, "new_value"));
+        assert!(buffer_has(&v, "new_value") && buffer_has(&v, "added_line_24"));
+        let full = v.permission.as_ref().unwrap().review_presented_at.unwrap();
+        resize_view(&mut v, 80, 24);
+        assert_eq!(v.handle_crossterm(key('y')), None);
+        assert!(card_has(&v, "new_value"));
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        assert!(v.permission.as_ref().unwrap().body_scroll > 0);
+        resize_view(&mut v, 80, 60);
+        assert_eq!(v.handle_crossterm_at(key('y'), full), None);
+        assert_eq!(v.permission.as_ref().unwrap().body_scroll, 0);
+    }
+    assert_eq!(
+        v.handle_crossterm(key('y')),
+        Some(InputEvent::PermissionAction {
+            prompt_id: card.prompt_id,
+            action: PermissionAction::AllowOnce,
+        })
+    );
 }

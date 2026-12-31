@@ -220,6 +220,13 @@ impl TuiView {
         // A resize may already have opened the list, including in the rail.
         // Don't let the hint itself keep the list compact at the breakpoint.
         let hint = self.take_todo_expansion_hint();
+        // First measure without the inline copy. Otherwise its own height could
+        // prevent a short edit from ever fitting after a resize.
+        let root_edit = self.permission.as_mut().and_then(|card| {
+            let id = card.root_edit_entry?;
+            let visible = card.root_edit_visible.as_mut()?;
+            Some((id, std::mem::replace(visible, true)))
+        });
         let mut pass = self.open_rail_or_full(measure);
         if let Some(hint) = hint.filter(|_| {
             !self.todos.is_empty()
@@ -233,18 +240,40 @@ impl TuiView {
             pass = self.open_rail_or_full(measure);
         }
         let modal_toast = self.modal_toast_reserved();
-        self.frame_stack_cols = Some(pass.column_width);
+        let mut width_changed = self.sync_frame_transcript(&pass, old_column_width, visible_anchor);
+        if let Some((id, previously_visible)) = root_edit {
+            let page = pass.screen.transcript.height as usize;
+            let (offset, _) = self.transcript_offsets(page);
+            // Sticky headers cover the beginning of the content window.
+            let visible = self.first_content_line(offset, page).is_some_and(|first| {
+                self.scrollback
+                    .tool_display_fully_visible(id, first..offset + page)
+            });
+            let card = self.permission.as_mut().expect("measured root edit");
+            card.root_edit_visible = Some(visible);
+            if visible != previously_visible {
+                card.reset_body_scroll();
+                self.invalidate_permission_review();
+                self.permission_text_selection = None;
+            }
+            if !visible {
+                let inline = self.open_rail_or_full(measure);
+                // Changing card height may also suppress the rail. Only a change of
+                // column width requires rebuilding the wrapped transcript.
+                if pass.column_width != inline.column_width {
+                    (self.scroll, self.anchor) = previous_scroll;
+                    width_changed =
+                        self.sync_frame_transcript(&inline, old_column_width, visible_anchor);
+                } else if let Some(anchor) = visible_anchor {
+                    self.restore_visible_anchor(anchor, inline.screen.transcript.height as usize);
+                }
+                pass = inline;
+            }
+        }
         self.rail_budget_height = pass.rail_budget_height;
         self.rail_layout_suppressed = pass.rail_layout_suppressed;
-        // A discarded candidate must not rebuild the transcript. Sync once,
-        // after the final column width is the one `frame_stack_cols` holds.
-        self.sync_scrollback();
-        let width_changed = old_column_width != self.transcript_column_width();
         let reflow_anchor =
             visible_anchor.filter(|_| width_changed || self.page != pass.screen.transcript.height);
-        if let Some(anchor) = reflow_anchor {
-            self.restore_visible_anchor(anchor, pass.screen.transcript.height as usize);
-        }
         // Only the accepted width may decide the cue. A candidate uses neither
         // the old wrapped line count nor the previous frame's cue allocation.
         let cue_active = self.allocate_follow_cue(&mut pass);
@@ -306,17 +335,9 @@ impl TuiView {
             screen.input.width.max(1) as usize
         };
         let input_layout = self.layout_composer(input_inner, max_input_rows, &ghost);
-        let follow = self.follow;
-        let scroll = self.scroll;
         let page = screen.transcript.height;
         let total = self.scrollback.total_lines();
-        let max_off = total.saturating_sub(page as usize);
-        let follow_off = self.transcript_follow_offset(page as usize);
-        let offset = if follow {
-            follow_off
-        } else {
-            scroll.min(max_off)
-        };
+        let (offset, follow_off) = self.transcript_offsets(page as usize);
         let child_open = !self.subagent_view_stack.is_empty();
         let watermark = decorations.watermark.filter(|_| {
             !child_open
@@ -393,25 +414,6 @@ impl TuiView {
                 state.reset_body_scroll();
                 self.invalidate_permission_review();
             }
-        }
-        if let Some(card) = self
-            .permission
-            .as_mut()
-            .filter(|c| c.root_edit_visible.is_some())
-        {
-            card.root_edit_visible =
-                Some(slots.iter().filter_map(|slot| slot.line()).any(|line| {
-                    self.scrollback.anchor_at(line).is_some_and(|anchor| {
-                        Some(anchor.entry_id()) == card.root_edit_entry
-                            && matches!(
-                                anchor.point,
-                                AnchorPoint::Content {
-                                    region: super::super::scrollback::ContentRegion::ToolDisplay,
-                                    ..
-                                }
-                            )
-                    })
-                }));
         }
         let permission_hint = self
             .permission
@@ -1506,6 +1508,34 @@ impl TuiView {
             ),
             pass.permission_action,
         ))
+    }
+
+    fn transcript_offsets(&self, page: usize) -> (usize, usize) {
+        let follow = self.transcript_follow_offset(page);
+        let offset = if self.follow {
+            follow
+        } else {
+            self.scroll
+                .min(self.scrollback.total_lines().saturating_sub(page))
+        };
+        (offset, follow)
+    }
+
+    fn sync_frame_transcript(
+        &mut self,
+        pass: &FramePass,
+        old_column_width: usize,
+        visible_anchor: Option<ScrollAnchor>,
+    ) -> bool {
+        self.frame_stack_cols = Some(pass.column_width);
+        self.sync_scrollback();
+        let width_changed = old_column_width != self.transcript_column_width();
+        if let Some(anchor) =
+            visible_anchor.filter(|_| width_changed || self.page != pass.screen.transcript.height)
+        {
+            self.restore_visible_anchor(anchor, pass.screen.transcript.height as usize);
+        }
+        width_changed
     }
 
     fn open_rail_or_full(&self, measure: FrameMeasure<'_>) -> FramePass {

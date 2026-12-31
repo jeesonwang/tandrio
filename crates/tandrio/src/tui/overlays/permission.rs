@@ -221,7 +221,7 @@ pub(crate) fn handle_key(
             scroll_preview_or_body(view, -step);
             None
         }
-        KeyCode::PageDown if state.edit_preview && body_review_hint(view).is_none() => {
+        KeyCode::PageDown if state.edit_preview && context_visible(view) => {
             let step = view.transcript_page_step();
             scroll_preview_or_body(view, step);
             None
@@ -279,12 +279,6 @@ pub(crate) fn handle_key(
 }
 
 pub(crate) fn review_hint(view: &TuiView) -> Option<&'static str> {
-    body_review_hint(view).or_else(|| {
-        (view.permission.as_ref()?.root_edit_visible == Some(false)).then_some("PgDn review")
-    })
-}
-
-fn body_review_hint(view: &TuiView) -> Option<&'static str> {
     let Some((layout, action)) = view.permission_layout() else {
         return Some("Resize");
     };
@@ -1253,7 +1247,7 @@ fn body_rows_with_joiners(
             }
             // Keep the filename last so the existing painted-page check also
             // covers an edit that isn't available in the current transcript.
-            if state.root_edit_visible.is_none() {
+            if state.root_edit_visible != Some(true) {
                 for line in &state.inline_edit {
                     prefix_rows.extend(tool_rows(theme, line, width));
                 }

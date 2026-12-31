@@ -678,6 +678,33 @@ impl ScrollbackCache {
         &self.entries[first..first + len]
     }
 
+    /// Check every wrapped display row of this tool, including rows outside the viewport.
+    pub(crate) fn tool_display_fully_visible(
+        &self,
+        id: EntryId,
+        visible: std::ops::Range<usize>,
+    ) -> bool {
+        let Some(entry) = self
+            .entries_in_view(visible.start, visible.len())
+            .iter()
+            .find(|entry| entry.member_ids.contains(&id))
+        else {
+            return false;
+        };
+        let mut found = false;
+        for (index, line) in entry.lines.iter().enumerate() {
+            if line.anchor_entry_id == id
+                && anchor_region_matches(line.painted.anchor, ContentRegion::ToolDisplay)
+            {
+                if !visible.contains(&(entry.start_line + index)) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    }
+
     pub(crate) fn running_tool_in_view(&self, offset: usize, height: usize) -> bool {
         self.entries_in_view(offset, height).iter().any(|entry| {
             tool_is_running(&entry.snapshot)
