@@ -13,6 +13,7 @@ pub(crate) use model_directives::{ModelDirectives, TakenOrderedDirective};
 mod permission;
 mod store;
 mod taint;
+pub(crate) mod task_policy;
 mod tree;
 
 pub use boot::SubagentBoot;
