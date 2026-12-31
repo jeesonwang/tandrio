@@ -312,6 +312,8 @@ Start a development server in the interactive root session with these Bash argum
 {"command":"npm run dev","block_until_ms":0}
 ```
 
+When an embedding application explicitly authorizes a child service for retention, wait for the child’s handoff report before managing that service from the parent. Check the test results separately. After handoff the parent can use the original ID to inspect the log and close the service. A stop based on an old stall alert is refused if output has resumed. Use a fresh request for an authorized normal shutdown.
+
 Bash rejects both boolean values of the retired `detach` argument before launch. Use `get_task_output({"task_ids":["b-42"],"timeout":0})` with the returned ID to inspect the startup log. Check readiness separately, for example by requesting the service’s health endpoint. Keep the task ID and stop the service with `kill_task` when finished. See [Background tasks and services](subagents.md#background-tasks-and-services).
 
 ### When a turn ends

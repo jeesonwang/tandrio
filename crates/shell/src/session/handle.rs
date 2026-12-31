@@ -1787,6 +1787,47 @@ impl SessionHandle {
             .await
     }
 
+    fn task_authority(&self) -> Result<AgentTreeManager, tools::TransferError> {
+        self.cleanup_coordinator
+            .manager()
+            .filter(|m| m.root_session_id() == self.session_id)
+            .ok_or(tools::TransferError::Unavailable)
+    }
+
+    /// Host-only retention approval for a particular registered child job.
+    pub fn authorize_retained_service(
+        &self,
+        child_session_id: &str,
+        task_id: &str,
+        durable_workspace: bool,
+    ) -> Result<(), tools::TransferError> {
+        self.task_authority()?.authorize_retained_service(
+            child_session_id,
+            task_id,
+            durable_workspace,
+        )
+    }
+
+    pub fn revoke_retained_service(&self, task_id: &str) -> Result<(), tools::TransferError> {
+        self.task_authority()?.revoke_retained_service(task_id);
+        Ok(())
+    }
+
+    /// Host-only fallback after an abnormal child finish.
+    pub fn authorize_supervised_stop(
+        &self,
+        child_session_id: &str,
+        task_id: &str,
+    ) -> Result<(), tools::TransferError> {
+        self.task_authority()?
+            .authorize_supervised_stop(child_session_id, task_id)
+    }
+
+    pub fn revoke_supervised_stop(&self, task_id: &str) -> Result<(), tools::TransferError> {
+        self.task_authority()?.revoke_supervised_stop(task_id);
+        Ok(())
+    }
+
     pub async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
         if let Some(manager) = self.cleanup_coordinator.manager() {
             return manager.list_tree_tasks().await;

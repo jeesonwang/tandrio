@@ -14424,3 +14424,307 @@ async fn child_recovery(path: StallPath) {
     failed.cleanup_unconfirmed = true;
     assert!(!verified_stop(&failed, &result, &parent, &book));
 }
+
+#[tokio::test]
+async fn bg_p1_mixed_service_success() {
+    mixed_service(Some(0)).await;
+}
+#[tokio::test]
+async fn bg_p1_mixed_service_failure() {
+    mixed_service(Some(7)).await;
+}
+#[tokio::test]
+async fn bg_p1_mixed_service_hang() {
+    mixed_service(None).await;
+}
+
+async fn mixed_service(exit: Option<i32>) {
+    use tools::TerminationReason;
+    let (launch, started, run) = deferred_call();
+    let (early, checking, finish) = deferred_call();
+    let (retry, reminded, query) = deferred_call();
+    let (diagnose, diagnosed, stop) = deferred_call();
+    let (close, _, shutdown) = deferred_call();
+    let (read, _, inspect) = deferred_call();
+    let expected = match exit {
+        Some(0) => "test passed",
+        Some(_) => "test failed exit 7",
+        None => "test hung and was stopped",
+    };
+    let mut child = vec![
+        launch,
+        calls_response(vec![tool_call(
+            "verify",
+            "bash",
+            json!({"command":"python3 verify.py","block_until_ms":0,"timeout":240000}),
+        )]),
+        early,
+        retry,
+    ];
+    if exit.is_none() {
+        child.push(calls_response(vec![tool_call(
+            "inspect",
+            "read_file",
+            json!({"file_path":"verify.py"}),
+        )]));
+        child.push(diagnose);
+    }
+    child.push(completed(expected));
+    let f = HostFixture::new(
+        vec![read, close, completed("shutdown verified")],
+        vec![("default", vec![child])],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w.with_background_task_auto_wake(false),
+    )
+    .await;
+    f.root_handle.begin_idle_checkpoint_for_test(1);
+    let ctrl = f.control();
+    spawn_worker(ctrl.as_ref()).await;
+    timeout(Duration::from_secs(8), started.notified())
+        .await
+        .unwrap();
+    let worker = snap_by_path(ctrl.as_ref(), WORKER).await;
+    let tasks = f.observed(&worker.session_id).tasks.unwrap();
+    let parent = f.root_handle.tasks().unwrap();
+    let probe = f.child_probes.lock().unwrap()["default"][0].clone();
+    // Bind an ephemeral loopback port and check the serving process itself
+    // before and after teardown. The command never serves workspace files.
+    std::fs::write(
+        f.cwd.join("service.py"),
+        r#"import os,socket
+from pathlib import Path
+with socket.socket() as s:
+    s.bind(('127.0.0.1',0))
+    s.listen()
+    print('ready',flush=True)
+    Path('address').write_text(str(s.getsockname()[1]))
+    while True:
+        c,_=s.accept()
+        with c:
+            c.sendall(str(os.getpid()).encode())
+            print('served',flush=True)
+"#,
+    )
+    .unwrap();
+    let end = exit.map_or_else(
+        || "while True: time.sleep(60)".into(),
+        |code| {
+            format!("while not Path('release').exists(): time.sleep(.01)\nraise SystemExit({code})")
+        },
+    );
+    std::fs::write(
+        f.cwd.join("verify.py"),
+        format!(
+            r#"import time,socket
+from pathlib import Path
+while not Path('address').exists(): time.sleep(.01)
+with socket.create_connection(('127.0.0.1',int(Path('address').read_text())),timeout=3) as s:
+    Path('pid').write_bytes(s.recv(64))
+{end}
+"#
+        ),
+    )
+    .unwrap();
+    answer_call(
+        run,
+        tool_call(
+            "service",
+            "bash",
+            json!({"command":"python3 -u service.py","block_until_ms":0,"timeout":240000}),
+        ),
+    );
+    timeout(Duration::from_secs(8), checking.notified())
+        .await
+        .unwrap();
+    wait_until("real service response", || f.cwd.join("pid").exists()).await;
+    let lookup = |call: &str| {
+        tasks
+            .record_snapshots()
+            .into_iter()
+            .find(|r| r.tool_call_id.as_deref() == Some(call))
+            .unwrap()
+    };
+    let service = lookup("service");
+    let id = service.id.clone();
+    let test = lookup("verify").id;
+    let pid = std::fs::read_to_string(f.cwd.join("pid"))
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    assert!(pid > 1);
+    let addr = std::fs::read_to_string(f.cwd.join("address"))
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let ping = || {
+        use std::io::Read;
+        let mut s = std::net::TcpStream::connect_timeout(
+            &([127, 0, 0, 1], addr).into(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reply = String::new();
+        s.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, pid.to_string());
+    };
+    assert!(f
+        .root_handle
+        .authorize_supervised_stop(&worker.session_id, &test)
+        .is_err());
+    assert!(f
+        .root_handle
+        .authorize_retained_service(&worker.session_id, &id, false)
+        .is_err());
+    f.root_handle
+        .authorize_retained_service(&worker.session_id, &id, true)
+        .unwrap();
+    finish
+        .send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("premature", vec![]),
+        }])
+        .unwrap();
+    timeout(Duration::from_secs(8), reminded.notified())
+        .await
+        .unwrap();
+    assert_block_reminder(probe.captured_requests().last().unwrap(), &test, true);
+    assert!(parent.record_snapshot(&id).is_none());
+    assert!(tasks.record_snapshot(&test).unwrap().observed.is_none());
+    ping();
+    if exit.is_some() {
+        std::fs::write(f.cwd.join("release"), "").unwrap();
+        wait_until("test exited before observation", || {
+            tasks.record_snapshot(&test).unwrap().termination.is_some()
+        })
+        .await;
+        assert!(tasks.record_snapshot(&test).unwrap().observed.is_none());
+        assert!(parent.record_snapshot(&id).is_none());
+        answer_call(
+            query,
+            tool_call(
+                "verify-result",
+                "get_task_output",
+                json!({"task_id":test,"timeout":5000}),
+            ),
+        );
+    } else {
+        tokio::time::pause();
+        let (resume, hold) = std::sync::mpsc::channel();
+        let watchdog =
+            tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(10)));
+        answer_call(
+            query,
+            tool_call(
+                "await",
+                "get_task_output",
+                json!({"task_id":test,"timeout":180000}),
+            ),
+        );
+        wait_frozen(|| tasks.has_active_waiters(&test)).await;
+        tokio::time::advance(Duration::from_secs(121)).await;
+        wait_frozen(|| tasks.stall(&test).is_some() && tasks.stall(&id).is_some()).await;
+        tokio::time::resume();
+        resume.send(()).unwrap();
+        watchdog.await.unwrap().unwrap();
+        timeout(Duration::from_secs(8), diagnosed.notified())
+            .await
+            .unwrap();
+        let requests = probe.captured_requests();
+        assert!(
+            tool_result_by_id(&requests.last().unwrap().items, "inspect")
+                .content
+                .contains("while True: time.sleep(60)")
+        );
+        assert!(parent.record_snapshot(&id).is_none());
+        ping();
+        wait_until("service recovered", || tasks.stall(&id).is_none()).await;
+        answer_call(
+            stop,
+            tool_call("stop", "kill_task", json!({"task_id":test})),
+        );
+    }
+    let result = worker_result(&f, expected).await;
+    let record = tasks.record_snapshot(&test).unwrap();
+    assert_eq!(
+        record.termination,
+        Some(exit.map_or(TerminationReason::ModelStopped, TerminationReason::Exited))
+    );
+    let book = child_observation_book(&f, &worker.session_id);
+    assert!(retained_proof_matches(&record, &result, &book));
+    assert_eq!(observations(&record, &result, &book), 1);
+    let report = result.background_tasks.as_ref().unwrap();
+    assert!(report.unresolved.is_empty());
+    assert_eq!(report.handoffs.len(), 1);
+    let receipt = &report.handoffs[0];
+    assert_eq!(receipt.task.task_id, id);
+    assert_eq!(receipt.previous_session_id, worker.session_id);
+    assert_eq!(
+        Some(receipt.owner_session_id.clone()),
+        parent.owner_session_id()
+    );
+    assert!(!receipt.commit_id.is_empty());
+    assert!(tasks.record_snapshot(&id).is_none());
+    assert!(parent.record_snapshot(&test).is_none());
+    let moved = parent.record_snapshot(&id).unwrap();
+    assert_eq!(moved.provenance, service.provenance);
+    assert_eq!(moved.started_at_ms, service.started_at_ms);
+    let progress = parent
+        .wait_all_with_reason(std::slice::from_ref(&id), 0, &CancellationToken::new())
+        .await
+        .items[0]
+        .progress
+        .unwrap();
+    if exit.is_none() {
+        assert!(progress.elapsed_ms >= 121_000);
+        assert_eq!(progress.stall_count, 1);
+        assert!(!progress.stalled);
+    }
+    assert!(moved.observed.is_none() && moved.termination.is_none());
+    assert_eq!(tasks.kill(&id).await, tools::KillOutcome::NotFound);
+    assert!(f
+        .root_handle
+        .terminate_agent(WORKER)
+        .await
+        .unwrap()
+        .is_clean());
+    ping();
+    wait_until("log survived child teardown", || {
+        parent.read_task_log_page(&id, 0, 1024).is_ok_and(|p| {
+            p.content.starts_with("ready") && p.content.matches("served").count() >= 3
+        })
+    })
+    .await;
+    answer_call(
+        inspect,
+        tool_call(
+            "check-service",
+            "get_task_output",
+            json!({"task_id":id,"timeout":0}),
+        ),
+    );
+    answer_call(
+        shutdown,
+        tool_call("close", "kill_task", json!({"task_id":id})),
+    );
+    let outcome = prompt_outcome(&f.root_handle, "shutdown", "close the retained service").await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let terminal = parent.record_snapshot(&id).unwrap();
+    assert_eq!(terminal.termination, Some(TerminationReason::ModelStopped));
+    assert!(!terminal.cleanup_unconfirmed);
+    let proof = terminal.observed.unwrap();
+    assert_eq!(proof.delivery.task_id, id);
+    assert_eq!(proof.anchor.session_id, receipt.owner_session_id);
+    assert_eq!(
+        proof.delivery.owner_session_id,
+        Some(receipt.owner_session_id.clone())
+    );
+    assert_eq!(proof.anchor.turn_id, "shutdown");
+    assert!(proof.anchor.submit_seq > 0);
+    // SAFETY: signal zero only checks liveness of our recorded fixture.
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+    f.root_handle.shutdown().await.unwrap();
+}

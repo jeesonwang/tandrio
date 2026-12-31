@@ -484,7 +484,7 @@ impl TransferReservation {
         for (id, serial) in self.ids.iter().zip(&self.serials) {
             if !transferable(&a, id, &self.from)
                 || b.tasks.contains_key(id)
-                || !state.grants.get(id).is_some_and(|(_, _, s)| s == serial)
+                || state.grants.get(id).is_none_or(|(_, _, s)| s != serial)
             {
                 return Err(TransferError::Changed);
             }
@@ -739,6 +739,86 @@ mod tests {
             Some(TerminationReason::SessionClosed)
         );
         assert!(group_is_gone(pgid));
+    }
+
+    #[tokio::test]
+    async fn bg_p1_delivery_storage_failure_and_reopen() {
+        use crate::{tasks_meta_path_for, TaskLogStore};
+        let root = tempfile::tempdir().unwrap();
+        let (child, parent) = pair();
+        let (directory, from, to) = tree(&child, &parent);
+        let src = root.path().join("child.jsonl");
+        let dst = root.path().join("parent.jsonl");
+        let store = |path: &std::path::Path| {
+            Arc::new(TaskLogStore::new_persistent(path, Default::default()).unwrap())
+        };
+        child.set_log_store(store(&src));
+        parent.set_log_store(store(&dst));
+        let id = service(&child, 0);
+        directory
+            .authorize_service(&id, &from, &to, true, true)
+            .unwrap();
+        let reserve = || {
+            directory
+                .reserve_transfer(std::slice::from_ref(&id), &from, &to)
+                .unwrap()
+        };
+        let rev = child.versioned_records().0;
+        let rejected = reserve();
+        let path = parent.log_path(&id).unwrap();
+        std::fs::write(&path, b"unrelated").unwrap();
+        assert_eq!(rejected.prepare().await, Err(TransferError::Storage));
+        drop(rejected);
+        assert_eq!(std::fs::read(&path).unwrap(), b"unrelated");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(directory.lookup(&id), Some(from.clone()));
+        let reservation = reserve();
+        reservation.prepare().await.unwrap();
+        assert!(reservation.commit_at(&child, rev, || false).is_err());
+        assert!(parent.snapshot(&id).is_none());
+        // A directory at the metadata path forces the first atomic write
+        // to fail. Clear the fault only after observing that failed write.
+        let meta = tasks_meta_path_for(&dst);
+        std::fs::create_dir(&meta).unwrap();
+        reservation.commit_at(&child, rev, || true).unwrap();
+        let receiver = parent.log_store().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while receiver.record_snapshot(&id).unwrap().log_availability
+                != LogAvailability::Incomplete("metadata_write_error".into())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(directory.lookup(&id), Some(to.clone()));
+        assert!(reservation
+            .commit_at(&child, rev, || panic!("duplicate freeze"))
+            .is_err());
+        std::fs::remove_dir(&meta).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !meta.is_file() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let persisted = std::fs::read_to_string(&meta).unwrap();
+        assert!(persisted.contains(&reservation.commit_id));
+        child.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+        receiver.sync_meta().await.unwrap();
+        child.log_store().unwrap().sync_meta().await.unwrap();
+        let reopened = store(&dst);
+        let [saved] = &reopened.recovered_snapshots()[..] else {
+            panic!("one transferred result")
+        };
+        assert!(reopened.has_transfer(saved));
+        assert_eq!(saved.termination, Some(TerminationReason::Exited(7)));
+        assert_eq!(saved.owner_session_id.as_ref(), Some(&to.session_id));
+        assert!(saved.observed.is_none());
+        assert!(TaskLogStore::recover_persisted_tasks(&src)
+            .unwrap()
+            .is_empty());
     }
 
     fn sample(registry: &TaskRegistry, name: &str) -> crate::ToolContext {

@@ -55,7 +55,9 @@ Children always run with automatic wake-up disabled. For ordinary [background co
 
 A history fork may show earlier task reports. The original session keeps responsibility for unread results and running processes. A child that inherits the transcript can summarize those reports without taking over the tasks. When an older fork is reopened, Tandrio uses the saved fork identities or the verified child boundary to distinguish inherited reports from new results. Replaying an inherited report cannot acknowledge the original delivery.
 
-Assign children work with a definite end, such as tests or builds. Start long-lived services in the interactive root session. Children must wait for their commands, diagnose suspected hangs and verify terminal results before reporting. The parent waits for reports and summarizes them.
+For most workflows, start long-lived services in the interactive root session. A host embedding Tandrio may authorize a specific running child task for retention. The direct parent must have access to the task tools, capacity for the incoming service and a workspace that will survive the child. Without that authorization, children must verify all ordinary commands before reporting.
+
+When a child starts a service and runs integration tests, it must first observe the tests’ actual results, including failures. A hung test still requires diagnosis by the child. A successful handoff moves only the running service. The parent receives a `background_tasks.handoffs` entry with a commit ID, original task identity, previous session and new owner. The service keeps its process, log, timeout and alert history. The parent uses the bare ID for `get_task_output` and `kill_task` and verifies the final result. A receipt alone says nothing about the exit code. Interruption, refusal, an error or an unavailable receiver leaves the task with the child.
 
 Saved `background_tasks` reports may include `detached_running` and `detached_finished` for earlier services. Check `owner_agent_path` and task IDs. Reading a report does not restart or stop a service. New Bash calls reject `detach` even when set to false.
 
@@ -74,6 +76,8 @@ After a stall alert the owner inspects the output and relevant source. If it con
 ~~~
 
 The host checks the original request against live progress. New output or uncertain observation prevents the stop. The owner must verify terminal status and cleanup. Users can still stop tasks from `/tasks`.
+
+If an interrupted or failed child cannot continue, a trusted host may grant its direct parent one emergency stop for a specific task. The parent uses the bare task ID. An earlier request, new output, loss of monitoring, revocation, a new session instance or a resumed child invalidates that permission. Supervision gives no additional access to logs. The original owner retains the verification duty.
 
 ## Delegation and capacity
 

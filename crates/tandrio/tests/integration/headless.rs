@@ -581,15 +581,19 @@ async fn headless_waits_for_session_shutdown_and_sets_exit_code_1_on_cleanup_unc
 
 #[tokio::test]
 async fn headless_e2e_background_bash_with_auto_wake_disabled_and_clean_stdout() {
-    headless_verification(false).await;
+    headless_verification(false, "已修复").await;
 }
 
 #[tokio::test]
 async fn bg_contract_e2e_headless() {
-    headless_verification(true).await;
+    headless_verification(true, "已修复").await;
 }
 
-async fn headless_verification(missing: bool) {
+#[tokio::test]
+async fn bg_p1_headless_cannot_self_authorize_a_service() {
+    headless_verification(false, "I retained the server and handed it to my parent").await;
+}
+async fn headless_verification(missing: bool, premature: &str) {
     let workspace = tempfile::tempdir().unwrap();
     let cwd = workspace.path().to_path_buf();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
@@ -606,7 +610,7 @@ async fn headless_verification(missing: bool) {
                 r#"{"command":"touch ready; while [ ! -f release ]; do sleep 0.02; done; exit 7","block_until_ms":0}"#,
             )],
         ),
-        completed_text("已修复"),
+        completed_text(premature),
         ScriptedResponse::DeferredEvents {
             started: started.clone(),
             events,
@@ -677,7 +681,7 @@ async fn headless_verification(missing: bool) {
             err.contains("Background task verification incomplete. No new report was provided after reassessment.") && err.contains("cleanup failed too"),
             "{err}"
         );
-        assert!(!err.contains("已修复"));
+        assert!(!err.contains(premature));
     } else {
         assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
         assert_eq!(
