@@ -192,6 +192,7 @@ impl TaskDirectory {
         }
         b.incoming += ids.len();
         Ok(TransferReservation {
+            commit_id: uuid::Uuid::now_v7().to_string(),
             directory: self.clone(),
             from: from.clone(),
             to: to.clone(),
@@ -207,6 +208,7 @@ impl TaskDirectory {
 }
 
 pub struct TransferReservation {
+    pub commit_id: String,
     directory: Arc<TaskDirectory>,
     pub from: OwnerKey,
     pub to: OwnerKey,
@@ -228,6 +230,15 @@ impl Drop for TransferReservation {
 }
 
 impl TransferReservation {
+    pub fn decline(&self) {
+        let mut state = self.directory.0.lock().unwrap();
+        for (id, serial) in self.ids.iter().zip(&self.serials) {
+            if state.grants.get(id).is_some_and(|(_, _, s)| s == serial) {
+                state.grants.remove(id);
+            }
+        }
+    }
+
     pub async fn prepare(&self) -> Result<(), TransferError> {
         if let Some((src, dst)) = &self.logs {
             let logs = src
@@ -280,6 +291,7 @@ impl TransferReservation {
                     t,
                     prep.as_mut().ok_or(TransferError::Storage)?,
                     &self.to.session_id,
+                    &self.commit_id,
                     freeze,
                 ) {
                     return Err(TransferError::Storage);
@@ -334,6 +346,23 @@ impl TransferReservation {
         a.revision = a.revision.wrapping_add(1);
         b.revision = b.revision.wrapping_add(1);
         self.committed.store(true, Ordering::Release);
+        // Only metadata is retried. The new registry and terminal waiter
+        // remain authoritative even while the sidecar writer is unavailable.
+        if let Some((src, dst)) = self.logs.clone() {
+            tokio::spawn(async move {
+                for store in [dst, src] {
+                    for attempt in 0..3 {
+                        if store.sync_meta().await.is_ok() {
+                            break;
+                        }
+                        if attempt == 2 {
+                            tracing::warn!("service handoff metadata pending");
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            });
+        }
         Ok(())
     }
 }

@@ -826,7 +826,65 @@ impl TreeTaskSupervisor {
     }
 }
 
+impl SharedTree {
+    fn service_pair(&self, child: &str) -> Option<(tools::OwnerKey, tools::OwnerKey, bool)> {
+        let (from, to) = {
+            let state = self.tree.lock().unwrap_or_else(|p| p.into_inner());
+            validate_committed_open_caller(&state, child).ok()?;
+            let parent = state
+                .nodes_by_session
+                .get(child)?
+                .parent_session_id
+                .as_deref()?;
+            validate_committed_open_caller(&state, parent).ok()?;
+            let key = |id: &str| {
+                let runtime = state.runtimes_by_session.get(id)?;
+                (!runtime.stopping).then(|| tools::OwnerKey {
+                    session_id: id.into(),
+                    generation: runtime.runtime_gen,
+                })
+            };
+            (key(child)?, key(parent)?)
+        };
+        let receiver = if to.session_id == self.root_session_id {
+            self.root_ref.clone()
+        } else {
+            let handles = self.live_handles.lock().unwrap_or_else(|p| p.into_inner());
+            handles
+                .get(&to.session_id)
+                .filter(|h| h.runtime_gen == to.generation)?
+                .session_ref
+                .clone()
+        };
+        let names = receiver.bridge()?.callable_tool_names();
+        Some((
+            from,
+            to,
+            names.contains("kill_task") && names.contains("get_task_output"),
+        ))
+    }
+}
+
 impl tools::TaskSupervisor for TreeTaskSupervisor {
+    fn service_context(
+        &self,
+        final_text: &str,
+    ) -> Option<(Arc<tools::TaskDirectory>, tools::OwnerKey)> {
+        let shared = self.tree.upgrade()?;
+        let (from, _, can_manage) = shared.service_pair(&self.session_id)?;
+        if from.generation != self.generation || !can_manage {
+            return None;
+        }
+        let (result, _) = resolve_turn_output(
+            &shared,
+            &self.session_id,
+            AgentTurnStatus::Completed,
+            Some(final_text.into()),
+            false,
+        );
+        (result.status == AgentTurnStatus::Completed).then(|| (shared.task_directory.clone(), from))
+    }
+
     fn child_tasks(&self, path: &str) -> Option<Arc<tools::TaskRegistry>> {
         let shared = self.tree.upgrade()?;
         let (id, generation) = {
@@ -8297,6 +8355,31 @@ impl AgentTreeManager {
             }
         }
         ids
+    }
+
+    /// Trusted UI/embedding entry point. No agent tool can assert user intent
+    /// or promise that a disposable checkout will outlive the worker.
+    pub fn authorize_retained_service(
+        &self,
+        child_session_id: &str,
+        task_id: &str,
+        durable_workspace: bool,
+    ) -> Result<(), tools::TransferError> {
+        let (from, to, can_manage) = self
+            .shared
+            .service_pair(child_session_id)
+            .ok_or(tools::TransferError::Unavailable)?;
+        self.shared.task_directory.authorize_service(
+            task_id,
+            &from,
+            &to,
+            can_manage,
+            durable_workspace,
+        )
+    }
+
+    pub fn revoke_retained_service(&self, task_id: &str) {
+        self.shared.task_directory.revoke_service(task_id);
     }
 
     pub async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {

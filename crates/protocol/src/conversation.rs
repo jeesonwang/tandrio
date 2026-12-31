@@ -139,6 +139,15 @@ pub struct BackgroundTaskReportEntry {
     pub output_drain_incomplete: bool,
 }
 
+/// Only committed transfers are published. A running task has no exit result.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransferReceipt {
+    pub commit_id: String,
+    pub previous_session_id: String,
+    pub owner_session_id: String,
+    pub task: BackgroundTaskReportEntry,
+}
+
 /// Host-owned verification result, also usable by a root session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackgroundTaskReport {
@@ -151,6 +160,10 @@ pub struct BackgroundTaskReport {
     pub detached_finished: Vec<BackgroundTaskReportEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved: Vec<BackgroundTaskReportEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<TransferReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_error: Option<String>,
 }
 
 impl BackgroundTaskReport {
@@ -162,6 +175,18 @@ impl BackgroundTaskReport {
                 "Background verification: {}",
                 json!(reason).as_str().unwrap_or("unknown")
             ));
+        }
+        if let Some(reason) = &self.handoff_error {
+            lines.push(format!("Service handoff declined · {reason}"));
+        }
+        for receipt in &self.handoffs {
+            let id: String = receipt
+                .task
+                .task_id
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            lines.push(format!("Service handed to parent · {id} · running, verification pending · get_task_output / kill_task"));
         }
         for (label, tasks) in [
             ("Unresolved", &self.unresolved),
@@ -226,6 +251,8 @@ impl BackgroundTaskReport {
                 true
             });
         }
+        self.handoffs
+            .retain(|r| seen.insert(r.task.task_id.clone()));
         if seen.is_empty() && self.reason.is_none() {
             return None;
         }

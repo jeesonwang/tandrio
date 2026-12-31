@@ -333,11 +333,20 @@ enum PersistedTasksFormat {
         tasks: Vec<TaskRecordSnapshot>,
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         local_groups: HashMap<String, i32>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        transfers: HashMap<String, TransferStamp>,
     },
     // Legacy maps have no insertion order. Break timestamp ties consistently
     // across independent list, read and reopen calls.
     Map(std::collections::BTreeMap<String, TaskRecordSnapshot>),
     List(Vec<TaskRecordSnapshot>),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TransferStamp {
+    commit_id: String,
+    receiver: String,
+    origin: crate::TaskOriginRef,
 }
 
 enum WriterMsg {
@@ -368,6 +377,7 @@ enum WriterMsg {
 
 #[derive(Debug, Clone)]
 struct TaskEntry {
+    transfer: Option<TransferStamp>,
     _task_id: String,
     local_group: Option<i32>,
     snapshot: Option<TaskRecordSnapshot>,
@@ -412,6 +422,7 @@ impl TaskEntry {
             recovering: false,
             protected: snapshot.as_ref().is_some_and(|s| s.origin_branch_active),
             waiters: None,
+            transfer: None,
             _task_id: task_id.to_string(),
             local_group: None,
             snapshot,
@@ -573,6 +584,7 @@ impl TaskLogStore {
         target: &Self,
         prepared: &mut PreparedLogs,
         owner: &str,
+        commit_id: &str,
         freeze: impl FnOnce() -> bool,
     ) -> bool {
         let mut src = self.ledger.lock().unwrap();
@@ -605,6 +617,11 @@ impl TaskLogStore {
             if let Some(snapshot) = entry.snapshot.as_mut() {
                 snapshot.owner_session_id = Some(owner.to_owned());
                 snapshot.owner_agent_path = None;
+                entry.transfer = snapshot.provenance.clone().map(|origin| TransferStamp {
+                    commit_id: commit_id.into(),
+                    receiver: owner.into(),
+                    origin,
+                });
             }
             src.order.retain(|other| other != id);
             dst.order.push(id.clone());
@@ -623,7 +640,8 @@ impl TaskLogStore {
         let session_path = session_path.into();
         let sidecar_dir = task_dir_for(&session_path);
         create_private_dir(&sidecar_dir)?;
-        let recovered = Self::load_persisted_tasks(&session_path)?;
+        let mut transfers = HashMap::new();
+        let recovered = Self::load_persisted_tasks(&session_path, &mut transfers)?;
 
         let (writer_tx, mut writer_rx) =
             mpsc::channel::<WriterMsg>(config.writer_queue_capacity.max(1));
@@ -641,6 +659,7 @@ impl TaskLogStore {
             let total_stream_bytes = snapshot.output_bytes;
             let delivered = !snapshot.needs_model_delivery;
             let mut entry = TaskEntry::new(&id, Some(snapshot));
+            entry.transfer = transfers.remove(&id);
             let file = log_file_path(&sidecar_dir, &id)
                 .and_then(|path| std::fs::symlink_metadata(path).ok())
                 .filter(|meta| meta.is_file() && !meta.file_type().is_symlink());
@@ -1152,6 +1171,22 @@ impl TaskLogStore {
             .collect()
     }
 
+    /// A receipt is not a submission proof and cannot reconstruct a live handle.
+    pub fn has_transfer(&self, snapshot: &TaskRecordSnapshot) -> bool {
+        self.ledger
+            .lock()
+            .unwrap()
+            .tasks
+            .get(&snapshot.id)
+            .and_then(|e| e.transfer.as_ref())
+            .is_some_and(|stamp| {
+                snapshot.owner_session_id.as_ref() == Some(&stamp.receiver)
+                    && snapshot.provenance.as_ref() == Some(&stamp.origin)
+                    && stamp.origin.origin_session_id != stamp.receiver
+                    && uuid::Uuid::parse_str(&stamp.commit_id).is_ok()
+            })
+    }
+
     pub fn recovered_snapshots(&self) -> Vec<TaskRecordSnapshot> {
         self.recovered_ids
             .iter()
@@ -1332,6 +1367,7 @@ impl TaskLogStore {
             self.retire_history(&mut ledger, permit);
             let mut list = Vec::new();
             let mut local_groups = HashMap::new();
+            let mut transfers = HashMap::new();
             for task_id in &ledger.order {
                 if let Some(entry) = ledger.tasks.get(task_id) {
                     if entry.foreground {
@@ -1377,11 +1413,15 @@ impl TaskLogStore {
                             local_groups.insert(task_id.clone(), group);
                         }
                     }
+                    if let Some(stamp) = &entry.transfer {
+                        transfers.insert(task_id.clone(), stamp.clone());
+                    }
                     list.push(snap);
                 }
             }
             PersistedTasksFormat::Wrapped {
                 tasks: list,
+                transfers,
                 local_groups,
             }
         };
@@ -1867,10 +1907,13 @@ impl TaskLogStore {
 
     /// Return the same visible history as a reopened session, without changing its sidecar.
     pub fn recover_persisted_tasks(session_path: &Path) -> io::Result<Vec<TaskRecordSnapshot>> {
-        Self::load_persisted_tasks(session_path)
+        Self::load_persisted_tasks(session_path, &mut HashMap::new())
     }
 
-    fn load_persisted_tasks(session_path: &Path) -> io::Result<Vec<TaskRecordSnapshot>> {
+    fn load_persisted_tasks(
+        session_path: &Path,
+        stamps: &mut HashMap<String, TransferStamp>,
+    ) -> io::Result<Vec<TaskRecordSnapshot>> {
         let sidecar_dir = task_dir_for(session_path);
         let dir_meta = match std::fs::symlink_metadata(&sidecar_dir) {
             Ok(m) => m,
@@ -1908,7 +1951,11 @@ impl TaskLogStore {
             PersistedTasksFormat::Wrapped {
                 tasks,
                 local_groups,
-            } => (tasks, local_groups),
+                transfers,
+            } => {
+                *stamps = transfers;
+                (tasks, local_groups)
+            }
             PersistedTasksFormat::List(tasks) => (tasks, HashMap::new()),
             PersistedTasksFormat::Map(map) => (map.into_values().collect(), HashMap::new()),
         };

@@ -117,6 +117,63 @@ impl TaskCheckSnapshot {
         self.actions.insert(t.id.clone(), action);
     }
 
+    pub(super) fn reserve_services(
+        &mut self,
+        registry: &tools::TaskRegistry,
+        final_text: &str,
+    ) -> Option<Arc<tools::TransferReservation>> {
+        use crate::subagents::task_policy::{finish_action, FinishAction, FinishFacts, Purpose};
+        if self.actions.is_empty()
+            || self
+                .actions
+                .values()
+                .any(|action| *action != TaskAction::Wait(TaskPhase::Running))
+        {
+            return None;
+        }
+        let (directory, from) = registry.service_context(final_text)?;
+        let ids: Vec<_> = self.actions.keys().cloned().collect();
+        let mut target = None;
+        for id in &ids {
+            let receiver = directory.receiver(id, &from);
+            let purpose = if receiver.is_some() {
+                Purpose::RetainedService
+            } else {
+                Purpose::Result
+            };
+            if finish_action(&FinishFacts {
+                normal: true,
+                verified: false,
+                purpose,
+                phase: TaskPhase::Running,
+                receiver_ready: receiver.is_some(),
+            }) != FinishAction::Handoff
+            {
+                return None;
+            }
+            target = receiver;
+        }
+        match directory.reserve_transfer(&ids, &from, &target?) {
+            Ok(r) => {
+                self.report.handoffs = std::mem::take(&mut self.report.unresolved)
+                    .into_iter()
+                    .map(|task| protocol::TransferReceipt {
+                        task,
+                        commit_id: r.commit_id.clone(),
+                        previous_session_id: from.session_id.clone(),
+                        owner_session_id: r.to.session_id.clone(),
+                    })
+                    .collect();
+                self.actions.clear();
+                Some(Arc::new(r))
+            }
+            Err(error) => {
+                self.report.handoff_error = Some(error.to_string());
+                None
+            }
+        }
+    }
+
     fn reminder(&self, turn: &BackgroundTurnState) -> Reminder {
         let ordinal = turn.committed + 1;
         let mut content = format!(
@@ -124,6 +181,9 @@ impl TaskCheckSnapshot {
              Review terminal results before giving a new final answer. For active tasks wait with \
              get_task_output (positive timeout in milliseconds) or diagnose the task before stopping a confirmed hang with kill_task."
         );
+        if let Some(reason) = &self.report.handoff_error {
+            let _ = write!(content, "\nService handoff declined: {reason}");
+        }
         for entry in &self.report.unresolved {
             let id = &entry.task_id;
             let detail = match self.actions[id] {
@@ -271,7 +331,8 @@ pub(super) struct BackgroundTurnState {
 struct WorkSubmission {
     sample: u64,
     branch: u64,
-    /// None permanently disqualifies a sample submitted with blockers.
+    /// Only tasks in the committed handoff may still be running at submission.
+    running: Vec<String>,
     visible: Option<BTreeMap<String, ObservationProof>>,
 }
 
@@ -331,7 +392,12 @@ impl BackgroundTurnState {
         self.latest = Some(WorkSubmission {
             sample,
             branch: cut.branch,
-            visible: cut.actions.is_empty().then(|| cut.observed.clone()),
+            running: cut.actions.keys().cloned().collect(),
+            visible: cut
+                .actions
+                .values()
+                .all(|a| *a == TaskAction::Wait(TaskPhase::Running))
+                .then(|| cut.observed.clone()),
         });
     }
 }
@@ -408,6 +474,13 @@ pub(super) fn evaluate(
                         && *sample == last.sample
                         && !text.trim().is_empty()
                         && last.branch == snapshot.branch
+                        && last.running.iter().all(|id| {
+                            snapshot
+                                .report
+                                .handoffs
+                                .iter()
+                                .any(|r| r.task.task_id == *id)
+                        })
                         && last.visible.as_ref().is_some_and(|visible| {
                             snapshot
                                 .observed
@@ -509,6 +582,7 @@ impl BackgroundCheck {
 
 #[derive(Clone)]
 pub struct EndTicket {
+    pub(super) transfer: Option<Arc<tools::TransferReservation>>,
     pub(super) input: InputTicket,
     pub(super) revision: u64,
     pub(super) observation: super::tasks::CheckVersion,
@@ -581,6 +655,14 @@ impl TurnCtx {
         ticket: EndTicket,
         cancel: &CancellationToken,
     ) -> CommitAnswer {
+        if let Some(transfer) = &ticket.transfer {
+            tokio::select! {
+                _=cancel.cancelled()=>return CommitAnswer::Interrupted,
+                ready=tokio::time::timeout(tools::SHUTDOWN_BUDGET,transfer.prepare())=>{
+                    if !matches!(ready,Ok(Ok(()))){transfer.decline();return CommitAnswer::Retry;}
+                }
+            }
+        }
         exchange(
             self,
             cancel,

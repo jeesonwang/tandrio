@@ -2147,12 +2147,25 @@ impl SessionActor {
             return BackgroundAnswer::ContinueInput(input);
         }
         self.drain_task_events();
-        let (revision, cut, observation) = task_cut(&self.turn_ctx);
+        let (revision, mut cut, observation) = task_cut(&self.turn_ctx);
         if successful && !refused && request.block_limit_reached && !cut.actions.is_empty() {
             request
                 .hard_stop
                 .get_or_insert(protocol::BackgroundReportReason::MaxTurns);
         }
+        let before = cut.clone();
+        let mut transfer = match &request.candidate {
+            TurnOutcome::Completed { final_text }
+                if !request.batch
+                    && request.channel == ReportChannel::Final
+                    && !final_text.trim().is_empty()
+                    && request.hard_stop.is_none()
+                    && self.turn_ctx.finish_policy == tools::FinishPolicy::ChildBlock =>
+            {
+                cut.reserve_services(&self.turn_ctx.bridge.tasks, final_text)
+            }
+            _ => None,
+        };
         let cause = match (request.batch, request.hard_stop) {
             (true, Some(reason)) => CheckCause::HardLimit(reason),
             (true, None) => CheckCause::Batch,
@@ -2213,6 +2226,9 @@ impl SessionActor {
             CheckDecision::Allow => None,
             CheckDecision::Error(reason) => Some(reason),
         };
+        if reason.is_some() && transfer.take().is_some() {
+            cut = before;
+        }
         let mut report = cut.report;
         report.reason = reason;
         let candidate = if refusal_blocked {
@@ -2268,6 +2284,7 @@ impl SessionActor {
             original_stop: request.hard_stop,
         });
         BackgroundAnswer::Ready(EndTicket {
+            transfer,
             input,
             revision,
             observation,
@@ -2277,6 +2294,7 @@ impl SessionActor {
 
     fn commit_background_turn(&mut self, ticket: EndTicket) -> CommitAnswer {
         let EndTicket {
+            transfer,
             input,
             revision,
             observation,
@@ -2304,6 +2322,7 @@ impl SessionActor {
                     &observation,
                     &frozen,
                     false,
+                    transfer.as_deref(),
                 );
             }
         });
@@ -5040,6 +5059,7 @@ impl SessionActor {
         observation: &super::tasks::CheckVersion,
         frozen: &Arc<FrozenTurn>,
         exiting: bool,
+        transfer: Option<&tools::TransferReservation>,
     ) -> CommitAnswer {
         let coordinator = ctx
             .tasks_coordinator
@@ -5048,21 +5068,34 @@ impl SessionActor {
         if !coordinator.matches_version(observation) {
             return CommitAnswer::Retry;
         }
-        ctx.bridge
-            .tasks
-            .if_revision(revision, || {
-                if run.key != frozen.key
-                    || run.frozen.is_some()
-                    || (!exiting && run.turn_cancel.is_cancelled())
-                {
-                    return CommitAnswer::Interrupted;
-                }
-                run.injection_closed = true;
-                run.admission_open = false;
-                run.frozen = Some(frozen.clone());
-                CommitAnswer::Committed(frozen.clone())
-            })
-            .unwrap_or(CommitAnswer::Retry)
+        let mut freeze = || {
+            if run.key != frozen.key
+                || run.frozen.is_some()
+                || (!exiting && run.turn_cancel.is_cancelled())
+            {
+                return CommitAnswer::Interrupted;
+            }
+            run.injection_closed = true;
+            run.admission_open = false;
+            run.frozen = Some(frozen.clone());
+            CommitAnswer::Committed(frozen.clone())
+        };
+        let Some(batch) = transfer else {
+            return ctx
+                .bridge
+                .tasks
+                .if_revision(revision, freeze)
+                .unwrap_or(CommitAnswer::Retry);
+        };
+        let mut answer = CommitAnswer::Retry;
+        let result = batch.commit_at(&ctx.bridge.tasks, revision, || {
+            answer = freeze();
+            matches!(answer, CommitAnswer::Committed(_))
+        });
+        if result == Err(tools::TransferError::Storage) && matches!(answer, CommitAnswer::Retry) {
+            batch.decline();
+        }
+        answer
     }
 
     /// An exiting worker cannot consume input. Try an optimistic snapshot
@@ -5119,8 +5152,15 @@ impl SessionActor {
             let frozen = freeze(Some(&expected.owner), cut);
             visit(&mut |current| {
                 if current == expected {
-                    let _ =
-                        Self::freeze_at_revision(ctx, run, revision, &observation, &frozen, true);
+                    let _ = Self::freeze_at_revision(
+                        ctx,
+                        run,
+                        revision,
+                        &observation,
+                        &frozen,
+                        true,
+                        None,
+                    );
                 }
             });
             if let Some(frozen) = &run.frozen {
@@ -13487,6 +13527,170 @@ mod tests {
     #[tokio::test]
     async fn bg_p0_cleanup_after_failure_commit() {
         cleanup_order(CleanupOrder::AfterCommit).await;
+    }
+
+    struct ServiceTree {
+        dir: Arc<tools::TaskDirectory>,
+        child: tools::OwnerKey,
+    }
+    impl tools::TaskSupervisor for ServiceTree {
+        fn child_tasks(&self, _: &str) -> Option<Arc<tools::TaskRegistry>> {
+            None
+        }
+        fn service_context(&self, _: &str) -> Option<(Arc<tools::TaskDirectory>, tools::OwnerKey)> {
+            Some((self.dir.clone(), self.child.clone()))
+        }
+    }
+
+    async fn service_order(exit_first: bool, cancel: bool, retry_delivery: bool) {
+        use tools::{OwnerKey, TaskDirectory, TaskRegistry, TerminationReason::Exited};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, key, _rx, _events) = bg_actor(&dir).await;
+        actor.turn_ctx.finish_policy = tools::FinishPolicy::ChildBlock;
+        let child = actor.turn_ctx.bridge.tasks.clone();
+        let parent = Arc::new(TaskRegistry::new());
+        let from = OwnerKey {
+            session_id: child.owner_session_id().unwrap_or_else(|| "worker".into()),
+            generation: 1,
+        };
+        child.set_owner_session_id(from.session_id.clone());
+        let to = OwnerKey {
+            session_id: "receiver".into(),
+            generation: 1,
+        };
+        parent.set_owner_session_id(to.session_id.clone());
+        if child.log_store().is_some() {
+            parent.set_log_store(Arc::new(
+                tools::TaskLogStore::new_persistent(
+                    dir.path().join("parent.jsonl"),
+                    Default::default(),
+                )
+                .unwrap(),
+            ));
+        }
+        let directory = Arc::new(TaskDirectory::default());
+        directory.bind(from.clone(), Some(to.session_id.clone()), &child);
+        directory.bind(to.clone(), None, &parent);
+        child.set_supervisor(Arc::new(ServiceTree {
+            dir: directory.clone(),
+            child: from.clone(),
+        }));
+        let id = child.register_reserved(
+            child
+                .reserve_capacity()
+                .unwrap()
+                .with_origin(tools::TaskOriginRef {
+                    origin_session_id: from.session_id.clone(),
+                    origin_agent_path: "/root/worker".into(),
+                    started_turn_id: "t1".into(),
+                    generation: 1,
+                }),
+            "retain me".into(),
+            0,
+            Default::default(),
+            None,
+        );
+        directory
+            .authorize_service(&id, &from, &to, true, true)
+            .unwrap();
+        let ticket = bg_ticket(&mut actor, &key);
+        // The ticket is the barrier between check and freeze. Commit can
+        // race only after the receiver has actually reserved its slot.
+        ticket.transfer.as_ref().unwrap().prepare().await.unwrap();
+        let publish = || {
+            child
+                .commit_terminal(&id, Exited(7), false, false, None)
+                .unwrap()
+        };
+        if cancel {
+            actor.running.as_ref().unwrap().turn_cancel.cancel();
+            assert!(matches!(
+                actor.commit_background_turn(ticket),
+                CommitAnswer::Interrupted
+            ));
+            assert_eq!(directory.lookup(&id), Some(from));
+            publish();
+            close_bg_actor(actor).await;
+            return;
+        }
+        let (r, owner) = if exit_first {
+            publish();
+            assert!(matches!(
+                actor.commit_background_turn(ticket),
+                CommitAnswer::Retry
+            ));
+            assert!(actor.running.as_ref().unwrap().frozen.is_none());
+            (&child, from)
+        } else {
+            let duplicate = ticket.clone();
+            let CommitAnswer::Committed(frozen) = actor.commit_background_turn(ticket) else {
+                panic!("commit")
+            };
+            let receipts = &frozen.report.as_ref().unwrap().handoffs;
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].task.task_id, id);
+            assert_eq!(receipts[0].owner_session_id, to.session_id);
+            assert!(receipts[0].task.exit_code.is_none());
+            assert!(!matches!(
+                actor.commit_background_turn(duplicate),
+                CommitAnswer::Committed(_)
+            ));
+            publish();
+            (&parent, to)
+        };
+        assert_eq!(directory.lookup(&id), Some(owner.clone()));
+        let snapshots = [&child, &parent]
+            .into_iter()
+            .filter_map(|r| r.record_snapshot(&id))
+            .collect::<Vec<_>>();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].termination, Some(Exited(7)));
+        let mut c = super::super::tasks::SessionTaskCoordinator::new();
+        c.on_task_completed(tools::TaskCompleteEvent {
+            id: id.clone(),
+            snapshot: snapshots[0].clone(),
+        });
+        let (draft, ids) = c.reserve_next_batch(1, 16384).unwrap();
+        if retry_delivery {
+            c.rollback_reservation(&ids, &draft.delivery_id);
+            let (retry, retried) = c.reserve_next_batch(1, 16384).unwrap();
+            assert_eq!(retry.delivery_id, draft.delivery_id);
+            assert_eq!(ids, retried);
+        }
+        c.commit_batch_delivered(&ids, &draft.delivery_id, 1, None, r);
+        let evidence = c.prepare_task_evidence(r);
+        assert_eq!(evidence.len(), 1);
+        let batch = c
+            .begin_observation(&owner.session_id, "t1", "request", {
+                let super::super::tasks::DeliveryState::Delivered { proof } =
+                    &c.get_task(&id).unwrap().delivery
+                else {
+                    panic!("delivery")
+                };
+                vec![proof.clone()]
+            })
+            .unwrap();
+        let mut anchor = batch.anchor.clone();
+        anchor.submit_seq = 1;
+        assert_eq!(
+            c.settle_observation(&batch, anchor.clone(), r),
+            [id.clone()]
+        );
+        assert!(c.settle_observation(&batch, anchor, r).is_empty());
+        let proof = r.record_snapshot(&id).unwrap().observed.unwrap();
+        assert_eq!(proof.anchor.session_id, owner.session_id);
+        assert_eq!(proof.delivery.owner_session_id, Some(owner.session_id));
+        close_bg_actor(actor).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bg_p1_commit_order() {
+        service_order(false, false, false).await;
+        service_order(true, false, false).await;
+        service_order(false, true, false).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bg_p1_delivery_retry() {
+        service_order(false, false, true).await;
     }
 
     fn bg_ticket(actor: &mut SessionActor, key: &TurnKey) -> EndTicket {

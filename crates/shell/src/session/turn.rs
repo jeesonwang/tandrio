@@ -6742,6 +6742,7 @@ mod tests {
                                     }))
                                 } else {
                                     BackgroundAnswer::Ready(EndTicket {
+                                        transfer: None,
                                         input,
                                         revision: 0,
                                         observation: SessionTaskCoordinator::new()

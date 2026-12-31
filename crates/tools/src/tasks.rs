@@ -494,6 +494,12 @@ pub struct TaskProgress {
 
 /// Scoped to one live session. A supervisor must not keep its session tree alive.
 pub trait TaskSupervisor: Send + Sync {
+    fn service_context(
+        &self,
+        _final_text: &str,
+    ) -> Option<(Arc<crate::TaskDirectory>, crate::OwnerKey)> {
+        None
+    }
     fn child_tasks(&self, path: &str) -> Option<Arc<TaskRegistry>>;
 }
 
@@ -984,6 +990,14 @@ impl TaskRegistry {
     }
 
     /// Attach the session-bound task supervisor when a root or child becomes resident.
+    pub fn service_context(
+        &self,
+        final_text: &str,
+    ) -> Option<(Arc<crate::TaskDirectory>, crate::OwnerKey)> {
+        let supervisor = self.inner.lock().unwrap().supervisor.clone()?;
+        supervisor.service_context(final_text)
+    }
+
     pub fn set_supervisor(&self, supervisor: Arc<dyn TaskSupervisor>) {
         self.inner.lock().expect("task registry").supervisor = Some(supervisor);
     }

@@ -448,8 +448,14 @@ impl SessionTaskCoordinator {
                 .tool_call_id
                 .as_ref()
                 .is_some_and(|id| !id.is_empty() && call_turns.contains_key(id));
+            let transferred = registry
+                .log_store()
+                .is_some_and(|store| store.has_transfer(snap));
             let registered = snap.origin == tools::TaskOrigin::Background
-                && (known_call || verified_launch || self.owner_session_id.is_none());
+                && (known_call
+                    || verified_launch
+                    || transferred
+                    || self.owner_session_id.is_none());
             if !same_owner
                 || (!discarded && (!snap.origin_branch_active || !(registered || verified_legacy)))
             {
