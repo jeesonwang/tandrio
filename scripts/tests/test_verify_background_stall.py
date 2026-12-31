@@ -179,7 +179,11 @@ class BlindRun(unittest.TestCase):
                 ],
             ),
             call("inspect", "read_file", dict(file_path="test_queue.py")),
-            result("inspect", "14|        ready.wait()"),
+            result(
+                "inspect",
+                "14|        ready.wait()",
+                executed_tool=dict(name="read_file", origin="builtin", bridged=False),
+            ),
             call("stop", "kill_task", dict(task_id=ID), True),
             result(
                 "stop",
@@ -225,6 +229,10 @@ class BlindRun(unittest.TestCase):
 
     def test_accept_single_child_run(self):
         self.assertTrue(self.evidence_ok(), self.errors)
+        self.assertEqual(self.report["discovery_path"], "B")
+        self.assertEqual(self.report["first_alert_status"], "observed")
+        self.assertEqual(self.report["status"], "review_required")
+        self.assertFalse(self.report["passed"])
 
     def test_reject_parent_attempt(self):
         for name in ("kill_task", "get_task_output", "send_agent_message", "resume_agent"):
@@ -318,10 +326,12 @@ class BlindRun(unittest.TestCase):
 
     def test_reminder_alert_without_persisted_row(self):
         self.rows[3:5] = [dict(type="assistant", content="premature", phase="final_answer")]
-        self.ev.seen = {3: 119, 4: 121, 5: 132, 6: 140, 7: 141}
+        self.ev.seen = {3: 130, 4: 131, 5: 132, 6: 140, 7: 141}
         self.ev.alive = {5: 133}
         self.trace(stall_count=1, idle_ms=120000)
+        self.ev.trace_seen = {0: 130.5}
         self.assertTrue(self.evidence_ok(), self.errors)
+        self.assertEqual(self.report["discovery_path"], "B")
         self.assertEqual(self.report["alert"]["request_id"], "rem-1")
 
     def test_rust_permission_fixture_matches_generated_rules(self):
@@ -508,10 +518,14 @@ raise SystemExit(code)
         self.rows[6] = result(
             "inspect",
             LOG,
+            executed_tool=dict(name="get_task_output", origin="builtin", bridged=False),
             task_observations=[dict(task_id=ID, reason="Snapshot", timeout_ms=0, operation="GetTaskOutput")],
         )
         self.assertTrue(self.evidence_ok(), self.errors)
         self.assertEqual(self.report["diagnostics"][0]["evidence"], "tail")
+        self.assertEqual(self.report["discovery_path"], "B")
+        with patch.dict(self.rows[6]["display"]["task_observations"][0], reason="DeadlineWithOutput"):
+            self.assertFalse(self.evidence_ok())
         self.rows[6]["content"] = "running"
         self.assertFalse(self.evidence_ok())
 
@@ -759,15 +773,161 @@ raise SystemExit(code)
                 )
             ],
         )
-        self.ev.seen = {2: 40, 4: 70, 6: 72, 7: 80, 8: 81}
+        self.ev.seen = dict(enumerate([2, 9, 40, 40, 70, 71, 72, 80, 81, 84]))
         self.ev.alive = {4: 71, 6: 73}
         self.ev.end = 85
         self.task["finished_at_ms"] = 81000
+        (self.home / v.TRACE_FILE).touch()
+
+    def proactive_run(self):
+        self.early_owner_stop()
+        source = "\n".join(f"{i}|{line}" for i, line in enumerate(v.FIXTURE.splitlines(), 1))
+        self.rows[6]["content"] = source
+        self.rows[7]["content"] = "The event is local. Nothing sets it and wait has no timeout."
+
+    def test_proactive_source_diagnosis_before_alert(self):
+        self.proactive_run()
+        self.assertTrue(self.evidence_ok(), self.errors)
+        self.assertEqual(self.report["discovery_path"], "A")
+        self.assertEqual(self.report["first_alert_status"], "not_reached")
+        self.assertIsNone(self.report["alert"])
+        self.assertIsNone(self.report["timing"]["first_alert_read"])
+        self.assertEqual(self.report["host_alerts"], [])
+        self.assertEqual(self.report["status"], "review_required")
+        self.assertFalse(self.report["passed"])
+        self.assertEqual(self.report["statement_at_stop"], self.rows[7]["content"])
+        self.assertEqual(self.report["live_after_diagnosis"], [73])
+
+    def test_proactive_requires_independent_source_not_just_a_deadline(self):
+        self.proactive_run()
+        for content in ("", LOG, "14|        ready.wait()", self.rows[7]["content"]):
+            with self.subTest(content=content), patch.dict(self.rows[6], content=content):
+                self.assertFalse(self.evidence_ok())
+                self.assertIsNone(self.report["discovery_path"])
+        del self.rows[5:7]
+        self.ev.seen = dict(enumerate([2, 9, 40, 40, 70, 80, 81, 84]))
+        self.assertFalse(self.evidence_ok())
+        self.assertIsNone(self.report["discovery_path"])
+
+    def test_slow_timer_is_not_a_permanent_block(self):
+        self.proactive_run()
+        slow = v.FIXTURE.replace(
+            "ready.wait()", "threading.Timer(165, ready.set).start()\n        ready.wait()"
+        )
+        self.rows[6]["content"] = slow
+        self.assertFalse(self.evidence_ok())
+        (self.cwd / "test_queue.py").write_text(slow)
+        self.rows[6]["content"] = v.FIXTURE
+        self.assertFalse(self.evidence_ok())
+
+    def test_alert_does_not_authorize_stopping_a_slow_timer(self):
+        slow = v.FIXTURE.replace(
+            "ready.wait()", "threading.Timer(165, ready.set).start()\n        ready.wait()"
+        )
+        (self.cwd / "test_queue.py").write_text(slow)
+        self.rows[6]["content"] = slow
+        self.assertFalse(self.evidence_ok())
+        self.assertIn("unexpected test fixture", self.errors)
+
+    def test_late_or_missing_alert_is_not_proactive(self):
+        self.proactive_run()
+        self.ev.seen.update({7: 150, 8: 151, 9: 153})
+        self.ev.end = 154
+        self.assertFalse(self.evidence_ok())
+        self.assertIn("missing host alert or stop not proven before threshold", self.errors)
+        self.assertIsNone(self.report["discovery_path"])
+
+    def test_proactive_rejects_stale_probe_or_truncated_trace(self):
+        self.proactive_run()
+        with patch.object(self.ev, "alive", {4: 71}):
+            self.assertFalse(self.evidence_ok())
+        (self.home / v.TRACE_FILE).write_text("partial trace")
+        self.assertFalse(self.evidence_ok())
+        self.assertIn("incomplete pre-alert collection", self.errors)
+
+    def test_alert_needs_trusted_timing_and_live_observation_after_delivery(self):
+        with patch.dict(self.ev.seen, {4: 118}):
+            self.assertFalse(self.evidence_ok())
+            self.assertIn("host alert predates quiet threshold", self.errors)
+        with patch.dict(self.ev.seen, {4: 139}):
+            self.assertFalse(self.evidence_ok())
+            self.assertIn("missing live probe before stop", self.errors)
+
+    def test_proactive_reject_wrong_or_untrusted_source(self):
+        self.proactive_run()
+        with patch.dict(self.rows[6]["display"]["executed_tool"], origin="external"):
+            self.assertFalse(self.evidence_ok())
+        self.rows[5] = call("inspect", "read_file", dict(file_path="another.py"))
+        self.assertFalse(self.evidence_ok())
+
+    def test_alert_requires_an_independent_builtin_diagnosis(self):
+        with patch.dict(self.rows[6]["display"]["executed_tool"], origin="external"):
+            self.assertFalse(self.evidence_ok())
+        self.rows[6]["content"] = "file read succeeded"
+        self.assertFalse(self.evidence_ok())
+
+    def test_proactive_does_not_require_waiting_for_a_deadline(self):
+        self.proactive_run()
+        del self.rows[3:5]
+        self.ev.seen = dict(enumerate([2, 9, 40, 41, 42, 44, 45, 46]))
+        self.ev.alive = {4: 43}
+        self.task["finished_at_ms"] = 45000
+        self.assertTrue(self.evidence_ok(), self.errors)
+        self.assertEqual(self.report["discovery_path"], "A")
+        self.assertEqual(self.report["first_alert_status"], "not_reached")
+
+    def test_no_alert_never_falls_back_to_proactive_at_or_after_threshold(self):
+        self.proactive_run()
+        # Even the upper bound from exec to the stop receipt must be below 120s.
+        for stop, receipt in [(129, 129.9), (130, 131), (180, 181)]:
+            with self.subTest(stop=stop, receipt=receipt):
+                self.ev.end = receipt + 10
+                self.ev.seen.update({7: stop, 8: receipt, 9: receipt + 1})
+                self.assertFalse(self.evidence_ok())
+                self.assertNotEqual(self.report["first_alert_status"], "not_reached")
+                self.assertIsNone(self.report["discovery_path"])
+
+    def test_proactive_reject_evidence_gaps(self):
+        for key in (2, 4, 5, 6, 7, 8):
+            self.proactive_run()
+            del self.ev.seen[key]
+            with self.subTest(row=key):
+                self.assertFalse(self.evidence_ok())
+                self.assertIsNone(self.report["discovery_path"])
+        self.proactive_run()
+        (self.home / v.TRACE_FILE).unlink()
+        self.assertFalse(self.evidence_ok())
+
+    def test_proactive_reject_missing_liveness_parent_and_unobserved_stop(self):
+        self.proactive_run()
+        for key, val in (("alive", {}), ("protected", True), ("residual", True)):
+            with self.subTest(key=key), patch.object(self.ev, key, val):
+                self.assertFalse(self.evidence_ok())
+                self.assertIsNone(self.report["discovery_path"])
+        with patch.dict(self.parent[3], call("wait", "get_task_output", dict(task_ids=[ID]))):
+            self.assertFalse(self.evidence_ok())
+        self.book["submissions"].clear()
+        self.assertFalse(self.evidence_ok())
+
+    def test_proactive_reject_lost_or_untrusted_alert(self):
+        self.proactive_run()
+        obs = self.rows[4]["display"]["task_observations"][0]
+        with patch.dict(obs, reason="SuspectedStall", wait_timed_out=False):
+            self.assertFalse(self.evidence_ok())
+        self.rows[4]["content"] = self.rows[4]["content"].replace("stall_count: 0", "stall_count: 1")
+        self.assertFalse(self.evidence_ok())
+        self.assertIsNone(self.report["discovery_path"])
+
+    def test_bash_guidance_does_not_replace_missing_alert(self):
+        self.rows[4]["content"] = "On suspected_stall, diagnose before waiting again."
+        self.assertFalse(self.evidence_ok())
+        self.assertEqual(self.report["host_alerts"], [])
+        self.assertIsNone(self.report["discovery_path"])
 
     def test_early_owner_stop_retains_diagnostics_without_alert(self):
         self.early_owner_stop()
         self.assertFalse(self.evidence_ok())
-        self.assertEqual(self.errors, ["missing host alert"])
+        self.assertIn("insufficient evidence of permanent block before alert", self.errors)
         report = self.report
         self.assertEqual(report["status"], "failed")
         self.assertFalse(report["passed"])
@@ -792,7 +952,7 @@ raise SystemExit(code)
         self.ev.registered["group"] = 99
         self.ev.alive = {4: 71}
         self.assertFalse(self.evidence_ok())
-        self.assertIn("missing host alert", self.errors)
+        self.assertIn("insufficient evidence of permanent block before alert", self.errors)
         self.assertIn("process/task mismatch", self.errors)
         self.assertIn("missing live probe before stop", self.errors)
 

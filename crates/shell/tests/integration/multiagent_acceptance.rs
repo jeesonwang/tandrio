@@ -13955,6 +13955,259 @@ async fn wait_frozen(ready: impl Fn() -> bool) {
     }
 }
 
+#[tokio::test]
+async fn bg_p0_a02_child_repeated_output() {
+    use tools::WaitReason::*;
+    normal_child_waits(
+        &[
+            (210_000, 210_001, DeadlineWithOutput),
+            (210_000, 360_000, Completed),
+        ],
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bg_p0_a03_child_quiet_compile() {
+    use tools::WaitReason::*;
+    normal_child_waits(
+        &[
+            (180_000, 120_001, SuspectedStall),
+            (60_000, 165_000, Completed),
+        ],
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bg_p0_a23_child_waits_until_first_alert() {
+    use tools::WaitReason::*;
+    // Absolute times include one millisecond per timer-wheel rounding.
+    // The four deadlines must not move the original 120 s silence boundary.
+    normal_child_waits(
+        &[
+            (15_000, 15_001, Deadline),
+            (15_000, 30_002, Deadline),
+            (15_000, 45_003, Deadline),
+            (15_000, 60_004, Deadline),
+            (120_000, 120_001, SuspectedStall),
+            (60_000, 165_000, Completed),
+        ],
+        false,
+    )
+    .await;
+}
+
+// Each tuple gives the tool timeout, absolute return time from launch (both
+// milliseconds), and host observation expected in the very next request.
+async fn normal_child_waits(waits: &[(u64, u64, tools::WaitReason)], heartbeat: bool) {
+    use tools::{TerminationReason, WaitReason};
+    let (launch, starting, run) = deferred_call();
+    let mut script = vec![launch];
+    let mut queries = Vec::new();
+    for _ in waits {
+        let (step, _, query) = deferred_call();
+        script.push(step);
+        queries.push(query);
+    }
+    let (finish, _, report) = deferred_call();
+    script.push(finish);
+    let f = background_worker(script).await;
+    let ctrl = f.control();
+    let worker = snap_by_path(ctrl.as_ref(), WORKER).await;
+    let turn = worker.active_turn_id.as_deref().unwrap();
+    let tasks = f.observed(&worker.session_id).tasks.unwrap();
+    let probe = f.child_probes.lock().unwrap()["default"][0].clone();
+    timeout(Duration::from_secs(5), starting.notified())
+        .await
+        .unwrap();
+    // Real shell pipes and process exit. Only the host clock is virtual.
+    std::fs::write(
+        f.cwd.join("normal.sh"),
+        r#"echo $$ > normal.pid
+next=1
+while [ -f normal.sh ] && [ ! -f finish ]; do
+    if [ -f "pulse.$next" ]; then
+        printf 'tick\n'
+        next=$((next + 1))
+    fi
+    sleep 0.02
+done
+"#,
+    )
+    .unwrap();
+
+    tokio::time::pause();
+    let (release_clock, hold) = std::sync::mpsc::channel();
+    let watchdog = tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(15)));
+    let start = tokio::time::Instant::now();
+    let until = |millis| async move {
+        let target = start + Duration::from_millis(millis);
+        tokio::time::advance(target.duration_since(tokio::time::Instant::now())).await;
+        assert_eq!(tokio::time::Instant::now(), target);
+    };
+    answer_call(
+        run,
+        tool_call(
+            "launch",
+            "bash",
+            json!({"command":"source normal.sh","block_until_ms":0}),
+        ),
+    );
+    let pid = || {
+        std::fs::read_to_string(f.cwd.join("normal.pid"))
+            .ok()?
+            .trim()
+            .parse::<i32>()
+            .ok()
+    };
+    wait_frozen(|| probe.submits.load(Ordering::SeqCst) == 2 && pid().is_some()).await;
+    let pid = pid().unwrap();
+    assert!(pid > 1);
+    let id = tasks.running_snapshots()[0].id.clone();
+    let running = || {
+        assert_eq!(tasks.snapshot(&id).unwrap().status, TaskStatus::Running);
+        assert_eq!(tasks.stop_reason(&id), None);
+        assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
+        // SAFETY: signal zero only probes the process named by this fixture.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    };
+    let mut pulses = 0;
+    for (i, ((ms, at, reason), query)) in waits.iter().copied().zip(queries).enumerate() {
+        let call_id = format!("wait-{i}");
+        answer_call(
+            query,
+            tool_call(
+                &call_id,
+                "get_task_output",
+                json!({"task_ids":[id],"timeout":ms}),
+            ),
+        );
+        wait_frozen(|| tasks.has_active_waiters(&id)).await;
+        if heartbeat {
+            while (pulses + 1) * 60_000 <= at {
+                pulses += 1;
+                until(pulses * 60_000).await;
+                running();
+                assert!(tasks.stall(&id).is_none());
+                std::fs::write(f.cwd.join(format!("pulse.{pulses}")), "").unwrap();
+                let expected = "tick\n".repeat(pulses as usize);
+                wait_frozen(|| tasks.snapshot(&id).unwrap().output == expected).await;
+            }
+        }
+        if reason != WaitReason::Completed {
+            until(at - 2).await;
+        } else if !heartbeat {
+            until(at - 1).await;
+        }
+        running();
+        assert!(tasks.has_active_waiters(&id));
+        assert_eq!(probe.submits.load(Ordering::SeqCst) as usize, i + 2);
+        if reason != WaitReason::Completed {
+            assert!(tasks.stall(&id).is_none());
+        }
+        until(at).await;
+        if reason == WaitReason::Completed {
+            running();
+            assert_eq!(pulses, if heartbeat { 6 } else { 0 });
+            let progress = tasks
+                .wait_all_with_reason(std::slice::from_ref(&id), 0, &CancellationToken::new())
+                .await
+                .items[0]
+                .progress
+                .unwrap();
+            assert_eq!(progress.stall_count, u32::from(!heartbeat));
+            assert_eq!(progress.output_bytes, pulses * 5);
+            std::fs::write(f.cwd.join("finish"), "").unwrap();
+            // Let the native child waiter poll the OS and drain the pipes.
+            tokio::time::resume();
+        }
+        wait_frozen(|| probe.submits.load(Ordering::SeqCst) as usize == i + 3).await;
+        let requests = probe.captured_requests();
+        let result = tool_result_by_id(&requests.last().unwrap().items, &call_id);
+        assert_eq!(result.ok, Some(true));
+        let observation: tools::TaskObservation = serde_json::from_value(
+            result.display.as_ref().unwrap()["task_observations"][0].clone(),
+        )
+        .unwrap();
+        assert_eq!(observation.task_id, id);
+        assert_eq!(observation.reason, reason);
+        assert_eq!(observation.timeout_ms, ms);
+        assert_eq!(
+            observation.wait_timed_out,
+            matches!(
+                reason,
+                WaitReason::Deadline | WaitReason::DeadlineWithOutput
+            )
+        );
+        if reason == WaitReason::Completed {
+            assert_eq!(observation.terminal, Some(TerminationReason::Exited(0)));
+            assert_eq!(observation.exit_code, Some(0));
+        } else {
+            running();
+            assert_eq!(observation.terminal, None);
+            if reason == WaitReason::SuspectedStall {
+                let (alert, progress, _) = tasks.stall(&id).unwrap();
+                assert_eq!(alert.stall_count, 1);
+                assert_eq!(progress.idle_ms, 120_001);
+                assert!(result.content.contains("wait_reason: suspected_stall"));
+            }
+        }
+    }
+    release_clock.send(()).unwrap();
+    watchdog.await.unwrap().unwrap();
+
+    // The final model answer is held until the owner has actually submitted
+    // the terminal evidence. An exit or a tool result alone cannot satisfy it.
+    wait_frozen(|| tasks.record_snapshot(&id).unwrap().observed.is_some()).await;
+    let record = tasks.record_snapshot(&id).unwrap();
+    let before_answer = child_observation_book(&f, &worker.session_id);
+    assert_eq!(
+        record.confirmed_termination(),
+        Some(&TerminationReason::Exited(0))
+    );
+    assert!(!record.output_drain_incomplete && !record.cleanup_unconfirmed);
+    assert_eq!(record.owner_session_id.as_ref(), Some(&worker.session_id));
+    let origin = record.provenance.as_ref().unwrap();
+    assert_eq!(origin.origin_session_id, worker.session_id);
+    assert_eq!(origin.started_turn_id, turn);
+    assert_eq!(
+        snap_by_path(ctrl.as_ref(), WORKER)
+            .await
+            .active_turn_id
+            .as_deref(),
+        Some(turn)
+    );
+    let requests = probe.captured_requests();
+    for request in &requests {
+        assert_block_reminder(request, &id, false);
+        let trace = request.trace_context().unwrap();
+        assert_eq!(trace.session_id, worker.session_id);
+        assert_eq!(trace.turn_id.as_deref(), Some(turn));
+    }
+    assert!(!recorded_calls(&requests.last().unwrap().items).any(|c| c.name == "kill_task"));
+    report
+        .send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("verified exit 0", vec![]),
+        }])
+        .unwrap();
+    let result = worker_result(&f, "verified exit 0").await;
+    assert_eq!(result.sender_session_id, worker.session_id);
+    assert_eq!(result.turn_id.as_deref(), Some(turn));
+    assert!(result.background_tasks.is_none());
+    let book = child_observation_book(&f, &worker.session_id);
+    for committed in [&before_answer, &book] {
+        assert_eq!(observations(&record, &result, committed), 1);
+        assert!(retained_proof_matches(&record, &result, committed));
+    }
+    assert_eq!(probe.captured_requests().len(), waits.len() + 2);
+    assert_eq!(parent_interventions(&f.root_chat.items().await.unwrap()), 0);
+    f.root_handle.shutdown().await.unwrap();
+}
+
 async fn child_recovery(path: StallPath) {
     let (first, ready, tx) = deferred_call();
     let (next, reminded, retry) = deferred_call();

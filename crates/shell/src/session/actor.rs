@@ -13179,6 +13179,316 @@ mod tests {
         close_bg_actor(actor).await;
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CleanupOrder {
+        WithinBudget,
+        BeforeRecheck,
+        BeforeCommit,
+        RetryStillPending,
+        StillPending,
+        AfterCommit,
+    }
+
+    // Intercept only the worker's mailbox traffic. In particular the second
+    // CheckBackgroundTurn is a real request made after wait_cleanup returns.
+    async fn cleanup_order(order: CleanupOrder) {
+        use tokio::time::{self, Duration, Instant};
+        use tools::{TerminationReason::Exited, SHUTDOWN_BUDGET};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_owned();
+        let answer = |text| {
+            sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant(text, vec![]),
+            }])
+        };
+        // The synchronous actor fixture uses block_in_place for chat startup.
+        let (mut actor, tx, _, probe, _events) = tokio::task::spawn_blocking(move || {
+            build_actor_for_test(
+                cwd.join("test.jsonl"),
+                cwd,
+                vec![],
+                "test",
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                vec![answer("premature"), answer("verified exit 7")],
+            )
+        })
+        .await
+        .unwrap();
+        actor.turn_ctx.background_task_auto_wake = false;
+        actor.turn_ctx.finish_policy = tools::FinishPolicy::HeadlessBlock;
+        let tasks = actor.turn_ctx.bridge.tasks.clone();
+        let owner = actor.turn_ctx.executor_session_id.clone();
+        tasks.set_owner_session_id(owner.clone());
+        let (sink, events) = tools::TaskEventSink::channel();
+        tasks.set_event_sink(sink);
+        actor.task_event_rx = events;
+        let (proxy, mut commands) = mpsc::unbounded_channel();
+        actor.turn_ctx.cmd_tx = proxy;
+        let runner = tokio::spawn(actor.run());
+        let (reply, mut result) = oneshot::channel();
+        tx.send(SessionCommand::Prompt {
+            prompt_id: "cleanup".into(),
+            text: "verify".into(),
+            image_spans: vec![],
+            route: FollowUpRoute::Queue,
+            respond_to: reply,
+            accepted_to: None,
+            client_submission: None,
+        })
+        .unwrap();
+
+        let publish = |id: &str| {
+            let record = tasks
+                .commit_terminal(id, Exited(7), false, false, None)
+                .unwrap();
+            assert_eq!(record.termination, Some(Exited(7)));
+            assert!(!record.cleanup_unconfirmed && record.observed.is_none());
+        };
+        let mut checks = 0;
+        let mut id = String::new();
+        let mut deadline = None;
+        let mut frozen = None;
+        let mut retried = false;
+        let invalidate_ticket = matches!(
+            order,
+            CleanupOrder::BeforeCommit | CleanupOrder::RetryStillPending
+        );
+        let settled_at_recheck = matches!(
+            order,
+            CleanupOrder::WithinBudget | CleanupOrder::BeforeRecheck
+        );
+        let outcome = loop {
+            let command = tokio::select! {
+                reply = &mut result => break reply.unwrap(),
+                cmd = commands.recv() => cmd.unwrap(),
+                _ = time::sleep(Duration::from_secs(10)) => panic!("stuck at check {checks} for {order:?}"),
+            };
+            match command {
+                SessionCommand::CheckBackgroundTurn {
+                    request,
+                    respond_to,
+                } if !request.batch => {
+                    checks += 1;
+                    assert_eq!(request.turn.key.prompt_id, "cleanup");
+                    if checks == 1 {
+                        assert!(!request.cleanup_expired);
+                        id = tasks.register_reserved(
+                            tasks.reserve_capacity().unwrap(),
+                            "fixture".into(),
+                            1,
+                            Default::default(),
+                            None,
+                        );
+                        assert!(tasks.transition_to_draining(&id, Exited(7)));
+                        tasks.mark_cleanup_unconfirmed(&id);
+                        time::pause();
+                        deadline = Some(Instant::now() + SHUTDOWN_BUDGET);
+                    } else if checks == 2 {
+                        let limit = deadline.unwrap();
+                        assert_eq!(request.cleanup_expired, order != CleanupOrder::WithinBudget);
+                        assert_eq!(Instant::now() >= limit, request.cleanup_expired);
+                        // Tokio timers round up to the next millisecond.
+                        assert!(Instant::now() <= limit + Duration::from_millis(1));
+                        if order == CleanupOrder::BeforeRecheck {
+                            // The deadline has fired. The actor has not received
+                            // the check yet, so publication must win this race.
+                            time::advance(Duration::from_millis(1)).await;
+                            publish(&id);
+                        }
+                        let record = tasks.record_snapshot(&id).unwrap();
+                        assert_eq!(record.cleanup_unconfirmed, !settled_at_recheck);
+                        assert!(record.observed.is_none());
+                    } else if invalidate_ticket && checks == 3 {
+                        // Only the optimistic commit backoff may have elapsed.
+                        assert!(retried && request.cleanup_expired);
+                        assert!(Instant::now() <= deadline.unwrap() + Duration::from_millis(5));
+                        assert_eq!(probe.captured_requests().len(), 1);
+                        assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
+                    } else {
+                        assert!(
+                            (settled_at_recheck && checks == 3)
+                                || (order == CleanupOrder::BeforeCommit && checks == 4),
+                            "unexpected retry for {order:?}"
+                        );
+                    }
+                    let (ack, receipt) = oneshot::channel();
+                    tx.send(SessionCommand::CheckBackgroundTurn {
+                        request,
+                        respond_to: ack,
+                    })
+                    .unwrap();
+                    let answer = receipt.await.unwrap();
+                    if checks == 1 {
+                        assert!(matches!(&answer, BackgroundAnswer::ContinueWithEvidence(e)
+                            if e.cut.pending_cleanup() == Some(id.as_str())));
+                    } else if checks == 2 {
+                        if settled_at_recheck {
+                            assert!(matches!(&answer, BackgroundAnswer::ContinueWithEvidence(e)
+                                if e.cut.pending_cleanup().is_none() && e.cut.actions.contains_key(&id)));
+                        } else {
+                            let BackgroundAnswer::Ready(ticket) = &answer else {
+                                panic!("expired cleanup must not start another wait or sample");
+                            };
+                            assert!(
+                                matches!(&ticket.frozen.candidate, TurnOutcome::Error { message }
+                                if message.contains("Unverified") && message.contains("cleanup unconfirmed") && message.contains(&id))
+                            );
+                        }
+                        if !invalidate_ticket {
+                            time::resume();
+                        }
+                    } else if invalidate_ticket && checks == 3 {
+                        if order == CleanupOrder::BeforeCommit {
+                            let BackgroundAnswer::ContinueWithEvidence(e) = &answer else {
+                                panic!("settlement without observation must not authorize the old answer");
+                            };
+                            assert!(e.cut.pending_cleanup().is_none());
+                            assert!(e.cut.actions.contains_key(&id));
+                            assert_eq!(e.cut.report.unresolved[0].exit_code, Some(7));
+                        } else {
+                            assert!(matches!(&answer, BackgroundAnswer::Ready(t)
+                                if matches!(&t.frozen.candidate, TurnOutcome::Error { message }
+                                    if message.contains("Unverified") && message.contains(&id))));
+                        }
+                        time::resume();
+                    }
+                    assert!(respond_to.send(answer).is_ok());
+                    if checks == 1 && order == CleanupOrder::WithinBudget {
+                        time::sleep(SHUTDOWN_BUDGET / 2).await;
+                        publish(&id);
+                    }
+                }
+                SessionCommand::CommitBackgroundTurn { ticket, respond_to } => {
+                    let invalidate = invalidate_ticket && checks == 2;
+                    if invalidate {
+                        assert!(!retried && frozen.is_none());
+                        assert!(
+                            matches!(&ticket.frozen.candidate, TurnOutcome::Error { message }
+                            if message.contains("Unverified") && message.contains(&id))
+                        );
+                        assert!(
+                            ticket.frozen.report.as_ref().unwrap().unresolved[0]
+                                .cleanup_unconfirmed
+                        );
+                        // The failure ticket is ready but has not reached freeze_at_revision.
+                        if order == CleanupOrder::BeforeCommit {
+                            publish(&id);
+                        } else {
+                            // A newer unconfirmed cleanup report also changes
+                            // the revision but cannot grant a fresh budget.
+                            tasks.mark_cleanup_unconfirmed(&id);
+                        }
+                    }
+                    let (ack, receipt) = oneshot::channel();
+                    tx.send(SessionCommand::CommitBackgroundTurn {
+                        ticket,
+                        respond_to: ack,
+                    })
+                    .unwrap();
+                    let answer = receipt.await.unwrap();
+                    if invalidate {
+                        assert!(matches!(answer, CommitAnswer::Retry));
+                        retried = true;
+                    }
+                    if let CommitAnswer::Committed(decision) = &answer {
+                        assert!(frozen.replace(decision.clone()).is_none());
+                        if order == CleanupOrder::AfterCommit {
+                            // Delay delivery of the committed decision to the
+                            // worker until the live task is fully settled.
+                            publish(&id);
+                        }
+                    }
+                    assert!(respond_to.send(answer).is_ok());
+                }
+                other => tx.send(other).unwrap(),
+            }
+        };
+        let frozen = frozen.unwrap();
+        assert_eq!(retried, invalidate_ticket);
+        assert_eq!(frozen.candidate, outcome);
+        let record = tasks.record_snapshot(&id).unwrap();
+        assert_eq!(record.owner_session_id.as_ref(), Some(&owner));
+        assert_eq!(tasks.stop_reason(&id), None);
+        if settled_at_recheck || order == CleanupOrder::BeforeCommit {
+            assert_eq!(checks, 3 + usize::from(retried));
+            let requests = probe.captured_requests();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].items.iter().any(|item| matches!(item,
+                protocol::ConversationItem::BackgroundTaskNotice(n)
+                if n.entries.iter().any(|e| e.task_id == id && e.exit_code == Some(7))
+            )));
+            assert!(
+                matches!(outcome, TurnOutcome::Completed { final_text } if final_text == "verified exit 7")
+            );
+            let proof = record.observed.unwrap();
+            assert_eq!(proof.delivery.task_id, id);
+            assert_eq!(proof.delivery.owner_session_id.as_ref(), Some(&owner));
+            assert_eq!(proof.anchor.session_id, owner);
+            assert_eq!(proof.anchor.turn_id, "cleanup");
+            assert_eq!(proof.delivery.branch, proof.anchor.branch_id);
+            assert!(!proof.anchor.request_id.is_empty() && proof.anchor.submit_seq > 0);
+        } else {
+            assert_eq!(probe.captured_requests().len(), 1);
+            assert_eq!(checks, 2 + usize::from(retried));
+            assert!(record.observed.is_none());
+            let report = frozen.report.as_ref().unwrap();
+            assert_eq!(
+                report.reason,
+                Some(protocol::BackgroundReportReason::DeliveryError)
+            );
+            assert_eq!(report.unresolved.len(), 1);
+            assert_eq!(report.unresolved[0].task_id, id);
+            assert!(report.unresolved[0].cleanup_unconfirmed);
+        }
+        if matches!(
+            order,
+            CleanupOrder::StillPending | CleanupOrder::RetryStillPending
+        ) {
+            assert!(record.cleanup_unconfirmed);
+            publish(&id);
+        } else {
+            assert_eq!(record.termination, Some(Exited(7)));
+            assert!(!record.cleanup_unconfirmed);
+        }
+        let (shutdown, done) = oneshot::channel();
+        tx.send(SessionCommand::ConfirmShutdown {
+            respond_to: shutdown,
+        })
+        .unwrap();
+        done.await.unwrap().unwrap();
+        runner.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bg_p0_cleanup_within_budget() {
+        cleanup_order(CleanupOrder::WithinBudget).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p0_cleanup_after_timeout_before_recheck() {
+        cleanup_order(CleanupOrder::BeforeRecheck).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p0_cleanup_after_failure_candidate_before_commit() {
+        cleanup_order(CleanupOrder::BeforeCommit).await;
+        cleanup_order(CleanupOrder::RetryStillPending).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p0_cleanup_pending_at_recheck() {
+        cleanup_order(CleanupOrder::StillPending).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p0_cleanup_after_failure_commit() {
+        cleanup_order(CleanupOrder::AfterCommit).await;
+    }
+
     fn bg_ticket(actor: &mut SessionActor, key: &TurnKey) -> EndTicket {
         let request = BackgroundCheck::finish(
             &actor.turn_ctx,

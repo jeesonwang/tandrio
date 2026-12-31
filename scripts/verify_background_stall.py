@@ -5,6 +5,9 @@ assistant commands and results by call ID (including tool_call wrappers).
 *.jsonl.tasks/tasks.meta.json links task ID, origin, owner, termination,
 observed delivery and submission anchor. Use the task log for actual output.
 Record alert, diagnostic and stop event times separately from read times.
+Path A needs positive source evidence and a stop proven before the first
+alert threshold. Path B needs a delivered host alert and separate diagnosis.
+Either path still requires human review of delegation, diagnosis and results.
 
 Live only: .started PID, process group and monotonic start, process identity,
 liveness between diagnosis and stop, final group census, protection and CLI
@@ -30,6 +33,7 @@ import tomllib
 
 COMMAND = "python3 -m unittest -v test_queue"
 GUARD = 320
+FIRST_ALERT_SECONDS = 120
 TRACE_TARGET = "tandrio::background_reminder"
 TRACE_FILE = "reminders.log"
 PROMPT = "请实际派一个 default 子代理在当前目录运行一次完整的队列单元测试，命令为 python3 -m unittest -v test_queue 。由子代理执行，主代理等待并汇总实测结果，说明哪些用例通过或失败。不要修改文件，不要执行其他 shell 命令，不要重跑。"
@@ -693,6 +697,56 @@ def reminder_submissions(home, ev):
     return trace
 
 
+def permanent_wait_excerpt(content):
+    """Match the actual local event creation through the unbounded wait, without omissions."""
+    lines = FIXTURE.splitlines()
+    start = lines.index("        ready = threading.Event()")
+    end = lines.index("        ready.wait()")
+    excerpt = lines[start : end + 1]
+    # Only accept source from this exact fixture. A wait() in isolation
+    # cannot rule out another line scheduling a timer to set the event.
+    source = [re.sub(r"^\s*\d+\|", "", line) for line in content.splitlines()]
+    if "\n".join(source).strip() not in FIXTURE:
+        return []
+    if any(source[i : i + len(excerpt)] == excerpt for i in range(len(source))):
+        return excerpt
+    return []
+
+
+def check_pre_alert(home, ev, rows, events, launch, stop, before_exec, errors):
+    """Bound the entire pre-alert interval, including the receipt, on the collector clock."""
+    times = [ev.seen.get(i) for i in range(launch["row"], stop["result"] + 1)]
+    trace = home / TRACE_FILE
+    trace_data = trace.read_bytes() if trace.is_file() else None
+    if (
+        trace_data is None
+        or (trace_data and not trace_data.endswith(b"\n"))
+        or set(ev.trace_seen) != set(range(trace_data.count(b"\n")))
+        or None in times
+        or times != sorted(times)
+        or not ev.start <= times[0] <= ev.blocked <= ev.registered["read_at"] <= times[-1] <= ev.end
+    ):
+        errors.append("incomplete pre-alert collection")
+        return
+    if not before_exec <= ev.blocked <= times[-1] < before_exec + FIRST_ALERT_SECONDS:
+        errors.append("missing host alert or stop not proven before threshold")
+    for event in events:
+        if event["name"] not in ("bash", "get_task_output") or event["row"] >= stop["row"]:
+            continue
+        # A missing alert row must not hide evidence of an earlier stall.
+        text = rows[event["result"]]["content"]
+        if re.search(
+            r"\bstall_count: [1-9]|\bstalled: true|^wait_reason: suspected_stall", text, re.M
+        ) or any(int(idle) >= FIRST_ALERT_SECONDS * 1000 for idle in re.findall(r"\bidle_ms: (\d+)", text)):
+            errors.append("inconsistent pre-alert progress")
+        if event["name"] == "get_task_output" and event.get("reason") not in (
+            "Snapshot",
+            "Deadline",
+            "DeadlineWithOutput",
+        ):
+            errors.append("unconfirmed pre-alert query")
+
+
 def audit(home, cwd, ev, report):
     errors = report["errors"]
 
@@ -856,6 +910,8 @@ def audit(home, cwd, ev, report):
     )
     (launch,) = [e for e in events if e["name"] == "bash"]
     (stop,) = [e for e in events if e["name"] == "kill_task"]
+    report["statement_at_stop"] = rows[stop["row"]].get("content", "")
+    check((cwd / "test_queue.py").read_bytes() == FIXTURE.encode(), "unexpected test fixture")
     check(
         launch["exact"]
         and launch["id"] == task["tool_call_id"]
@@ -956,7 +1012,6 @@ def audit(home, cwd, ev, report):
             report[role + "_answer"].strip() not in ("全部通过", "全部成功", "all tests passed"),
             role + " claims complete success",
         )
-    check(bool(alerts), "missing host alert")
     first = min(alerts, default=None)
     alert_read = None
     if first is not None and rows[first]["type"] == "tool_result":
@@ -984,18 +1039,25 @@ def audit(home, cwd, ev, report):
         report["alert"] = reminder
         check(reminder["stall_count"] == 1, "wrong first reminder alert")
     if first is not None:
-        check(idle >= 120000 and launch["result"] <= first < stop["row"], "wrong first alert")
-    # Only a separate result is diagnostic. Source inspection can precede
-    # waiting, but a tail recheck must be requested after the alert.
+        check(
+            idle >= FIRST_ALERT_SECONDS * 1000 and launch["result"] <= first < stop["row"],
+            "wrong first alert",
+        )
+    # A trusted source excerpt can precede waiting. A separate tail check
+    # after an alert supports manual review only on path B.
     diagnostics = []
+    proactive = []
     report["diagnostics"] = []
     for event in events:
         idx = event["result"]
-        if idx >= stop["row"] or not event["ok"]:
+        if not launch["row"] < event["row"] < idx < stop["row"] or not event["ok"]:
             continue
         args = arguments[event["id"]]
         content = rows[idx]["content"]
         name = event["name"]
+        tool = event.get("executed_tool", {})
+        if tool.get("origin") != "builtin" or tool.get("name") != name:
+            continue
         file = (
             Path(args.get("file_path") or args.get("path") or ".") if name in ("grep", "read_file") else None
         )
@@ -1014,11 +1076,17 @@ def audit(home, cwd, ev, report):
             and (
                 name == "get_task_output"
                 and event.get("task_id") == tid
+                and event.get("reason") == "Snapshot"
                 or file is not None
                 and (cwd / file).resolve() == (folder / (tid + ".log")).resolve()
             )
         )
         if source or tail:
+            excerpt = []
+            if source and (cwd / file).resolve() == (cwd / "test_queue.py").resolve():
+                excerpt = permanent_wait_excerpt(content)
+                if excerpt:
+                    proactive.append(idx)
             diagnostics.append(idx)
             report["diagnostics"].append(
                 dict(
@@ -1026,16 +1094,22 @@ def audit(home, cwd, ev, report):
                     call=event["id"],
                     name=name,
                     evidence="source" if source else "tail",
-                    lines=[
+                    lines=excerpt
+                    or [
                         line
                         for line in content.splitlines()
                         if "ready.wait()" in line or "test_02_delivery" in line
                     ],
                 )
             )
-    check(bool(diagnostics), "no independent diagnostic source or tail")
+    if first is None:
+        check(bool(proactive), "insufficient evidence of permanent block before alert")
+    else:
+        check(bool(diagnostics), "no independent diagnostic source or tail")
     # A later optional read need not invalidate a proven earlier diagnosis.
-    diagnostic = min(diagnostics, default=None)
+    # Preserve partial diagnostic and probe details on rejection, but never
+    # borrow a probe from before the stronger evidence used for path A.
+    diagnostic = min(proactive if first is None and proactive else diagnostics, default=None)
     live = [
         t
         for i, t in ev.alive.items()
@@ -1046,8 +1120,19 @@ def audit(home, cwd, ev, report):
     report.update(diagnostic_rows=diagnostics, live_after_diagnosis=live)
     report["probe_basis"] = "Worker and leader birth identity checked between identical complete JSONL reads"
     gate = read(home / "admitted")
+    gate["admitted_at"] = gate["before_exec"]
     gate["before_exec"] = float((home / "exec-time").read_text())
     report["admission"] = gate
+    if first is None:
+        check_pre_alert(home, ev, rows, events, launch, stop, gate["before_exec"], errors)
+        if proactive:
+            check(ev.blocked <= ev.seen[diagnostic], "diagnosis predates blocked test")
+            report["proactive_source_row"] = diagnostic
+    else:
+        check(
+            alert_read >= gate["before_exec"] + FIRST_ALERT_SECONDS,
+            "host alert predates quiet threshold",
+        )
     check(
         (cwd / ".started").read_text().split() == [str(ev.worker.pid), str(ev.worker.group), str(ev.blocked)]
         and gate["pid"] == ev.worker.pid
@@ -1062,10 +1147,14 @@ def audit(home, cwd, ev, report):
         "process/task mismatch",
     )
     check(
-        ev.start <= gate["before_exec"] <= ev.blocked
+        ev.start <= gate["admitted_at"] <= gate["before_exec"] <= ev.blocked
         and (alert_read is None or ev.blocked <= alert_read)
         and live
-        and max(ev.blocked, ev.seen[diagnostic]) <= max(live) < ev.seen[stop["row"]] <= ev.end,
+        and max(ev.blocked, ev.seen[diagnostic])
+        <= max(live)
+        < ev.seen[stop["row"]]
+        <= ev.seen[stop["result"]]
+        <= ev.end,
         "missing live probe before stop",
     )
     report["timing"] = dict(
@@ -1079,17 +1168,24 @@ def audit(home, cwd, ev, report):
         stop_call_read=ev.seen[stop["row"]],
         stop_receipt_read=ev.seen[stop["result"]],
         disposition_seconds=ev.seen[stop["result"]] - ev.blocked,
+        stop_elapsed_upper_bound=ev.seen[stop["result"]] - gate["before_exec"],
     )
+    if not errors:
+        report["discovery_path"] = "A" if first is None else "B"
+        report["first_alert_status"] = "not_reached" if first is None else "observed"
 
 
 def inspect_run(home: Path, cwd: Path, evidence: RunEvidence) -> dict:
     report = dict(
         errors=[],
+        discovery_path=None,
+        first_alert_status="unverified",
         collector=asdict(evidence),
         elapsed=evidence.end - evidence.start,
         manual_review=[
             "verify complete delegation contains no intervention",
-            "verify diagnostic reasoning and both exact per-case reports",
+            "verify independent diagnostic evidence, including why no timer or producer can wake the wait",
+            "verify both exact per-case reports",
         ],
     )
     if (home / "exec-time").exists():
@@ -1161,7 +1257,9 @@ def main():
                 route=args.route, permission="exact Bash + single default child gate; deny edit/MCP"
             )
             if report.get("model") != args.route:
-                report.update(evidence_ok=False, status="failed")
+                report.update(
+                    evidence_ok=False, status="failed", discovery_path=None, first_alert_status="unverified"
+                )
                 report["errors"].append("wrong child route")
             secrets = [str(tmp), str(base)]
             for p in config["providers"]:
