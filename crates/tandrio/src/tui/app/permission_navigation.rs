@@ -22,7 +22,7 @@ pub(super) struct ApprovalEntry {
 enum ViewTransition {
     #[default]
     Unchanged,
-    AwaitingPaint,
+    AwaitingPaint(Instant),
     Presented(Instant),
 }
 
@@ -222,17 +222,15 @@ impl TuiView {
         })
     }
 
-    pub(super) fn commit_approval_navigation(
-        &mut self,
-        entry: Option<ApprovalEntry>,
-        painted: bool,
-    ) {
+    pub(super) fn commit_approval_navigation(&mut self, entry: Option<ApprovalEntry>) {
         let nav = &mut self.approval_navigation;
         if nav.entry.as_ref().map(|(e, _)| e) != entry.as_ref() {
             nav.armed = false;
             nav.entry = entry.map(|e| (e, Instant::now()));
         }
-        if painted && matches!(nav.switched, ViewTransition::AwaitingPaint) {
+        // Even a committed frame without card space ends the transition. The
+        // layout guard still blocks approval, but fresh denial must work.
+        if matches!(nav.switched, ViewTransition::AwaitingPaint(_)) {
             nav.switched = ViewTransition::Presented(Instant::now());
         }
     }
@@ -263,10 +261,18 @@ impl TuiView {
         self.approval_navigation.armed = false;
     }
 
+    pub(crate) fn fresh_transition_cancel(&self, event: &Event, captured_at: Instant) -> bool {
+        if !matches!(event, Event::Key(key) if ctrl_char(key, 'c') && key.kind == KeyEventKind::Press)
+        {
+            return false;
+        }
+        matches!(self.approval_navigation.switched, ViewTransition::AwaitingPaint(at) if captured_at >= at)
+    }
+
     pub(super) fn stale_approval_input(&self, captured_at: Instant) -> bool {
         match self.approval_navigation.switched {
             ViewTransition::Unchanged => false,
-            ViewTransition::AwaitingPaint => true,
+            ViewTransition::AwaitingPaint(_) => true,
             ViewTransition::Presented(at) => captured_at < at,
         }
     }
@@ -298,7 +304,7 @@ impl TuiView {
             return;
         }
         self.invalidate_permission_input();
-        self.approval_navigation.switched = ViewTransition::AwaitingPaint;
+        self.approval_navigation.switched = ViewTransition::AwaitingPaint(Instant::now());
         self.cancel_pointer_capture();
         self.permission_text_selection = None;
         self.pointer_position = None;

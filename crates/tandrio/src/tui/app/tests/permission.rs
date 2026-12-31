@@ -4663,6 +4663,43 @@ mod rail7b2_tests {
     }
 
     #[test]
+    fn rail7b2_switch_keeps_a_fresh_cancel_available_without_a_card_layout() {
+        for zero_height in [false, true] {
+            let mut rt = test_runtime();
+            let mut v = approval_view(120, 36, None);
+            let (ask, mut rx) = approval_ask(Some("reviewer"));
+            let id = ask.prompt_id;
+            queue_permission_ask(&mut rt, &mut v, ask);
+            paint_approval(&rt, &mut v);
+            let before_switch = Instant::now();
+            let cancel = key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            v.handle_crossterm(key_code(KeyCode::F(6)));
+            assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
+            if zero_height {
+                super::super::rail::resize_view(&mut v, 20, 0);
+                rt.publish_presented_permission(&v);
+                assert!(v.geometry.card_layout.is_none());
+            }
+            assert_eq!(v.handle_crossterm_at(cancel.clone(), before_switch), None);
+            assert_eq!(v.handle_crossterm(key('y')), None);
+            assert_eq!(
+                v.handle_crossterm_at(key_code(KeyCode::Esc), before_switch),
+                None
+            );
+            assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+            let mut reader = TerminalEventCapture::default();
+            let binding = rt.permission.presented_prompt();
+            assert_eq!(binding, (!zero_height).then_some(id));
+            let stale = reader.capture_at(cancel.clone(), binding, before_switch);
+            assert_eq!(stale.route(&rt, &mut v), None);
+            let fresh = reader.capture(cancel, binding);
+            assert!(matches!(fresh.route(&rt, &mut v),
+                Some(InputEvent::SubagentCancel { agent_path, .. }) if agent_path == "/root/reviewer"));
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        }
+    }
+
+    #[test]
     fn rail7b2_removed_view_rejects_captured_input_on_same_prompt() {
         let mut rt = test_runtime();
         let mut v = approval_view(120, 36, Some("/root/b"));

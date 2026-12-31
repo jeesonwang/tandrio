@@ -664,6 +664,21 @@ impl CapturedTerminalEvent {
                     .as_ref()
                     .is_some_and(|ask| ask.reply.is_closed())
             {
+                // A zero-sized terminal cannot publish a presented request. Only a
+                // fresh interrupt for the same transition may reach this view.
+                if presented.is_none()
+                    && rt.active_ask.as_ref().is_some_and(|ask| {
+                        !ask.reply.is_closed()
+                            && self.prompt_id.is_none_or(|id| id == ask.prompt_id)
+                            && view.can_interrupt_transition(
+                                ask.prompt_id,
+                                &self.event,
+                                self.captured_at,
+                            )
+                    })
+                {
+                    return view.handle_terminal_at(self.event, self.captured_at);
+                }
                 // Never rebind a decision, a held shortcut, or input from a previous
                 // prompt. Only unbound edits may finish in an interrupted editor.
                 if let (None, Some(id), None) = (self.prompt_id, active, self.blocked_prompt) {

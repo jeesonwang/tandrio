@@ -225,13 +225,7 @@ impl TuiView {
         } else {
             Rect::default()
         };
-        self.commit_approval_navigation(
-            approval_entry,
-            self.permission.is_some()
-                && card_layout
-                    .as_ref()
-                    .is_some_and(|layout| !layout.outer.is_empty()),
-        );
+        self.commit_approval_navigation(approval_entry);
         self.geometry.card_layout = card_layout;
         self.permission_frame_drawn = self.permission.is_some();
         if !self.subagent_view_stack.is_empty() {

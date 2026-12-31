@@ -213,10 +213,11 @@ impl TuiView {
                 }
             }
         }
-        // A view switch keeps the prompt ID. Reject pre-switch decisions (including
-        // unconditional denial) separately from the allow-only review evidence.
+        // A fresh Ctrl+C can interrupt while the destination is waiting for a
+        // draw. Never carry a cancellation captured in the previous view across.
         if self.permission.is_some()
             && self.stale_approval_input(captured_at)
+            && !self.fresh_transition_cancel(&event, captured_at)
             && matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_))
         {
             return None;
