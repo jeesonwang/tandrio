@@ -669,6 +669,104 @@ fn permission_mouse_submission_requires_visible_context() {
 }
 
 #[tokio::test]
+async fn approval8b_keycap_is_not_copy_text() {
+    let clipboard = MemoryClipboard::new();
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    v.set_permission_ask(Some(("bash", "echo ok")));
+    v.draw().unwrap();
+    let row = find_row(&v, "3. Deny").unwrap();
+    let footer = v.geometry.card_layout.as_ref().unwrap().footer;
+    let x = footer.right() - 3;
+    assert!(buffer_row_in(&v, footer, row).ends_with("[n]"));
+    let now = Instant::now();
+    for expected in [None, Some(InputEvent::Line("n".into()))] {
+        assert_eq!(v.handle_crossterm_at(mouse_down(x, row), now), None);
+        assert_eq!(v.handle_crossterm_at(mouse_up(x, row), now), expected);
+        assert_eq!(v.permission.as_ref().unwrap().selected, 2);
+    }
+    v.draw().unwrap();
+    select_permission_body(&mut v, x, x + 2, row);
+    let copy = || key_mod(KeyCode::Char('c'), KeyModifiers::SUPER);
+    v.handle_crossterm(copy());
+    v.tick(Instant::now());
+    assert!(clipboard.texts().is_empty());
+    v.draw().unwrap();
+    select_permission_body(&mut v, footer.x + 7, x + 2, row);
+    v.draw().unwrap();
+    for col in x..=x + 2 {
+        assert!(!v.test_backend().buffer()[(col, row)]
+            .modifier
+            .contains(Modifier::REVERSED));
+    }
+    assert_eq!(v.handle_crossterm(copy()), None);
+    wait_clipboard(&mut v, &clipboard, 1).await;
+    assert_eq!(clipboard.texts(), ["Deny"]);
+}
+
+#[test]
+fn approval8b_details_follow_expandable_content() {
+    for lines in [30, 6] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", &"echo ok\n".repeat(lines))));
+        v.draw().unwrap();
+        let footer = buffer_row(&v, footer_row(&v));
+        assert!(footer.contains("Ctrl+F details"));
+        if lines == 30 {
+            assert!(footer.contains("PgUp/PgDn"), "{footer}");
+        }
+        v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        v.draw().unwrap();
+        let footer = buffer_row(&v, footer_row(&v));
+        assert!(footer.contains("Ctrl+F less"), "{footer}");
+        assert_eq!(footer.contains("PgUp/PgDn"), lines == 30, "{footer}");
+    }
+}
+
+#[test]
+fn approval8b_complete_mcp_arguments_need_no_expansion() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let args = format!(r#"{{"q":"{}"}}"#, "x".repeat(66));
+    show_echo_approval(&mut v, &args);
+    v.draw().unwrap();
+    assert!(!card_has(&v, "Ctrl-F to expand"));
+    assert_eq!(
+        buffer_row(&v, footer_row(&v)).trim(),
+        "↑↓ select · Enter confirm · Esc deny"
+    );
+    let long_key = format!(r#"{{"{}":"ok"}}"#, "k".repeat(80));
+    show_echo_approval(&mut v, &long_key);
+    v.draw().unwrap();
+    assert!(card_has(&v, r#""ok""#));
+    assert!(!card_has(&v, "Ctrl-F to expand"));
+    assert_eq!(
+        buffer_row(&v, footer_row(&v)).trim(),
+        "↑↓ select · Enter confirm · Esc deny"
+    );
+    let longer = format!(r#"{{"q":"{}"}}"#, "x".repeat(200));
+    show_echo_approval(&mut v, &longer);
+    v.draw().unwrap();
+    assert!(card_has(&v, "Ctrl-F to expand"));
+    assert!(buffer_row(&v, footer_row(&v)).contains("Ctrl+F details"));
+    v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    v.draw().unwrap();
+    assert!(buffer_row(&v, footer_row(&v)).contains("Ctrl+F less"));
+}
+
+#[test]
+fn approval8b_unavailable_hints() {
+    for (w, h) in [(40, 12), (55, 14)] {
+        let mut v = TuiView::headless_for_test(w, h);
+        show_echo_preview(&mut v, r#"{"q":"     "#, true);
+        v.draw().unwrap();
+        assert!(card_has(&v, "Incomplete arguments"));
+        assert_eq!(buffer_row(&v, footer_row(&v)).trim(), "n/Esc deny");
+        assert_eq!(v.handle_crossterm(key('y')), None);
+        assert!(!card_has(&v, "[y]"));
+    }
+}
+
+#[tokio::test]
 async fn mouse_drag_keeps_permission_selection_until_copy_key() {
     let clipboard = MemoryClipboard::new();
     let mut v = TuiView::headless_for_test(80, 24);
@@ -1573,7 +1671,7 @@ fn permission_keeps_draft_until_explicit_review() {
     assert_eq!(v.handle_crossterm(key('y')), None);
     v.draw().unwrap();
     assert_eq!(v.handle_crossterm_at(key('a'), queued), None);
-    assert!(buffer_has(&v, "y allow"));
+    assert!(buffer_has(&v, "↑↓ select · Enter confirm · Esc deny"));
     assert!(!buffer_has(&v, "Tab to review"));
     assert!(!buffer_has(&v, "Tab review approval"));
     assert_eq!(
@@ -2611,7 +2709,7 @@ async fn wrapped_approval_options_have_full_labels_and_shared_hit_targets() {
     let (host, mut asks) = crate::permission_ui::InteractivePermission::pair();
     let mut rt = crate::session_ui_tests::test_runtime();
     rt.permission = host.clone();
-    let mut view = TuiView::headless_for_test(34, 24);
+    let mut view = TuiView::headless_for_test(26, 24);
 
     let owner = protocol::ExecutionOwner {
         session_id: "root".into(),
@@ -2649,17 +2747,17 @@ async fn wrapped_approval_options_have_full_labels_and_shared_hit_targets() {
         "fixed label `Allow once` missing: {screen}"
     );
     assert!(
-        screen.contains("Allow for this") && screen.contains("session"),
-        "full wrapped `Allow for this session` label missing: {screen}"
+        screen.contains("Allow for") && screen.contains("session"),
+        "full wrapped `Allow for session` label missing: {screen}"
     );
     assert!(
-        screen.contains("Deny") && screen.contains("differently"),
-        "full wrapped `Deny and tell it what to do differently` label missing: {screen}"
+        screen.contains("Deny") && screen.contains("guide"),
+        "full wrapped `Deny and guide` label missing: {screen}"
     );
 
     let first_row = (0..24)
-        .find(|&y| buffer_row(&view, y).contains("Allow for this"))
-        .expect("first row of wrapped Allow for this session");
+        .find(|&y| buffer_row(&view, y).contains("Allow for"))
+        .expect("first row of wrapped Allow for session");
     let cont_row = first_row + 1;
     assert!(
         buffer_row(&view, cont_row).contains("session"),
@@ -2667,12 +2765,17 @@ async fn wrapped_approval_options_have_full_labels_and_shared_hit_targets() {
         buffer_row(&view, cont_row)
     );
     let col1 = buffer_row(&view, first_row)
-        .find("Allow for this")
-        .expect("column on first row") as u16;
+        .split_once("Allow for")
+        .unwrap()
+        .0
+        .width() as u16;
     let col2 = buffer_row(&view, cont_row)
-        .find("session")
-        .expect("column on continuation row") as u16;
+        .split_once("session")
+        .unwrap()
+        .0
+        .width() as u16;
 
+    assert_eq!(col1, col2);
     // First click on wrapped line 1 selects option 1; second click on continuation line 2 submits it.
     assert!(view.handle_crossterm(mouse_down(col1, first_row)).is_none());
     assert!(view.handle_crossterm(mouse_up(col1, first_row)).is_none());
@@ -2687,7 +2790,7 @@ async fn wrapped_approval_options_have_full_labels_and_shared_hit_targets() {
     assert_eq!(req1.await, PermissionDecision::AllowSession);
 
     // Verify option area scrolls to keep selected wrapped option visible in tight height.
-    let mut small = TuiView::headless_for_test(34, 10);
+    let mut small = TuiView::headless_for_test(26, 10);
     let grant2 = PermissionGrant::Command {
         command: "echo wrapped-scroll".into(),
     };
@@ -2706,8 +2809,7 @@ async fn wrapped_approval_options_have_full_labels_and_shared_hit_targets() {
         assert!(small.handle_crossterm(key_code(KeyCode::Down)).is_none());
         small.draw().unwrap();
     }
-    let selected_option_is_visible =
-        buffer_has(&small, "Deny and tell") || buffer_has(&small, "differently");
+    let selected_option_is_visible = buffer_has(&small, "Deny and") || buffer_has(&small, "guide");
     assert!(
         selected_option_is_visible,
         "selected bottom option must scroll into view:\n{}",
@@ -3594,7 +3696,7 @@ async fn permission_ask_capabilities_require_grant_and_active_executor() {
     assert!(buffer_has(&view, "Allow once"));
     assert!(!buffer_has(&view, "Allow for this session"));
     assert!(buffer_has(&view, "Deny"));
-    assert!(buffer_has(&view, "Deny and tell it what to do differently"));
+    assert!(buffer_has(&view, "Deny and guide"));
 }
 
 #[tokio::test]
@@ -4188,14 +4290,14 @@ mod rail7b2_tests {
                             },
                             if reusable { "3. Deny" } else { "2. Deny" },
                             if reusable {
-                                "4. Deny and tell"
+                                "4. Deny and guide"
                             } else {
-                                "3. Deny and tell"
+                                "3. Deny and guide"
                             },
                         ] {
                             assert!(buffer_has(&v, label), "{label}: {}", v.test_backend());
                         }
-                        assert_eq!(buffer_has(&v, "2. Allow for this session"), reusable);
+                        assert_eq!(buffer_has(&v, "2. Allow for agent session"), reusable);
                         assert_eq!(
                             buffer_has(&v, "Session grant · /root/reviewer only"),
                             reusable
@@ -4485,6 +4587,33 @@ mod rail7b2_tests {
     }
 
     #[test]
+    fn approval8b_footer_navigation_owns_only_its_label() {
+        let mut rt = test_runtime();
+        let mut v = approval_view(32, 24, None);
+        let (ask, _rx) = approval_ask(Some("reviewer"));
+        queue_permission_ask(&mut rt, &mut v, ask);
+        paint_approval(&rt, &mut v);
+        let y = footer_row(&v);
+        let line = buffer_row(&v, y);
+        assert_eq!(
+            line.trim(),
+            "Esc deny · F6 View agent",
+            "{}",
+            v.test_backend()
+        );
+        assert!(!card_has(&v, "F6"));
+        let x = line.split_once("F6").unwrap().0.width() as u16;
+        for col in [x - 1, x + "F6 View agent".width() as u16, x] {
+            assert_eq!(v.active_subagent_path(), None);
+            assert_eq!(v.handle_crossterm(mouse_down(col, y)), None);
+            assert_eq!(v.handle_crossterm(mouse_up(col, y)), None);
+        }
+        assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
+        paint_approval(&rt, &mut v);
+        assert!(!buffer_has(&v, "F6"));
+    }
+
+    #[test]
     fn rail7b2_navigation_labels_stop_at_the_named_destination() {
         use crate::tui::app::permission_navigation::{approval_chrome, ApprovalTarget};
         let agent = ApprovalTarget::Agent {
@@ -4500,7 +4629,7 @@ mod rail7b2_tests {
             let max = (title.width() + 1 + full.width()) as u16;
             for width in min - 1..=max {
                 let header = Rect::new(0, 0, width, 1);
-                let chrome = approval_chrome(title, header, "", Rect::default(), Some(&target), 0);
+                let chrome = approval_chrome(title, header, Some(&target), 0);
                 if width < min {
                     assert_eq!(chrome.title, title);
                     assert!(chrome.nav_rect.is_none());

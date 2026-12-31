@@ -506,3 +506,216 @@ fn approval8a_final_width_matches_painted_command_and_scope() {
         assert_permission_action(&mut v, key('a'), PermissionAction::AllowSession);
     }
 }
+
+fn choice_keys(v: &TuiView) -> String {
+    let footer = v.geometry.card_layout.as_ref().unwrap().footer;
+    let mut keys = String::new();
+    for y in footer.y..footer.bottom() {
+        let row = buffer_row_in(v, footer, y);
+        if row.contains(&format!("{}. ", keys.len() + 1)) {
+            if let Some((_, key)) = row
+                .trim_end()
+                .strip_suffix(']')
+                .and_then(|s| s.rsplit_once('['))
+            {
+                keys.push_str(key);
+            }
+        }
+    }
+    keys
+}
+
+pub(super) fn choice_view(tool: &str, session: bool, guide: bool, child: bool) -> TuiView {
+    let mut card = approval(tool, session);
+    card.can_guide = guide;
+    if !child {
+        return show(80, 24, &card);
+    }
+    let p = card.preview.as_mut().unwrap();
+    let (ask, _rx) = super::super::subagents::approval_ask(Some("reviewer"));
+    let source = ask.preview.unwrap();
+    p.source_agent_path = source.source_agent_path;
+    p.source_session_id = source.source_session_id;
+    let mut v = super::super::subagents::approval_view(80, 24, Some("/root/b"));
+    v.set_permission_card(Some(&card));
+    v.draw().unwrap();
+    assert_eq!(v.active_subagent_path(), Some("/root/b"));
+    assert!(card_has(&v, "/root/reviewer"));
+    v
+}
+
+#[test]
+fn approval8b_choice_matrix() {
+    for (tool, child) in [
+        ("bash", false),
+        ("edit_file", false),
+        ("bash", true),
+        ("edit_file", true),
+    ] {
+        for (session, guide, expected) in [
+            (false, false, "yn"),
+            (false, true, "ync"),
+            (true, false, "yan"),
+            (true, true, "yanc"),
+        ] {
+            let mut v = choice_view(tool, session, guide, child);
+            assert_eq!(choice_keys(&v), expected, "{}", v.test_backend());
+            assert_eq!(card_has(&v, "Deny and guide"), guide);
+            let label = if child {
+                "Allow for agent session"
+            } else {
+                "Allow for this session"
+            };
+            assert_eq!(card_has(&v, label), session);
+            assert_permission_action(
+                &mut v,
+                key('2'),
+                if session {
+                    PermissionAction::AllowSession
+                } else {
+                    PermissionAction::Deny
+                },
+            );
+            if !session {
+                assert_eq!(v.handle_crossterm(key('a')), None);
+            }
+            if !guide {
+                assert_eq!(v.handle_crossterm(key('c')), None);
+            }
+        }
+    }
+    for requirement in [
+        tools::PermissionRequirement::CallOnly,
+        tools::PermissionRequirement::Once,
+    ] {
+        let mut card = approval("bash", true);
+        card.preview.as_mut().unwrap().requirement = requirement;
+        let mut v = show(80, 24, &card);
+        assert_eq!(choice_keys(&v), "ync");
+        assert_eq!(v.handle_crossterm(key('a')), None);
+        assert_permission_action(&mut v, key('2'), PermissionAction::Deny);
+    }
+    let v = show(40, 12, &approval("bash", true));
+    assert!(card_has(&v, "$ printf approval-probe"));
+    assert!(card_has(&v, "2. Allow for session"), "{}", v.test_backend());
+}
+
+#[test]
+fn approval8b_same_count_different_actions() {
+    let second = |v: &TuiView| {
+        let layout = v.geometry.card_layout.as_ref().unwrap();
+        let rect = layout.row_hits.iter().find(|(i, _)| *i == 1).unwrap().1;
+        (rect.x + 7, rect.y)
+    };
+    let mut v = show(80, 24, &approval("bash", false));
+    assert_eq!(choice_keys(&v), "ync");
+    assert!(card_has(&v, "2. Deny"));
+    let (x, y) = second(&v);
+    assert_eq!(v.handle_crossterm(mouse_down(x, y)), None);
+    assert!(v.permission_press.is_some());
+    let mut replacement = approval("bash", true);
+    replacement.prompt_id = uuid::Uuid::from_u128(8);
+    replacement.can_guide = false;
+    v.set_permission_card(Some(&replacement));
+    v.draw().unwrap();
+    let (x2, y2) = second(&v);
+    assert_eq!(choice_keys(&v), "yan");
+    assert_eq!(v.handle_crossterm(mouse_up(x2, y2)), None);
+    assert!(v.permission_press.is_none() && v.last_permission_click.is_none());
+    assert!(card_has(&v, "2. Allow for this session"));
+    assert_permission_action(&mut v, key('2'), PermissionAction::AllowSession);
+}
+
+#[test]
+fn approval8b_hint_priority() {
+    let check = |v: &TuiView, expected: &str| {
+        assert_eq!(
+            buffer_row(v, footer_row(v)).trim(),
+            expected,
+            "{}",
+            v.test_backend()
+        );
+    };
+    let short = command_card("echo ok", None);
+    let mut v = show(40, 12, &short);
+    check(&v, "↑↓ select · Enter confirm · Esc deny");
+    let mut long = command_card(&"echo part && ".repeat(20), None);
+    long.prompt_id = uuid::Uuid::from_u128(9);
+    v.set_permission_card(Some(&long));
+    v.draw().unwrap();
+    check(&v, "↑↓ select · PgUp/PgDn · Esc deny");
+    resize_view(&mut v, 55, 14);
+    check(&v, "↑↓ select · PgUp/PgDn · Enter confirm · Esc deny");
+    v.set_permission_card(Some(&short));
+    v.draw().unwrap();
+    check(&v, "↑↓ select · Enter confirm · Esc deny · → details");
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.draw().unwrap();
+    check(&v, "↑↓ select · PgUp/PgDn · Enter confirm · Esc deny");
+    resize_view(&mut v, 80, 24);
+    check(&v, "↑↓ select · Enter confirm · Esc deny · ← less");
+    let mut v = show(80, 24, &approval("bash", true));
+    check(&v, "↑↓ select · Enter confirm · Esc deny · Ctrl+F details");
+    v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    v.draw().unwrap();
+    check(&v, "↑↓ select · Enter confirm · Esc deny · Ctrl+F less");
+    let mut child = choice_view("bash", true, true, true);
+    resize_view(&mut child, 40, 14);
+    assert!(
+        card_has(&child, "Allow agent session"),
+        "{}",
+        child.test_backend()
+    );
+    let v = show(40, 17, &approval("edit_file", false));
+    check(&v, "↑↓ diff · Enter confirm · Esc deny");
+    for (w, h) in [(40, 12), (55, 14)] {
+        for queue in [false, true] {
+            let mut v = view(w, h);
+            if queue {
+                seed_two_queued(&mut v);
+                focus_queue(&mut v);
+            } else {
+                v.set_input("draft");
+            }
+            v.set_permission_card(Some(&short));
+            v.draw().unwrap();
+            check(
+                &v,
+                if queue {
+                    "Tab review approval"
+                } else {
+                    "Tab review approval · Draft not sent"
+                },
+            );
+        }
+        let mut v = show(w, h, &short);
+        v.set_permission_guidance(short.prompt_id, true);
+        v.draw().unwrap();
+        check(&v, "Enter send · Esc back");
+    }
+}
+
+#[test]
+fn approval8b_footer_nav_budget() {
+    use crate::tui::app::chrome::approval_hints;
+
+    let v = show(80, 24, &approval("bash", false));
+    let state = v.permission.as_ref().unwrap();
+    for (width, expected) in [
+        (7, "Esc"),
+        (18, "Esc deny"),
+        (19, "Esc deny · F6 Agent"),
+        (35, "↑↓ select · Esc deny · F6 Agent"),
+        (36, "↑↓ select · Esc deny · F6 View agent"),
+        (51, "↑↓ select · PgUp/PgDn · Esc deny · F6 View agent"),
+    ] {
+        assert_eq!(
+            approval_hints(state, width, false, true, true, Some("F6 Agent")),
+            expected
+        );
+    }
+    assert_eq!(
+        approval_hints(state, 36, true, true, true, Some("F6 Root")),
+        "n/Esc deny · F6 View root"
+    );
+}

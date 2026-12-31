@@ -31,6 +31,8 @@ pub(crate) struct ApprovalContent {
     pub(crate) scope: Range<usize>,
     pub(crate) truncated: bool,
     pub(crate) scope_omitted: bool,
+    pub(crate) plain_command_rows: usize,
+    pub(crate) expandable: bool,
 }
 
 impl ApprovalRow {
@@ -236,6 +238,7 @@ pub(crate) fn approval_content(
     if !state.uses_approval_layout() {
         let other = other_body(theme, state, width);
         body.action = other.action;
+        body.expandable = other.expandable;
         for (i, pair) in other.rows.into_iter().enumerate() {
             let mut row = ApprovalRow::new(pair, ApprovalPart::Other);
             if state.edit_preview && (body.action.contains(&i) || other.edit_scope.contains(&i)) {
@@ -306,8 +309,13 @@ pub(crate) fn approval_content(
         }
     }
 
-    if state.plain_ask && !state.expanded && state.command.is_some() {
-        body.fold_command(4);
+    if state.plain_ask && state.command.is_some() {
+        const PLAIN_COMMAND_LIMIT: usize = 4;
+        body.plain_command_rows = body.action.len();
+        body.expandable = body.plain_command_rows > PLAIN_COMMAND_LIMIT;
+        if !state.expanded {
+            body.fold_command(PLAIN_COMMAND_LIMIT);
+        }
     }
     if state
         .command

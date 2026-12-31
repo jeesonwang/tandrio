@@ -11,7 +11,7 @@ fn key_span(theme: ThemePreference, text: impl Into<String>) -> Span<'static> {
 }
 
 /// Keys use FG, descriptions use MUTED, and separators use the darker DIM.
-fn paint_action_hint(theme: ThemePreference, hint: &str) -> Line<'static> {
+pub(super) fn paint_action_hint(theme: ThemePreference, hint: &str) -> Line<'static> {
     if hint.is_empty() {
         return Line::default();
     }
@@ -37,6 +37,104 @@ fn paint_action_hint(theme: ThemePreference, hint: &str) -> Line<'static> {
         }
     }
     Line::from(spans)
+}
+
+pub(super) fn approval_hints(
+    state: &PermissionCardState,
+    width: usize,
+    unavailable: bool,
+    pageable: bool,
+    details: bool,
+    nav: Option<&str>,
+) -> String {
+    let fit = |labels: &[&str]| {
+        labels
+            .iter()
+            .find(|s| s.width() <= width)
+            .copied()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    if state.focus != PermissionFocus::Review {
+        let review = "Tab review approval";
+        return if state.focus == PermissionFocus::Composer {
+            fit(&[
+                "Tab review approval · Draft not sent",
+                review,
+                "Tab review",
+                "Tab",
+            ])
+        } else {
+            fit(&[review, "Tab review", "Tab"])
+        };
+    }
+    if state.guidance_active {
+        return fit(&["Enter send · Esc back", "Esc back", "Esc"]);
+    }
+    let deny = if unavailable {
+        "n/Esc deny"
+    } else {
+        "Esc deny"
+    };
+    if deny.width() > width {
+        return fit(&["Esc"]);
+    }
+    // Reserve in priority order, then draw in reading order.
+    let mut remaining = width - deny.width();
+    let mut reserve = |item: &str| {
+        let cost = ACTION_SEP.width() + item.width();
+        if cost > remaining {
+            return false;
+        }
+        remaining -= cost;
+        true
+    };
+    let nav = nav.filter(|s| reserve(s));
+    let mut parts = Vec::with_capacity(6);
+    if !unavailable {
+        let arrows = if state.edit_preview {
+            "↑↓ diff"
+        } else {
+            "↑↓ select"
+        };
+        for item in [
+            Some(arrows),
+            pageable.then_some("PgUp/PgDn"),
+            Some("Enter confirm"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if reserve(item) {
+                parts.push(item);
+            }
+        }
+    }
+    parts.push(deny);
+    if !unavailable && details {
+        let detail = match (state.classifier_reason.is_some(), state.expanded) {
+            (true, false) => "→ details",
+            (true, true) => "← less",
+            (false, false) => "Ctrl+F details",
+            (false, true) => "Ctrl+F less",
+        };
+        if reserve(detail) {
+            parts.push(detail);
+        }
+    }
+    if let Some(short) = nav {
+        let full = match short {
+            "F6 Agent" => "F6 View agent",
+            "F6 Root" => "F6 View root",
+            _ => short,
+        };
+        parts.push(if full.width() <= remaining + short.width() {
+            full
+        } else {
+            short
+        });
+    }
+    parts.join(ACTION_SEP)
 }
 
 struct ActionHints {
@@ -424,6 +522,34 @@ impl TuiView {
         ActionHints::parts(full, compact)
     }
 
+    pub(super) fn approval_hint_text(
+        &self,
+        state: &PermissionCardState,
+        width: usize,
+        unavailable: bool,
+        plan: Option<&super::approval_layout::ApprovalLayout>,
+        nav: Option<&str>,
+    ) -> String {
+        let hint = approval_hints(
+            state,
+            width,
+            unavailable,
+            plan.is_some_and(|p| p.pageable()),
+            plan.is_some_and(|p| p.has_details()),
+            nav,
+        );
+        if state.focus == PermissionFocus::Overlay {
+            let (label, text) = self.interrupted_editor().unwrap_or(("Editor", ""));
+            let prefix = format!("{hint} · {label} ");
+            if prefix.width() <= width {
+                let (tail, _) =
+                    crate::tui::input_box::edit_window(text, text.len(), width - prefix.width());
+                return format!("{prefix}{tail}");
+            }
+        }
+        hint
+    }
+
     fn context_action_hints(
         &self,
         width: usize,
@@ -431,61 +557,13 @@ impl TuiView {
         mention_open: bool,
     ) -> Option<ActionHints> {
         let hints = if let Some(state) = &self.permission {
-            if state.focus == PermissionFocus::Queue {
-                ActionHints::single("Tab review approval")
-            } else if state.focus == PermissionFocus::Overlay {
-                let hint = "Tab review approval";
-                let (label, text) = self.interrupted_editor().unwrap_or(("Editor", ""));
-                let prefix = format!("{hint} · {label} ");
-                let (tail, _) = crate::tui::input_box::edit_window(
-                    text,
-                    text.len(),
-                    width.saturating_sub(prefix.width()),
-                );
-                ActionHints::new(format!("{prefix}{tail}"), hint)
-            } else if state.focus == PermissionFocus::Composer {
-                ActionHints::new(
-                    "Tab review approval · Draft not sent",
-                    "Tab review approval",
-                )
-            } else if state.guidance_active {
-                ActionHints::new("Enter send · Esc back", "Esc back")
-            } else if permission_overlay::unavailable_hint(self).is_some() {
-                ActionHints::single("n/Esc deny")
-            } else {
-                let allow_session = state.can_allow_session && state.requirement.allows_reusable();
-                let full = match (allow_session, state.can_guide) {
-                    (true, true) => {
-                        "y allow once · a allow for session · n/Esc deny · c deny & guide"
-                    }
-                    (true, false) => "y allow once · a allow for session · n/Esc deny",
-                    (false, true) => "y allow once · n/Esc deny · c deny & guide",
-                    (false, false) => "y allow once · n/Esc deny",
-                };
-                let compact = if allow_session {
-                    "y allow · Esc deny"
-                } else {
-                    "y once · Esc deny"
-                };
-                if state.classifier_reason.is_some() {
-                    let detail = if state.expanded {
-                        "← less"
-                    } else {
-                        "→ details"
-                    };
-                    let short = format!("{compact} · {detail}");
-                    ActionHints::new(
-                        format!("{full} · {detail}"),
-                        if short.width() <= width {
-                            short
-                        } else {
-                            compact.to_owned()
-                        },
-                    )
-                } else {
-                    ActionHints::new(full, compact)
-                }
-            }
+            ActionHints::single(&self.approval_hint_text(
+                state,
+                width,
+                permission_overlay::unavailable_hint(self).is_some(),
+                self.approval_layout.as_ref(),
+                None,
+            ))
         } else if let Some(state) = &self.question {
             if state.is_editing_other() {
                 ActionHints::new("Enter confirm · Esc back", "Esc back")

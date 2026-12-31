@@ -39,21 +39,18 @@ pub(super) struct ApprovalNavigation {
 #[derive(Default)]
 pub(super) struct ApprovalChrome {
     pub(super) title: String,
-    pub(super) hint_suffix: Option<String>,
+    pub(super) footer_nav: Option<&'static str>,
     pub(super) nav_rect: Option<Rect>,
 }
 
 pub(super) fn approval_chrome(
     title: &str,
     header: Rect,
-    hint: &str,
-    hint_area: Rect,
     target: Option<&ApprovalTarget>,
     pending: usize,
 ) -> ApprovalChrome {
     let mut result = ApprovalChrome::default();
-    let mut title_label = None;
-    let mut title_budget = header.width as usize;
+    let title_budget = header.width as usize;
     let mut left = title.to_owned();
     let labels = target.map(|target| match target {
         ApprovalTarget::Root => ["F6 View root", "F6 Root"],
@@ -78,36 +75,35 @@ pub(super) fn approval_chrome(
         }
     }
     if let Some(labels) = labels {
-        for (area, used, in_title) in [
-            (header, left.width(), true),
-            (hint_area, hint.width(), false),
-        ] {
-            if area.is_empty() {
-                continue;
-            }
-            if let Some(label) = labels
-                .iter()
-                .find(|label| used + 1 + label.width() <= area.width as usize)
-            {
-                let x = area.right() - label.width() as u16;
-                result.nav_rect = Some(Rect::new(x, area.y, label.width() as u16, 1));
-                if in_title {
-                    title_budget = (x - area.x - 1) as usize;
-                    title_label = Some(*label);
-                } else {
-                    let gap = (x - area.x) as usize - used;
-                    result.hint_suffix = Some(format!("{}{label}", " ".repeat(gap)));
-                }
-                break;
-            }
+        if let Some(label) = labels
+            .iter()
+            .find(|label| !header.is_empty() && left.width() + 1 + label.width() <= title_budget)
+        {
+            let x = header.right() - label.width() as u16;
+            result.nav_rect = Some(Rect::new(x, header.y, label.width() as u16, 1));
+            left.push_str(&" ".repeat(title_budget - left.width() - label.width()));
+            left.push_str(label);
+        } else {
+            result.footer_nav = Some(labels[1]);
         }
-    }
-    if let Some(label) = title_label {
-        left.push_str(&" ".repeat(title_budget + 1 - left.width()));
-        left.push_str(label);
     }
     result.title = left;
     result
+}
+
+impl ApprovalChrome {
+    // Only the label actually retained by the footer budget owns a hit target.
+    pub(super) fn place_footer_nav(&mut self, hint: &str, area: Rect) {
+        if self.footer_nav.is_none() || area.is_empty() {
+            return;
+        }
+        if let Some((prefix, label)) = hint.rsplit_once(" · ") {
+            if label.starts_with("F6 ") && hint.width() <= area.width as usize {
+                let x = area.x + (prefix.width() + " · ".width()) as u16;
+                self.nav_rect = Some(Rect::new(x, area.y, label.width() as u16, 1));
+            }
+        }
+    }
 }
 
 impl TuiView {

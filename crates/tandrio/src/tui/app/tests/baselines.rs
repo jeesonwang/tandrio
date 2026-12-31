@@ -1332,7 +1332,7 @@ fn edit_approval_cannot_submit_when_the_card_covers_the_entire_diff() {
 }
 
 #[test]
-fn approval8a_edit_rail_survives_wrapped_choices_with_room_for_diff() {
+fn approval8a_edit_rail_survives_compact_choices_with_room_for_diff() {
     for session in [false, true] {
         let mut v = view(80, 36);
         v.echo_user("Inspect the output");
@@ -1350,11 +1350,9 @@ fn approval8a_edit_rail_survives_wrapped_choices_with_room_for_diff() {
                 assert_eq!(v.geometry.rail_area.width, 30, "{}", v.test_backend());
                 assert!(buffer_has(&v, "Todos 1/3"));
                 assert_eq!(card.body.width, 42);
-                assert!(
-                    card.footer.height as usize > v.permission.as_ref().unwrap().choices().len()
-                );
-            } else if !session {
-                assert!(v.geometry.rail_area.is_empty());
+                assert_eq!(card.footer.height as usize, if session { 4 } else { 3 });
+            } else {
+                assert!(v.geometry.rail_area.is_empty(), "{}", v.test_backend());
                 assert_eq!(card.body.width, 72);
             }
             assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
@@ -1666,50 +1664,68 @@ fn provider_error_replaces_the_busy_indicator_and_leaves_the_prompt_editable() {
 fn displayed_numbers_shortcuts_and_mouse_agree_on_each_approval_action() {
     use PermissionAction::{AllowOnce, AllowSession, Deny, EditGuidance};
 
-    for tool in ["bash", "edit_file"] {
-        for session in [false, true] {
-            let card = approval(tool, session);
-            let mut v = view(80, 24);
-            v.set_permission_card(Some(&card));
-            v.draw().unwrap();
-            let event = |action| {
-                Some(InputEvent::PermissionAction {
-                    prompt_id: card.prompt_id,
-                    action,
-                })
-            };
-            assert_eq!(v.handle_crossterm(key_enter()), event(AllowOnce));
-            if !session {
-                assert!(!buffer_has(&v, "Allow for this session"));
-                assert_eq!(v.handle_crossterm(key('a')), None);
-                assert_eq!(v.handle_crossterm(key('4')), None);
-            }
+    for (tool, child) in [
+        ("bash", false),
+        ("edit_file", false),
+        ("bash", true),
+        ("edit_file", true),
+    ] {
+        for (session, guide) in [(false, false), (false, true), (true, false), (true, true)] {
+            let fresh = || approval_layout::choice_view(tool, session, guide, child);
             let mut actions = vec![('y', "Allow once", AllowOnce)];
             if session {
-                actions.push(('a', "Allow for this session", AllowSession));
+                actions.push((
+                    'a',
+                    if child {
+                        "Allow for agent session"
+                    } else {
+                        "Allow for this session"
+                    },
+                    AllowSession,
+                ));
             }
-            actions.extend([('n', "Deny", Deny), ('c', "Deny and tell", EditGuidance)]);
+            actions.push(('n', "Deny", Deny));
+            if guide {
+                actions.push(('c', "Deny and guide", EditGuidance));
+            }
+            let mut v = fresh();
+            assert_permission_action(&mut v, key_enter(), AllowOnce);
+            if actions.len() < 4 {
+                assert_eq!(v.handle_crossterm(key('4')), None);
+            }
             for (idx, (shortcut, label, action)) in actions.into_iter().enumerate() {
                 let number = idx + 1;
                 let needle = format!("{number}. {label}");
-                let y = find_row(&v, &needle)
-                    .unwrap_or_else(|| panic!("missing {needle} in {}", v.test_backend()));
                 let digit = char::from_digit(number as u32, 10).unwrap();
                 for ch in [shortcut, digit] {
-                    assert_eq!(
-                        v.handle_crossterm(key(ch)),
-                        event(action.clone()),
-                        "{tool} {session} {ch}"
-                    );
+                    assert_permission_action(&mut fresh(), key(ch), action.clone());
                 }
-                // Click the painted text, independently of the internal hit map.
-                let line = visual_buffer_row(&v, y);
-                let x = UnicodeWidthStr::width(line.split_once(&needle).unwrap().0) as u16;
-                let now = Instant::now();
-                assert_eq!(v.handle_crossterm_at(mouse_down(x, y), now), None);
-                assert_eq!(v.handle_crossterm_at(mouse_up(x, y), now), None);
-                assert_eq!(v.handle_crossterm_at(mouse_down(x, y), now), None);
-                assert_eq!(v.handle_crossterm_at(mouse_up(x, y), now), event(action));
+                for double in [false, true] {
+                    let mut v = fresh();
+                    // Click the painted label, independently of the internal hit map.
+                    let y = find_row(&v, &needle)
+                        .unwrap_or_else(|| panic!("missing {needle} in {}", v.test_backend()));
+                    let line = visual_buffer_row(&v, y);
+                    let x = UnicodeWidthStr::width(line.split_once(&needle).unwrap().0) as u16;
+                    let now = Instant::now();
+                    assert_eq!(v.handle_crossterm_at(mouse_down(x, y), now), None);
+                    assert_eq!(v.handle_crossterm_at(mouse_up(x, y), now), None);
+                    assert_eq!(v.permission.as_ref().unwrap().selected, idx);
+                    if double {
+                        assert_eq!(v.handle_crossterm_at(mouse_down(x, y), now), None);
+                        let prompt_id = v.permission.as_ref().unwrap().prompt_id.unwrap();
+                        assert_eq!(
+                            v.handle_crossterm_at(mouse_up(x, y), now),
+                            Some(InputEvent::PermissionAction {
+                                prompt_id,
+                                action: action.clone()
+                            })
+                        );
+                    } else {
+                        v.draw().unwrap();
+                        assert_permission_action(&mut v, key_enter(), action.clone());
+                    }
+                }
             }
         }
     }
@@ -1725,7 +1741,7 @@ fn approval_options_stay_active_on_the_first_command_page() {
     assert!(card_has(&v, "$ printf approval-probe"));
     assert!(card_has(&v, "(●) 1. Allow once"));
     assert!(card_has(&v, "(○) 2. Deny"));
-    assert!(card_has(&v, "(○) 3. Deny and tell"));
+    assert!(card_has(&v, "(○) 3. Deny and guide"));
     let y = find_row(&v, "Allow once").unwrap();
     let x = v.geometry.card_layout.as_ref().unwrap().footer.x + 7;
     v.handle_crossterm(mouse_move(x, y));

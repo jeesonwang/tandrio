@@ -3287,14 +3287,12 @@ fn footer_shows_overlay_hints() {
     v.set_model("gpt-5");
     v.set_permission_ask(Some(("bash", "echo")));
     let _ = v.draw();
-    assert!(
-        buffer_has(&v, "y allow once")
-            && buffer_has(&v, "a allow for session")
-            && !buffer_has(&v, "w always allow")
-            && buffer_has(&v, "n/Esc deny"),
-        "{}",
-        v.test_backend()
+    assert_eq!(
+        buffer_row(&v, footer_row(&v)).trim(),
+        "↑↓ select · Enter confirm · Esc deny"
     );
+    assert!(card_has(&v, "[y]") && card_has(&v, "[a]") && card_has(&v, "[n]"));
+    assert!(!buffer_has(&v, "w always allow"));
     v.permission_resolved(false);
     v.handle_crossterm(key('/'));
     let _ = v.draw();

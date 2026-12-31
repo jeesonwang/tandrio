@@ -13,6 +13,7 @@ pub(super) struct ApprovalLayout {
     pub(super) tool_line: Option<String>,
     pub(super) body: ApprovalContent,
     pub(super) selectable: Vec<Option<SelectableLine>>,
+    details: bool,
     // A folded first screen reserves space for the grant. Later pages use
     // the complete collapsed text, without enabling classifier details.
     hidden_command_rows: usize,
@@ -49,6 +50,20 @@ fn metrics(header_rows: u16, body: &ApprovalContent) -> PermissionMetrics {
 }
 
 impl ApprovalLayout {
+    fn body_len(&self) -> usize {
+        self.body.rows.len() + self.hidden_command_rows
+    }
+
+    pub(super) fn pageable(&self) -> bool {
+        // Plain asks fold before layout. Their first PgDn opens the full command,
+        // so count those rows for the hint without changing the scroll step.
+        self.body_len().max(self.body.plain_command_rows) > self.layout.visible_body.len()
+    }
+
+    pub(super) fn has_details(&self) -> bool {
+        self.details
+    }
+
     pub(super) fn reflow(&mut self, area: Rect, view: &TuiView) {
         if let Some(state) = &view.permission {
             let owners =
@@ -177,6 +192,8 @@ impl TuiView {
             )
         };
         let mut body = approval_content(self.theme, state, width, true);
+        // Capture optional content before compacting the first page.
+        let details = permission_overlay::has_approval_details(state, &body);
         let trial = arrange(&body);
         let mut hidden_command_rows = 0;
         let mut first_command_rows = None;
@@ -257,6 +274,7 @@ impl TuiView {
             tool_line,
             body,
             selectable: Vec::new(),
+            details,
             hidden_command_rows,
             first_command_rows,
         })
@@ -269,7 +287,7 @@ impl TuiView {
 
     pub(crate) fn painted_approval_body_len(&self) -> Option<usize> {
         let plan = self.approval_layout.as_ref()?;
-        Some(plan.body.rows.len() + plan.hidden_command_rows)
+        Some(plan.body_len())
     }
 
     pub(crate) fn approval_scroll_step(&self, delta: i32) -> i32 {

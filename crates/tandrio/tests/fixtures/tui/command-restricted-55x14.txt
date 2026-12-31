@@ -2,13 +2,13 @@
 02|  │ Run · Permission required                       │
 03|  │ $ printf approval-probe                         │
 04|  │ Untrusted workspace · Once only                 │
-05|  │ (●) 1. Allow once                               │
-06|  │ (○) 2. Deny                                     │
-07|  │ (○) 3. Deny and tell it what to do differently  │
+05|  │ (●) 1. Allow once                           [y] │
+06|  │ (○) 2. Deny                                 [n] │
+07|  │ (○) 3. Deny and guide                       [c] │
 08|  ╰─────────────────────────────────────────────────╯
 09|  ◆ Waiting for approval…                    <1s  ⇣7K
 10|  ╭─────────────────────────────────────────────────╮
 11|  │›                                                │
 12|  ╰─────────────────────────────────────── default ─╯
 13|  Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · tandrio
-14|  y once · Esc deny · → details
+14|  ↑↓ select · Enter confirm · Esc deny · → details

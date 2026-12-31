@@ -764,6 +764,7 @@ struct PermissionBody {
     rows: Vec<(Line<'static>, SelectionJoiner)>,
     action: std::ops::Range<usize>,
     edit_scope: std::ops::Range<usize>,
+    expandable: bool,
 }
 
 /// Locate the first value in the serialized MCP preview. A long preview may
@@ -798,6 +799,27 @@ fn first_mcp_value(args: &str) -> Option<&str> {
     }
 }
 
+const COLLAPSED_MCP_ROWS: usize = 3;
+
+pub(crate) fn has_approval_details(state: &PermissionCardState, body: &ApprovalContent) -> bool {
+    if state.classifier_reason.is_some()
+        || (state.can_allow_session
+            && state.requirement.allows_reusable()
+            && state
+                .grant_label
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
+    {
+        return true;
+    }
+    body.expandable
+        || state
+            .details
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || body.rows.iter().any(|r| r.part == ApprovalPart::Summary)
+}
+
 fn mcp_body_rows(
     theme: ThemePreference,
     state: &PermissionCardState,
@@ -805,7 +827,6 @@ fn mcp_body_rows(
     width: usize,
     mut rows: Vec<(Line<'static>, SelectionJoiner)>,
 ) -> PermissionBody {
-    const COLLAPSED_MCP_ROWS: usize = 3;
     const EXPANDED_MCP_ARGS_CAP: usize = 4096;
 
     let clean_args = crate::tui::transcript::sanitize_user_visible(&mcp.arguments_preview);
@@ -841,6 +862,7 @@ fn mcp_body_rows(
         && !args.contains('\n')
         && args.width() <= width;
     let mut truncated = mcp.arguments_truncated;
+    let mut key_expandable = false;
     let mut wrapped = if compact && label.len() + 1 + args.width() <= width {
         vec![format!("{label} {args}")]
     } else {
@@ -850,6 +872,7 @@ fn mcp_body_rows(
         let mut budget = EXPANDED_MCP_ARGS_CAP;
         if prefix.len() > budget / 2 {
             let mut key = tools::clamp_display_text(prefix, budget / 2);
+            key_expandable = key.width() > width.saturating_sub(1);
             if !state.expanded {
                 key = truncate_width(&key, width.saturating_sub(1));
             }
@@ -871,7 +894,8 @@ fn mcp_body_rows(
     let budget = COLLAPSED_MCP_ROWS
         .saturating_sub(start - first)
         .max(value_row.unwrap_or(0) + 1);
-    let needs_collapse = !state.expanded && (truncated || wrapped.len() > budget);
+    let value_expandable = truncated || wrapped.len() > budget;
+    let needs_collapse = !state.expanded && value_expandable;
     if needs_collapse {
         wrapped.truncate(budget);
     }
@@ -909,6 +933,7 @@ fn mcp_body_rows(
     PermissionBody {
         rows,
         action,
+        expandable: key_expandable || value_expandable,
         ..Default::default()
     }
 }
@@ -1151,6 +1176,7 @@ fn other_body(theme: ThemePreference, state: &PermissionCardState, width: usize)
             rows: prefix_rows,
             action,
             edit_scope,
+            ..Default::default()
         };
     };
     let description_rows =

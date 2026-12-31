@@ -446,8 +446,53 @@ impl TuiView {
                 .layout
                 .as_ref()
                 .is_some_and(|layout| !layout.row_hits.is_empty());
-        let mut action_line = if startup.is_some() || screen.footer.height == 0 {
+        let action_area = Rect::new(
+            screen.footer.x,
+            screen
+                .footer
+                .y
+                .saturating_add(u16::from(screen.footer.height >= 2)),
+            screen.footer.width,
+            screen.footer.height.min(1),
+        );
+        let mut approval_hint = None;
+        let mut approval_entry = None;
+        let mut approval_title = String::new();
+        if let (Some(state), Some(plan), Some(layout)) =
+            (&self.permission, approval.as_mut(), card.layout.as_ref())
+        {
+            if permission_hint.is_some() {
+                plan.title = self.approval_heading(layout, permission_hint);
+            }
+            plan.finish_selection(&card.permission_footer_rows);
+            // F6 belongs to the reviewed request even when only the safety hints fit.
+            let target = self
+                .approval_target()
+                .filter(|_| startup.is_none() && !layout.outer.is_empty());
+            let mut chrome = super::permission_navigation::approval_chrome(
+                &plan.title,
+                layout.header,
+                target
+                    .as_ref()
+                    .filter(|_| self.height >= 7 && self.width >= 20),
+                state.pending_count,
+            );
+            let hint = self.approval_hint_text(
+                state,
+                action_area.width as usize,
+                permission_hint.is_some(),
+                Some(plan),
+                chrome.footer_nav,
+            );
+            chrome.place_footer_nav(&hint, action_area);
+            approval_hint = Some(hint);
+            approval_title = chrome.title;
+            approval_entry = target.and_then(|target| self.approval_entry(target, chrome.nav_rect));
+        }
+        let action_line = if startup.is_some() || screen.footer.height == 0 {
             None
+        } else if let Some(hint) = approval_hint {
+            Some(super::chrome::paint_action_hint(theme, &hint))
         } else if picker_open && !picker_visible {
             let hint = if card
                 .layout
@@ -478,51 +523,6 @@ impl TuiView {
             ))
         };
 
-        let action_area = Rect::new(
-            screen.footer.x,
-            screen
-                .footer
-                .y
-                .saturating_add(u16::from(screen.footer.height >= 2)),
-            screen.footer.width,
-            screen.footer.height.min(1),
-        );
-        let mut approval_entry = None;
-        let mut approval_title = String::new();
-        if let (Some(state), Some(plan), Some(layout)) =
-            (&self.permission, approval.as_mut(), card.layout.as_ref())
-        {
-            if permission_hint.is_some() {
-                plan.title = self.approval_heading(layout, permission_hint);
-            }
-            plan.finish_selection(&card.permission_footer_rows);
-            // F6 belongs to the reviewed request even when only the safety hints fit.
-            let target = self
-                .approval_target()
-                .filter(|_| startup.is_none() && !layout.outer.is_empty());
-            let hint = action_line
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            let chrome = super::permission_navigation::approval_chrome(
-                &plan.title,
-                layout.header,
-                &hint,
-                action_area,
-                target
-                    .as_ref()
-                    .filter(|_| self.height >= 7 && self.width >= 20),
-                state.pending_count,
-            );
-            if let (Some(line), Some(suffix)) = (&mut action_line, chrome.hint_suffix) {
-                line.spans.push(Span::styled(
-                    suffix,
-                    Style::default().fg(rgb(theme.colors().accent_primary)),
-                ));
-            }
-            approval_title = chrome.title;
-            approval_entry = target.and_then(|target| self.approval_entry(target, chrome.nav_rect));
-        }
         let actions_visible = action_line.is_some();
         let question_visible = self.permission.is_none()
             && startup.is_none()
@@ -1535,10 +1535,17 @@ impl TuiView {
         // same pass is used for painting, hit testing and approval validation.
         let preview_rows =
             |screen: &ScreenLayout| screen.card.y.saturating_sub(screen.transcript.y);
-        // Keep the rows recovered by the combined heading and inline status
-        // available to the diff at the existing split-screen breakpoint.
+        // Keep the rows recovered by the combined heading, inline status
+        // and shorter choices available to the diff at the existing split.
         let recovered = pass.approval.as_ref().map_or(0, |plan| {
-            u16::from(plan.tool_line.is_none())
+            // The previous guide occupied two rows below 46 cells including
+            // its marker and number. Only a narrow split gains this extra row.
+            let compact_guide = pass.screen.rail.width > 0
+                && edit.can_guide
+                && !edit.guidance_active
+                && plan.layout.footer.width < 46;
+            u16::from(compact_guide)
+                + u16::from(plan.tool_line.is_none())
                 + u16::from(plan.body.rows.first().is_some_and(|row| {
                     row.part == permission_overlay::ApprovalPart::Path && !row.omit.is_empty()
                 }))

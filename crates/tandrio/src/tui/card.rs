@@ -148,7 +148,7 @@ const CHOICE_DENY: PermissionChoice = PermissionChoice {
 const CHOICE_EDIT_GUIDANCE: PermissionChoice = PermissionChoice {
     key: 'c',
     submit: "c",
-    label: "Deny and tell it what to do differently",
+    label: "Deny and guide",
 };
 
 pub(crate) const PERMISSION_CHOICES: [PermissionChoice; 4] = [
@@ -382,7 +382,7 @@ impl PermissionCardState {
         }
         permission_option_rows(
             theme,
-            self.choices(),
+            self,
             inner_width,
             (self.focus == PermissionFocus::Review).then_some(self.selected),
             self.hovered,
@@ -604,9 +604,26 @@ fn wrap_option_label(label: &str, first_budget: usize, cont_budget: usize) -> Ve
     out
 }
 
-pub(crate) fn permission_option_rows(
+fn option_label(choice: PermissionChoice, child: bool, width: usize) -> &'static str {
+    if choice.key != 'a' {
+        return choice.label;
+    }
+    let (long, short) = if child {
+        ("Allow for agent session", "Allow agent session")
+    } else {
+        (choice.label, "Allow for session")
+    };
+    // Session is always the second choice. Keep the key before choosing a longer label.
+    if "(○) 2. ".width() + long.width() + " [a]".width() <= width {
+        long
+    } else {
+        short
+    }
+}
+
+fn permission_option_rows(
     theme: ThemePreference,
-    choices: &[PermissionChoice],
+    state: &PermissionCardState,
     inner_width: usize,
     selected: Option<usize>,
     hovered: Option<usize>,
@@ -617,7 +634,8 @@ pub(crate) fn permission_option_rows(
         return Vec::new();
     }
     let mut rows = Vec::new();
-    for (index, choice) in choices.iter().enumerate() {
+    let child = state.approval_source().is_some();
+    for (index, &choice) in state.choices().iter().enumerate() {
         let blocked = content_unavailable && choice.requires_content();
         let is_selected = !blocked && selected == Some(index);
         let is_hovered = !blocked && hovered == Some(index);
@@ -644,7 +662,9 @@ pub(crate) fn permission_option_rows(
         };
         let first_budget = inner_width.saturating_sub(prefix_cols).max(1);
         let cont_budget = inner_width.saturating_sub(cont_indent).max(1);
-        let segments = wrap_option_label(choice.label, first_budget, cont_budget);
+        let label = option_label(choice, child, inner_width);
+        let show_key = !blocked && prefix_cols + label.width() + " [x]".width() <= inner_width;
+        let segments = wrap_option_label(label, first_budget, cont_budget);
         let muted = Style::default().fg(rgb(colors.muted)).bg(row_bg);
         let num_style = if blocked && selected == Some(index) {
             muted.add_modifier(Modifier::UNDERLINED)
@@ -676,30 +696,30 @@ pub(crate) fn permission_option_rows(
                 cont_budget
             };
             let segment = truncate_width(&segment, budget);
-            let indent = if seg_idx == 0 {
-                prefix_cols
+            let first = seg_idx == 0;
+            let text = if first {
+                format!("{mark}{num}{segment}")
             } else {
-                cont_indent
+                format!("{}{segment}", " ".repeat(cont_indent))
             };
-            let used = indent.saturating_add(UnicodeWidthStr::width(segment.as_str()));
-            let pad = " ".repeat(inner_width.saturating_sub(used));
-            let text = if seg_idx == 0 {
-                format!("{mark}{num}{segment}{pad}")
-            } else {
-                format!("{}{}{pad}", " ".repeat(cont_indent), segment)
-            };
-            let line = if seg_idx == 0 {
+            let mut line = if first {
                 Line::from(vec![
                     Span::styled(mark, marker_style),
                     Span::styled(num.clone(), num_style),
-                    Span::styled(format!("{segment}{pad}"), label_style),
+                    Span::styled(segment, label_style),
                 ])
             } else {
-                Line::from(Span::styled(
-                    format!("{}{}{pad}", " ".repeat(cont_indent), segment),
-                    label_style,
-                ))
+                Line::from(Span::styled(text.clone(), label_style))
             };
+            // Only the painted line owns the padding and shortcut.
+            let pad = inner_width.saturating_sub(text.width());
+            if first && show_key {
+                let key_style = if is_selected { label_style } else { muted };
+                line.push_span(Span::styled(" ".repeat(pad - 3), label_style));
+                line.push_span(Span::styled(format!("[{}]", choice.key), key_style));
+            } else {
+                line.push_span(Span::styled(" ".repeat(pad), label_style));
+            }
             rows.push(PermissionOptionRenderRow {
                 option_index: index,
                 text,
@@ -2570,15 +2590,62 @@ mod tests {
     }
 
     #[test]
+    fn approval8b_key_column_boundary() {
+        let mut state = PermissionCardState::new("bash", "echo ok");
+        state.can_guide = true;
+        let theme = ThemePreference::Oscura;
+        for width in [33, 32, 28, 27] {
+            let rows = state.footer_rows(theme, width, false);
+            let row = &rows[1];
+            let rendered = row.line.to_string();
+            let label = if width == 33 {
+                "Allow for this session"
+            } else {
+                "Allow for session"
+            };
+            assert_eq!(row.text.trim_end(), format!("(○) 2. {label}"));
+            assert_eq!(row.line.width(), width);
+            assert_eq!(
+                rendered.trim_end().ends_with("[a]"),
+                width >= 28,
+                "{rendered}"
+            );
+            assert_eq!(row.text, row.text.trim_end());
+        }
+        let owners = state.footer_row_owners(theme, 12);
+        let layout = layout_permission_card(area(16, 30), test_metrics(1), &owners, 0, 1, true);
+        assert_eq!(layout.footer.width, 12);
+        for (i, &owner) in owners.iter().enumerate() {
+            let (index, rect) = layout.row_hits[i];
+            assert_eq!(owner, index);
+            assert_eq!(rect.y, layout.footer.y + i as u16);
+        }
+        state.hovered = Some(1);
+        for blocked in [false, true] {
+            let rows = state.footer_rows(theme, 12, blocked);
+            assert_eq!(
+                rows.iter().map(|r| r.option_index).collect::<Vec<_>>(),
+                owners
+            );
+            let session: Vec<_> = rows.iter().filter(|r| r.option_index == 1).collect();
+            assert!(session.len() > 1);
+            assert_eq!(session[0].text.starts_with("[-]"), blocked);
+            assert!(session[1..]
+                .iter()
+                .all(|row| row.text.starts_with("       ")));
+            assert!(rows.iter().all(|row| row.line.width() == 12));
+        }
+        let rows = state.footer_rows(theme, 40, true);
+        assert!(!rows[0].line.to_string().contains("[y]"));
+        assert!(rows[2].line.to_string().ends_with("[n]"));
+    }
+
+    #[test]
     fn permission_option_lines_put_selection_marker_before_number() {
-        let rows = permission_option_rows(
-            ThemePreference::Oscura,
-            &PERMISSION_CHOICES,
-            40,
-            Some(0),
-            None,
-            false,
-        );
+        let mut state = PermissionCardState::new("bash", "echo ok");
+        state.can_guide = true;
+        let rows =
+            permission_option_rows(ThemePreference::Oscura, &state, 40, Some(0), None, false);
         assert_eq!(rows[0].option_index, 0);
         assert!(rows[0].text.starts_with("(●) 1. Allow once"));
 
@@ -2587,9 +2654,7 @@ mod tests {
         assert_eq!(rows[2].option_index, 2);
         assert!(rows[2].text.starts_with("(○) 3. Deny"));
         assert_eq!(rows[3].option_index, 3);
-        assert!(rows[3]
-            .text
-            .starts_with("(○) 4. Deny and tell it what to do"));
+        assert!(rows[3].text.starts_with("(○) 4. Deny and guide"));
         let panel = Color::Rgb(0x1B, 0x1F, 0x27);
         assert!(
             rows[1]
@@ -2611,36 +2676,25 @@ mod tests {
 
     #[test]
     fn permission_option_lines_wrap_full_labels_when_narrow() {
-        let wide = permission_option_rows(
-            ThemePreference::Oscura,
-            &PERMISSION_CHOICES,
-            40,
-            Some(0),
-            None,
-            false,
-        );
+        let mut state = PermissionCardState::new("bash", "echo ok");
+        state.can_guide = true;
+        let wide =
+            permission_option_rows(ThemePreference::Oscura, &state, 40, Some(0), None, false);
         assert!(wide[0].text.contains("1. ") && wide[0].text.contains("Allow once"));
         assert!(wide[0].text.contains('●'));
 
-        let mid = permission_option_rows(
-            ThemePreference::Oscura,
-            &PERMISSION_CHOICES,
-            20,
-            Some(1),
-            None,
-            false,
-        );
+        let mid = permission_option_rows(ThemePreference::Oscura, &state, 20, Some(1), None, false);
         let session_rows: Vec<_> = mid.iter().filter(|r| r.option_index == 1).collect();
         assert!(
             session_rows.len() >= 2,
-            "Allow for this session must wrap on 20 cols"
+            "Allow for session must wrap on 20 cols"
         );
         let joined: String = session_rows
             .iter()
             .map(|r| r.text.trim())
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(joined.contains("Allow for this session"), "joined={joined}");
+        assert!(joined.contains("Allow for session"), "joined={joined}");
         assert!(session_rows.iter().all(|r| r.bg == rgb(SLASH_SEL)));
         for row in &mid {
             assert!(UnicodeWidthStr::width(row.text.trim_end()) <= 20);
@@ -2653,18 +2707,12 @@ mod tests {
             .collect();
         let guide_joined = narrow_guide.join(" ");
         assert!(
-            guide_joined.contains("Deny and tell it what to do differently"),
+            guide_joined.contains("Deny and guide"),
             "guide_joined={guide_joined}"
         );
 
-        let tight = permission_option_rows(
-            ThemePreference::Oscura,
-            &PERMISSION_CHOICES,
-            16,
-            Some(0),
-            None,
-            false,
-        );
+        let tight =
+            permission_option_rows(ThemePreference::Oscura, &state, 16, Some(0), None, false);
         for row in &tight {
             assert!(UnicodeWidthStr::width(row.text.trim_end()) <= 16);
         }
