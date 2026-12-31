@@ -50,6 +50,8 @@ pub(crate) struct RailActivityGroupPlan {
     pub(crate) kind: RailGroupKind,
     pub(crate) total: Option<usize>,
     pub(crate) active_count: usize,
+    pub(crate) approval_count: usize,
+    pub(crate) running_count: usize,
     pub(crate) filter: RailFilter,
     pub(crate) expanded: bool,
     pub(crate) rows: Vec<RailActivityRow>,
@@ -79,7 +81,22 @@ impl RailActivityGroupPlan {
         if total == Some(0) && status.is_none() {
             return None;
         }
-        let active_count = rows.iter().filter(|row| row.is_active()).count();
+        // Count before filtering. Closed identities remain reachable through See all.
+        let mut active_count = 0;
+        let mut approval_count = 0;
+        let mut running_count = 0;
+        let mut total = total;
+        for row in &rows {
+            active_count += usize::from(row.is_active());
+            if kind == RailGroupKind::Subagents {
+                match row.state {
+                    RailItemState::WaitingApproval => approval_count += 1,
+                    RailItemState::Running => running_count += 1,
+                    RailItemState::Shutdown => total = total.map(|n| n.saturating_sub(1)),
+                    _ => {}
+                }
+            }
+        }
         let expanded = state.expanded(active_count > 0 || total.is_none());
         let rows = rows
             .into_iter()
@@ -89,6 +106,8 @@ impl RailActivityGroupPlan {
             kind,
             total,
             active_count,
+            approval_count,
+            running_count,
             filter: state.filter,
             expanded,
             rows,

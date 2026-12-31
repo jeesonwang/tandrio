@@ -166,9 +166,15 @@ pub(super) fn paint_activity_group(
     let mut count = plan.total.map(|n| format!(" {n}")).unwrap_or_default();
     let mut tail = if plan.expanded { "▾" } else { "▸" }.to_owned();
     if plan.kind == RailGroupKind::Subagents && plan.total.is_some() {
-        let active = format!("{} active {tail}", plan.active_count);
-        if label.width() + count.width() + 1 + active.width() <= width {
-            tail = active;
+        let summary = match (plan.approval_count, plan.running_count, plan.active_count) {
+            (1, _, _) => format!("1 approval {tail}"),
+            (n, _, _) if n > 1 => format!("{n} approvals {tail}"),
+            (_, n, _) if n > 0 => format!("{n} running {tail}"),
+            (_, _, n) if n > 0 => format!("{n} starting {tail}"),
+            _ => tail.clone(),
+        };
+        if label.width() + count.width() + 1 + summary.width() <= width {
+            tail = summary;
         } else if count.width() + 2 > width {
             count.clear();
         }

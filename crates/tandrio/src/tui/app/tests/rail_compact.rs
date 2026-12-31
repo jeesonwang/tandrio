@@ -29,7 +29,8 @@ fn rail_compact_total_filter_and_terminal_history() {
     assert!(buffer_has(&v, "Worker 0"));
     assert!(!buffer_has(&v, "Worker 1"));
     assert!(buffer_has(&v, "See all"));
-    assert!(!buffer_has(&v, "running"));
+    assert!(buffer_has(&v, "1 running"));
+    assert!(!buffer_row(&v, find_row(&v, "Worker 0").unwrap()).contains("running"));
     v.rail_subagent_group.toggle_filter(true);
     v.draw().unwrap();
     assert!(buffer_has(&v, "✓ Worker 1"));
@@ -1363,13 +1364,13 @@ fn rail7b1_counts_before_filter() {
             .filter(|(control, _)| matches!(control, RailControl::OpenSubagent(_)))
             .count()
     };
-    assert_eq!(title(&v), "Subagents 7      3 active ▾");
+    assert_eq!(title(&v), "Subagents 6    1 approval ▾");
     assert_eq!(hits(&v), 3);
     click_control(&mut v, RailControl::ToggleFilter(kind));
     assert_eq!(hits(&v), 7);
-    assert_eq!(title(&v), "Subagents 7      3 active ▾");
+    assert_eq!(title(&v), "Subagents 6    1 approval ▾");
     click_control(&mut v, RailControl::ToggleGroup(kind));
-    assert_eq!(title(&v), "Subagents 7      3 active ▸");
+    assert_eq!(title(&v), "Subagents 6    1 approval ▸");
     assert_eq!(hits(&v), 0);
     click_control(&mut v, RailControl::ToggleGroup(kind));
     click_control(&mut v, RailControl::ToggleFilter(kind));
@@ -1377,7 +1378,7 @@ fn rail7b1_counts_before_filter() {
     click_control(&mut v, RailControl::ToggleFilter(kind));
     v.set_subagents(&agents(7, 0));
     v.draw().unwrap();
-    assert_eq!(title(&v), "Subagents 7      0 active ▾");
+    assert_eq!(title(&v), "Subagents 7               ▾");
     assert_eq!(hits(&v), 7);
 }
 
@@ -1401,6 +1402,23 @@ fn paint_group(
         .unwrap()
         .timestamp_millis();
     activity_rail::paint_activity_group(plan, Rect::new(0, 0, width, 36), 0, now, theme).lines
+}
+#[test]
+fn rail7b1_title_prioritizes_waits_and_keeps_closed_history_accessible() {
+    let mut rows = seven_agents();
+    let title = |rows: &[AgentSnapshot]| {
+        let lines = paint_group(&subagent_plan(rows), 27, ThemePreference::Oscura);
+        line_text(&lines[0])
+    };
+    rows[2].waiting_for_approval = true;
+    assert_eq!(title(&rows), "Subagents 6   2 approvals ▾");
+    rows[2].waiting_for_approval = false;
+    rows[1].waiting_for_approval = false;
+    assert_eq!(title(&rows), "Subagents 6     2 running ▾");
+    assert_eq!(title(&rows[2..]), "Subagents 4    1 starting ▾");
+    let closed = paint_group(&subagent_plan(&rows[6..]), 27, ThemePreference::Oscura);
+    assert_eq!(line_text(&closed[0]), "Subagents 0               ▾");
+    assert!(line_text(&closed[1]).ends_with("closed"));
 }
 
 #[test]
@@ -1509,7 +1527,7 @@ fn rail7b1_widths_preserve_identity_and_whole_words() {
             lines[0].width() <= width as usize && title.ends_with('▾'),
             "{width}: {title}"
         );
-        assert_eq!(title.contains(" 2 active "), width >= 22);
+        assert_eq!(title.contains(" 2 approvals "), width >= 25);
         for (line, suffix) in lines[1..=2].iter().zip([" (a)", " (b)"]) {
             let text = line_text(line);
             assert!(
