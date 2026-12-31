@@ -3127,7 +3127,7 @@ fn rail7b2_legacy_press_stays_with_first_view_until_release_or_idle() {
             .route(&rt, &mut v);
         if held == KeyCode::F(6) {
             assert!(fresh.is_none());
-            assert_eq!(v.active_subagent_path(), None);
+            assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
         } else {
             let action = match held {
                 KeyCode::Char('a') => PermissionAction::AllowSession,

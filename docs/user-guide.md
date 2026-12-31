@@ -198,13 +198,20 @@ the requester. A subagent's session grant applies only to that subagent.
 `N more pending` counts other requests still waiting, excluding the current one.
 On narrow screens the count shortens to `N more` or `+N`.
 
-While reviewing, press `F6` or click its label to view the requesting subagent.
-From that conversation, or for a root request, the shortcut returns to root.
-The shortcut also works from a historical conversation and when the label
-does not fit. Only visible labels are clickable.
+Press `F6` or click its label to go to the conversation that requested
+approval. `F6 View agent` opens the requesting subagent. `F6 View root`
+takes you to root only when root made the request. Once there, the label
+disappears and pressing `F6` again has no effect. After the pending requests
+are resolved, use the sidebar or `/subagents` to navigate elsewhere.
+
+On narrow screens the labels shorten to `F6 Agent` and `F6 Root`. When
+neither the header nor the footer has room for the label, you can still
+press `F6` to reach the requester, including from a historical conversation.
+Only visible labels are clickable.
+
 Switching conversations keeps the request open and preserves your place
-in the card as far as the new layout allows. Use the new view's controls
-after the switch. Keystrokes and clicks from the previous view are ignored.
+in the card as far as the new layout allows. Keystrokes and clicks from
+the previous view are ignored.
 
 | Key | Action |
 | --- | --- |

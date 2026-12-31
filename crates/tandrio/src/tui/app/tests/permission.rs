@@ -4154,7 +4154,7 @@ mod rail7b2_tests {
                     };
                     let before = parent(&v);
                     queue_permission_ask(&mut rt, &mut v, ask);
-                    for expected in [Some("/root/b"), Some("/root/reviewer"), None] {
+                    for expected in [Some("/root/b"), Some("/root/reviewer")] {
                         paint_approval(&rt, &mut v);
                         assert_eq!(v.active_subagent_path(), expected);
                         for label in [
@@ -4180,10 +4180,11 @@ mod rail7b2_tests {
                             reusable
                         );
                         assert_eq!(parent(&v), before);
-                        if v.active_subagent_path().is_none() {
-                            break;
+                        if expected == Some("/root/b") {
+                            assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
+                        } else {
+                            assert!(!buffer_has(&v, "F6"));
                         }
-                        assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
                     }
                     if !reusable && ch == 'a' {
                         assert_eq!(v.handle_crossterm(key(ch)), None);
@@ -4463,6 +4464,35 @@ mod rail7b2_tests {
     }
 
     #[test]
+    fn rail7b2_navigation_labels_stop_at_the_named_destination() {
+        use crate::tui::app::permission_navigation::{approval_chrome, ApprovalTarget};
+        let agent = ApprovalTarget::Agent {
+            session_id: "a".into(),
+            path: "/root/a".into(),
+        };
+        for (target, short, full) in [
+            (agent, "F6 Agent", "F6 View agent"),
+            (ApprovalTarget::Root, "F6 Root", "F6 View root"),
+        ] {
+            let title = "Permission required";
+            let min = (title.width() + 1 + short.width()) as u16;
+            let max = (title.width() + 1 + full.width()) as u16;
+            for width in min - 1..=max {
+                let header = Rect::new(0, 0, width, 1);
+                let chrome = approval_chrome(title, header, "", Rect::default(), Some(&target), 0);
+                if width < min {
+                    assert_eq!(chrome.title, title);
+                    assert!(chrome.nav_rect.is_none());
+                } else {
+                    let label = if width == max { full } else { short };
+                    assert!(chrome.title.ends_with(label), "{}", chrome.title);
+                    assert_eq!(chrome.nav_rect.unwrap().width as usize, label.width());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rail7b2_pending_count_survives_shorter_navigation_labels() {
         let mut rt = test_runtime();
         let mut v = approval_view(60, 24, None);
@@ -4506,7 +4536,10 @@ mod rail7b2_tests {
         v.handle_crossterm(mouse_up(x, y));
         assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
         paint_approval(&rt, &mut v);
-        assert!(buffer_has(&v, "2 more pending") && buffer_has(&v, "F6 Root"));
+        assert!(buffer_has(&v, "2 more pending") && !buffer_has(&v, "F6"));
+        v.handle_crossterm(mouse_down(x, y));
+        v.handle_crossterm(mouse_up(x, y));
+        assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
@@ -4544,23 +4577,15 @@ mod rail7b2_tests {
             if w >= 40 {
                 let header = v.geometry.card_layout.as_ref().unwrap().header;
                 let title = buffer_row_in(&v, header, header.y);
-                if header.width >= 41 {
+                if header.width >= 45 {
                     assert!(title.contains("2 more pending"), "{text}");
                 } else {
                     // A shorter safety hint can leave room for the longer count.
                     assert!(title.contains("2 more") || title.contains("+2"), "{text}");
                 }
             }
-            if h > 0 && w <= 55 {
-                if w >= 40 {
-                    assert!(text.contains("Esc deny"), "{text}");
-                }
-                for path in [Some("/root/reviewer"), None] {
-                    assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
-                    assert_eq!(v.active_subagent_path(), path, "{text}");
-                    paint_approval(&rt, &mut v);
-                    assert_eq!(buffer_text(&v).matches("F6 ").count(), usize::from(w >= 40));
-                }
+            if h > 0 && (40..=55).contains(&w) {
+                assert!(text.contains("Esc deny"), "{text}");
             }
             if h == 6 {
                 assert!(text.contains("Resize"), "{text}");
@@ -4568,6 +4593,24 @@ mod rail7b2_tests {
             if h == 0 {
                 v.handle_crossterm(key_code(KeyCode::F(6)));
                 assert_eq!(v.active_subagent_path(), None);
+            }
+        }
+        for (w, h) in [(55, 14), (40, 12), (20, 7), (20, 6)] {
+            let mut session = test_runtime();
+            let mut view = approval_view(w, h, None);
+            let (ask, mut reply) = approval_ask(Some("reviewer"));
+            queue_permission_ask(&mut session, &mut view, ask);
+            paint_approval(&session, &mut view);
+            for _ in 0..2 {
+                assert_eq!(view.handle_crossterm(key_code(KeyCode::F(6))), None);
+                assert_eq!(
+                    view.active_subagent_path(),
+                    Some("/root/reviewer"),
+                    "{w}x{h}"
+                );
+                paint_approval(&session, &mut view);
+                assert!(!buffer_has(&view, "F6"));
+                assert!(matches!(reply.try_recv(), Err(TryRecvError::Empty)));
             }
         }
         for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {

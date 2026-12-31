@@ -9860,13 +9860,13 @@ pub(super) fn answer_key(
 fn rail7b2_answer_in_place_and_navigate() {
     let a = Some("/root/reviewer");
     let b = Some("/root/b");
-    for (start, source, first, second) in [
-        (None, a, a, None),
-        (a, a, None, a),
-        (b, a, a, None),
-        (a, None, None, None),
-        (b, None, None, None),
-        (None, None, None, None),
+    for (start, source) in [
+        (None, a),
+        (a, a),
+        (b, a),
+        (a, None),
+        (b, None),
+        (None, None),
     ] {
         for action in [Some('y'), Some('n'), None] {
             let mut rt = crate::session_ui_tests::test_runtime();
@@ -9890,14 +9890,18 @@ fn rail7b2_answer_in_place_and_navigate() {
                 assert!(rt.active_ask.is_none() && v.permission.is_none());
                 continue;
             }
-            for next in [first, second] {
-                let hint = if next.is_some() {
-                    "F6 View agent"
+            for current in [start, source] {
+                assert_eq!(v.active_subagent_path(), current);
+                if current == source {
+                    assert!(!buffer_has(&v, "F6"), "{}", v.test_backend());
                 } else {
-                    "F6 View root"
-                };
-                let moves = next != v.active_subagent_path();
-                assert_eq!(buffer_has(&v, hint), moves, "{}", v.test_backend());
+                    let hint = if source.is_some() {
+                        "F6 View agent"
+                    } else {
+                        "F6 View root"
+                    };
+                    assert!(buffer_has(&v, hint), "{}", v.test_backend());
+                }
                 if source.is_some() || v.active_subagent_path().is_some() {
                     assert!(
                         buffer_has(&v, source.unwrap_or("Run · /root")),
@@ -9906,7 +9910,13 @@ fn rail7b2_answer_in_place_and_navigate() {
                     );
                 }
                 assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
-                assert_eq!(v.active_subagent_path(), next);
+                assert_eq!(v.active_subagent_path(), source);
+                if current == source {
+                    assert!(
+                        v.permission_frame_drawn,
+                        "F6 at the source invalidated the card"
+                    );
+                }
                 assert_eq!(rt.active_ask.as_ref().unwrap().prompt_id, id);
                 assert!(matches!(
                     rx.try_recv(),
@@ -9923,7 +9933,7 @@ fn rail7b2_history_can_leave_for_a_verified_target() {
     for (source, expected) in [
         (None, None),
         (Some("reviewer"), Some("/root/reviewer")),
-        (Some("b"), None),
+        (Some("b"), Some("/root/b")),
     ] {
         let mut rt = crate::session_ui_tests::test_runtime();
         let mut v = approval_view(120, 36, Some("/root/b"));
@@ -9936,17 +9946,24 @@ fn rail7b2_history_can_leave_for_a_verified_target() {
         let id = ask.prompt_id;
         queue_permission_ask(&mut rt, &mut v, ask);
         paint_approval(&rt, &mut v);
-        let label = if expected.is_some() {
-            "F6 View agent"
+        let already_here = expected == Some("/root/b");
+        if already_here {
+            assert!(!buffer_has(&v, "F6"));
         } else {
-            "F6 View root"
-        };
-        assert!(buffer_has(&v, label), "{source:?}: {}", v.test_backend());
+            let label = if expected.is_some() {
+                "F6 View agent"
+            } else {
+                "F6 View root"
+            };
+            assert!(buffer_has(&v, label), "{source:?}: {}", v.test_backend());
+        }
         assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
         assert_eq!(v.active_subagent_path(), expected);
         assert_eq!(rt.active_ask.as_ref().unwrap().prompt_id, id);
-        assert!(!v.permission_frame_drawn);
-        assert_eq!(v.handle_crossterm(key('y')), None);
+        assert_eq!(v.permission_frame_drawn, already_here);
+        if !already_here {
+            assert_eq!(v.handle_crossterm(key('y')), None);
+        }
         assert!(matches!(
             rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -10046,10 +10063,11 @@ fn rail7b2_grandchild_parent_end() {
             final_text: "done".into(),
         },
     });
-    for target in [Some(path.as_str()), None] {
+    for at_source in [false, true] {
         paint_approval(&rt, &mut v);
+        assert_eq!(buffer_has(&v, "F6 View agent"), !at_source);
         assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
-        assert_eq!(v.active_subagent_path(), target);
+        assert_eq!(v.active_subagent_path(), Some(path.as_str()));
         assert!(matches!(
             rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -10105,12 +10123,29 @@ fn rail7b2_drafts_and_anchors() {
     v.scroll_subagent_view(-20);
     paint_approval(&rt, &mut v);
     let a_offset = v.child_anchor_source_offset().expect("A reading position");
+    // A new root request can take us to root after the child request is answered.
+    let (root_ask, _root_rx) = approval_ask(None);
+    queue_permission_ask(&mut rt, &mut v, root_ask);
+    answer_key(&mut rt, &mut v, key('n'));
+    paint_approval(&rt, &mut v);
+    if buffer_has(&v, "Tab review approval") {
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        paint_approval(&rt, &mut v);
+    }
+    assert!(buffer_has(&v, "F6 View root"));
     v.handle_crossterm(key_code(KeyCode::F(6)));
     paint_approval(&rt, &mut v);
     assert_eq!(v.input.buffer(), "root draft");
     answer_key(&mut rt, &mut v, key('n'));
     v.draw().unwrap();
-    assert_eq!(v.anchor, Some(root));
+    // The root request updates the transcript generation, not the reading position.
+    let restored = v.anchor.expect("restored root reading position");
+    assert_eq!(restored.target, root.target);
+    assert_eq!(restored.point, root.point);
+    assert_eq!(
+        restored.visual.map(|(_, row)| row),
+        root.visual.map(|(_, row)| row)
+    );
     for (path, offset) in ["/root/reviewer", "/root/b"]
         .into_iter()
         .zip([a_offset, b_offset])
@@ -10202,10 +10237,12 @@ fn rail7b2_queue_edit_isolated_until_root_return() {
         assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
         assert!(v.input.is_empty());
         if matches!(case, "abort" | "ctrl-c") {
-            v.handle_crossterm(key_code(KeyCode::F(6)));
-            paint_approval(&rt, &mut v);
-            assert_eq!(v.input_draft(), draft);
             answer_key(&mut rt, &mut v, key('n'));
+            v.draw().unwrap();
+            assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+            v.draw().unwrap();
+            assert_eq!(v.active_subagent_path(), None);
+            assert_eq!(v.input_draft(), draft);
             if case == "ctrl-c" {
                 let cancel = v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
                 assert_eq!(

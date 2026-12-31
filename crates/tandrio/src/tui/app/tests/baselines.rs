@@ -1877,30 +1877,32 @@ fn rail7b2_f6_preserves_paging_and_immediate_actions() {
         let (pending, _pending_rx) = approval_ask(None);
         queue_permission_ask(&mut rt, &mut v, pending);
         paint_approval(&rt, &mut v);
-        for target in [Some("/root/reviewer"), None] {
-            assert_eq!(v.permission.as_ref().unwrap().body_scroll, offset);
-            let old = Instant::now();
-            assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
-            assert_eq!(v.active_subagent_path(), target);
-            assert!(!v.permission_frame_drawn);
-            assert!(v.permission_press.is_none() && v.last_permission_click.is_none());
-            for event in [
-                key('y'),
-                key('a'),
-                key('n'),
-                key_enter(),
-                key_code(KeyCode::Esc),
-            ] {
-                assert_eq!(v.handle_crossterm(event), None);
-            }
-            paint_approval(&rt, &mut v);
-            assert_eq!(v.handle_crossterm_at(key('y'), old), None);
-            assert_eq!(v.permission.as_ref().unwrap().body_scroll, offset);
-            assert!(!card_has(&v, "PgDn review") && !card_has(&v, "[-]"));
-            assert_permission_action(&mut v, key_enter(), PermissionAction::AllowOnce);
-            assert_permission_action(&mut v, key('n'), PermissionAction::Deny);
-            assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+        assert_eq!(v.permission.as_ref().unwrap().body_scroll, offset);
+        let old = Instant::now();
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
+        assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
+        assert!(!v.permission_frame_drawn);
+        assert!(v.permission_press.is_none() && v.last_permission_click.is_none());
+        for event in [
+            key('y'),
+            key('a'),
+            key('n'),
+            key_enter(),
+            key_code(KeyCode::Esc),
+        ] {
+            assert_eq!(v.handle_crossterm(event), None);
         }
+        paint_approval(&rt, &mut v);
+        assert_eq!(v.handle_crossterm_at(key('y'), old), None);
+        assert_eq!(v.permission.as_ref().unwrap().body_scroll, offset);
+        assert!(!card_has(&v, "PgDn review") && !card_has(&v, "[-]"));
+        assert!(!buffer_has(&v, "F6"));
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
+        assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
+        assert_eq!(v.permission.as_ref().unwrap().body_scroll, offset);
+        assert_permission_action(&mut v, key_enter(), PermissionAction::AllowOnce);
+        assert_permission_action(&mut v, key('n'), PermissionAction::Deny);
+        assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
         answer_key(&mut rt, &mut v, key('y'));
         assert_eq!(
             rx.try_recv().unwrap(),

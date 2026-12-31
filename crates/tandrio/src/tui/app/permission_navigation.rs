@@ -55,16 +55,15 @@ pub(super) fn approval_chrome(
     let mut title_label = None;
     let mut title_budget = header.width as usize;
     let mut left = title.to_owned();
+    let labels = target.map(|target| match target {
+        ApprovalTarget::Root => ["F6 View root", "F6 Root"],
+        ApprovalTarget::Agent { .. } => ["F6 View agent", "F6 Agent"],
+    });
     if pending > 0 {
         // Reserve a whole count before choosing how much of the F6 label fits.
-        // Keep room for at least the arrow when it can share the heading.
         let available = title_budget.saturating_sub(title.width());
         let short = format!(" +{pending}");
-        let minimum_nav = if target.is_some() {
-            " F6 ↗".width()
-        } else {
-            0
-        };
+        let minimum_nav = labels.map_or(0, |[_, short]| 1 + short.width());
         let budget = available.saturating_sub(minimum_nav);
         if let Some(count) = [
             format!(" · {pending} more pending"),
@@ -78,11 +77,7 @@ pub(super) fn approval_chrome(
             left.push_str(&short);
         }
     }
-    if let Some(target) = target {
-        let labels = match target {
-            ApprovalTarget::Root => ["F6 View root", "F6 Root", "F6 ↖"],
-            ApprovalTarget::Agent { .. } => ["F6 View agent", "F6 Agent", "F6 ↗"],
-        };
+    if let Some(labels) = labels {
         for (area, used, in_title) in [
             (header, left.width(), true),
             (hint_area, hint.width(), false),
@@ -169,7 +164,7 @@ impl TuiView {
         let id = card.source_session_id.as_ref()?;
         let path = card.source_agent_path.as_ref()?;
         if current.is_some_and(|view| view.session_id == *id && view.agent_path == *path) {
-            return Some(ApprovalTarget::Root);
+            return None;
         }
         self.approval_agent_is_live(id, path)
             .then(|| ApprovalTarget::Agent {
