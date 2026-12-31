@@ -241,7 +241,8 @@ fn prior_task_declaration(name: &str, digest: &str) -> bool {
             Some(digest) == legacy_digest(name)
                 || matches!(
                     digest,
-                    "7e5944c02cd24b9ee7309bac6e1ca21f7dba417730f3ac0ce30104ad7130160f"
+                    "2693a511e8622b0248d7bfa93c5d8cb2d4435c8cb48c5011a923edc5c5c2b6cf"
+                        | "7e5944c02cd24b9ee7309bac6e1ca21f7dba417730f3ac0ce30104ad7130160f"
                         | "a823d93c838df58ec17a48ce83b3c06d93972a1a50246f78af9c4a2be15f8408"
                 )
         }
@@ -254,7 +255,7 @@ fn current_task_declaration(name: &str, digest: &str) -> bool {
         "get_task_output" => {
             digest == "a5a4944a9a3db67b0735b17088b53f772ba5295e7584a639c3cd75016ba3fcd0"
         }
-        "kill_task" => digest == "2693a511e8622b0248d7bfa93c5d8cb2d4435c8cb48c5011a923edc5c5c2b6cf",
+        "kill_task" => digest == "1830999e2ea58439709787f5f882089571e1749059245cabf26df1e5a8600029",
         _ => false,
     }
 }
@@ -279,28 +280,9 @@ fn legacy_origin(spec: &protocol::ToolSpec) -> OriginClass {
     }
 }
 
-// Reconstruct parent renderings only from the trusted child registration.
+// Both direct and deferred declarations must authenticate the actual child backend.
 fn matches_prior_bash_digest(spec: &protocol::ToolSpec, expected: &str) -> bool {
-    if tools::ToolSnapshot::compatible_bash_declarations(expected, &declaration_digest(spec)) {
-        return true;
-    }
-    let child = tools::BackgroundTaskPolicy {
-        can_background_bash: true,
-        auto_wake: false,
-        finish_policy: tools::FinishPolicy::ChildBlock,
-    };
-    [true, false].into_iter().any(|auto_wake| {
-        let policy = tools::BackgroundTaskPolicy {
-            auto_wake,
-            finish_policy: tools::FinishPolicy::InteractiveRoot,
-            ..child
-        };
-        let mut parent = spec.clone();
-        parent.description = spec
-            .description
-            .replacen(&child.guidance(), &policy.guidance(), 1);
-        declaration_digest(&parent) == expected
-    })
+    tools::ToolSnapshot::compatible_bash_declarations(expected, &declaration_digest(spec))
 }
 
 impl ForkRequestSurface {
@@ -357,15 +339,26 @@ impl ForkRequestSurface {
     }
 
     /// Resolve the complete declaration before exposing background arguments.
-    /// A parent may have either wake mode. Compare against both exact host
-    /// renderings for this backend, then pin only the child's own rendering.
+    /// Verify the actual child backend before enabling background execution.
+    /// Direct declarations are migrated separately. Only deferred tools need pinning.
     pub(crate) fn verified_deferred_tasks(
         &self,
         child_tools: &tools::ToolSnapshot,
     ) -> Option<Vec<protocol::ToolSpec>> {
         let mut verified = Vec::new();
         for name in ["bash", "get_task_output", "kill_task"] {
-            if self.tool_specs.iter().any(|spec| spec.name == name) {
+            if let Some(direct) = self.tool_specs.iter().find(|spec| spec.name == name) {
+                if name == "bash" {
+                    let child = child_tools.get(name)?;
+                    if child.origin != tools::ToolOrigin::Builtin
+                        || !matches_prior_bash_digest(
+                            &child.tool.definition(),
+                            &declaration_digest(direct),
+                        )
+                    {
+                        return None;
+                    }
+                }
                 continue;
             }
             let expected = match &self.origins {
@@ -613,6 +606,7 @@ impl ChildSessionConfig {
             });
         tools::BackgroundTaskPolicy {
             can_background_bash: allowed,
+            service_handoff: self.service_handoff,
             auto_wake: false,
             finish_policy: tools::FinishPolicy::ChildBlock,
         }
@@ -866,6 +860,8 @@ pub struct ChildSessionConfig {
     pub role: AgentRole,
     pub effective_tool_scope: ToolScope,
     pub can_background_bash: bool,
+    /// Runtime-only. Spawn and reload take this from the active embedding.
+    pub service_handoff: bool,
     pub initial_items: Option<Vec<ConversationItem>>,
     pub fork_surface: Option<ForkRequestSurface>,
     pub reload_spec: PersistedChildConfig,
@@ -1074,14 +1070,28 @@ mod tests {
             .position(|s| s.name == "bash")
             .unwrap();
         let current = saved.tool_specs[bash].clone();
-        let mut intermediate = current.clone();
+        let mut before_handoff = current.clone();
+        before_handoff.description = before_handoff.description.replace(
+            &tools::ToolBridge::mvp().background_policy().guidance(),
+            "Completion may wake an eligible idle session. Only interactive roots should start long-lived services. Subagents must run work with a definite end.",
+        );
+        assert_eq!(
+            declaration_digest(&before_handoff),
+            "74cfb2435ad5a2fae8884e562bc0cfc6859fcbcf60ae91daa585b1614b765d6e"
+        );
+        let mut intermediate = before_handoff.clone();
         intermediate.parameters["properties"]["detach"] =
             baseline_bash(true).parameters["properties"]["detach"].clone();
         intermediate.description = intermediate.description.replace(
             "Only interactive roots should start long-lived services. Subagents must run work with a definite end.",
             "Use detach=true with block_until_ms only for services intended to run across turns. Never detach verification work.",
         );
-        for spec in [current.clone(), baseline_bash(true), intermediate] {
+        for spec in [
+            current.clone(),
+            baseline_bash(true),
+            intermediate,
+            before_handoff,
+        ] {
             for tamper in [false, true] {
                 let mut candidate = saved.clone();
                 candidate.tool_specs[bash] = spec.clone();
@@ -1264,9 +1274,75 @@ mod tests {
     }
 
     #[test]
+    fn bg_p1_direct_backend_mismatch_rejects_background_upgrade() {
+        let host = tools::ToolBridge::mvp();
+        let snapshot = host.snapshot();
+        let mut surface: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        surface.tool_specs = snapshot.definitions();
+        let i = surface
+            .tool_specs
+            .iter()
+            .position(|s| s.name == "bash")
+            .unwrap();
+        let mut posix = surface.tool_specs[i].clone();
+        posix.description = posix.description.replace(&host.background_policy().guidance(),
+            "Completion may wake an eligible idle session. Only interactive roots should start long-lived services. Subagents must run work with a definite end.")
+            .replace("Runs non-interactively via /bin/bash -c with stdin closed",
+                     "Runs non-interactively via POSIX /bin/sh with stdin closed (avoid bash-only syntax)");
+        posix.parameters["properties"]["command"]["description"] =
+            "The portable POSIX shell command to run (stdin is closed; use non-interactive flags such as -y or --no-pager and avoid bash-only syntax).".into();
+        assert_eq!(
+            declaration_digest(&posix),
+            "a1422b18aa68ad650583c25eddff98339378bbb43486b401d16801f2b69f4c3d"
+        );
+        surface.tool_specs[i] = posix.clone();
+        surface.capture_origins(&snapshot, Some(&surface.clone()));
+        surface.origins.as_mut().unwrap().bind("child", 3, "host");
+        assert!(surface.valid_origins("child"));
+        surface.migrate(&snapshot, true);
+        assert_eq!(surface.tool_specs[i], posix);
+        assert!(surface.verified_deferred_tasks(&snapshot).is_none());
+    }
+
+    #[test]
+    fn bg_p1_guidance_deferred_bash_compatibility() {
+        let child = tools::ToolBridge::mvp()
+            .with_background_policy(tools::BackgroundTaskPolicy {
+                service_handoff: false,
+                can_background_bash: true,
+                auto_wake: false,
+                finish_policy: tools::FinishPolicy::ChildBlock,
+            })
+            .snapshot();
+        let current = child.get("bash").unwrap().tool.definition();
+        assert!(tools::ToolSnapshot::current_bash_declaration(
+            &declaration_digest(&current)
+        ));
+        for prior in [
+            "74cfb2435ad5a2fae8884e562bc0cfc6859fcbcf60ae91daa585b1614b765d6e",
+            "062c3bc94d6ee2beccc8abcb50d267e2c2d999ea01656ab05cd9b465f72651df",
+            "4e777d0a6bb6f99608a52a71b84123431ec4d1fc0e8b04630d697de633864e88",
+        ] {
+            assert!(matches_prior_bash_digest(&current, prior));
+            let mut altered = current.clone();
+            altered.parameters["properties"]["handoff"] = serde_json::json!({"type":"boolean"});
+            assert!(!matches_prior_bash_digest(&altered, prior));
+        }
+        // A POSIX parent declaration cannot authenticate a native Bash tool.
+        assert!(!matches_prior_bash_digest(
+            &current,
+            "a1422b18aa68ad650583c25eddff98339378bbb43486b401d16801f2b69f4c3d"
+        ));
+    }
+
+    #[test]
     fn bg_p0_clock_prior_full_bash_declarations() {
         let child = tools::ToolBridge::mvp()
             .with_background_policy(tools::BackgroundTaskPolicy {
+                service_handoff: false,
                 can_background_bash: true,
                 auto_wake: false,
                 finish_policy: tools::FinishPolicy::ChildBlock,
@@ -1300,6 +1376,7 @@ mod tests {
     fn bg_contract_fork_origin_conditional_bash_requires_an_exact_declaration() {
         let child = tools::ToolBridge::mvp()
             .with_background_policy(tools::BackgroundTaskPolicy {
+                service_handoff: false,
                 can_background_bash: true,
                 auto_wake: false,
                 finish_policy: tools::FinishPolicy::ChildBlock,
@@ -1329,6 +1406,7 @@ mod tests {
 
         let quiet = tools::ToolBridge::mvp()
             .with_background_policy(tools::BackgroundTaskPolicy {
+                service_handoff: false,
                 can_background_bash: true,
                 auto_wake: false,
                 finish_policy: tools::FinishPolicy::InteractiveRoot,
@@ -1704,6 +1782,7 @@ mod tests {
             role: default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
+            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: PersistedChildConfig {

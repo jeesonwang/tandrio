@@ -210,6 +210,7 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             role: reload_spec.to_role(),
             effective_tool_scope,
             can_background_bash: saved.can_background_bash,
+            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec,

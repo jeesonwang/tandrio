@@ -655,6 +655,7 @@ impl ChildConfigResolver for ConfigurableResolver {
             role: saved.to_role(),
             effective_tool_scope: saved.effective_tool_scope.clone(),
             can_background_bash: saved.can_background_bash,
+            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: saved.clone(),
@@ -14427,18 +14428,23 @@ async fn child_recovery(path: StallPath) {
 
 #[tokio::test]
 async fn bg_p1_mixed_service_success() {
-    mixed_service(Some(0)).await;
+    mixed_service(Some(0), false).await;
 }
 #[tokio::test]
 async fn bg_p1_mixed_service_failure() {
-    mixed_service(Some(7)).await;
+    mixed_service(Some(7), false).await;
 }
 #[tokio::test]
 async fn bg_p1_mixed_service_hang() {
-    mixed_service(None).await;
+    mixed_service(None, false).await;
 }
 
-async fn mixed_service(exit: Option<i32>) {
+#[tokio::test]
+async fn bg_p1_mixed_service_revoked_before_submission() {
+    mixed_service(Some(0), true).await;
+}
+
+async fn mixed_service(exit: Option<i32>, revoke: bool) {
     use tools::TerminationReason;
     let (launch, started, run) = deferred_call();
     let (early, checking, finish) = deferred_call();
@@ -14469,12 +14475,21 @@ async fn mixed_service(exit: Option<i32>) {
         )]));
         child.push(diagnose);
     }
-    child.push(completed(expected));
+    let (retry_service, declined, submit) = deferred_call();
+    if revoke {
+        child.push(completed("I handed off the service"));
+        child.push(retry_service);
+    } else {
+        child.push(completed(expected));
+    }
     let f = HostFixture::new(
         vec![read, close, completed("shutdown verified")],
         vec![("default", vec![child])],
         Arc::new(AtomicPermission::allow_all()),
-        |w, _| w.with_background_task_auto_wake(false),
+        |w, _| {
+            w.with_background_task_auto_wake(false)
+                .with_service_handoff(true)
+        },
     )
     .await;
     f.root_handle.begin_idle_checkpoint_for_test(1);
@@ -14589,6 +14604,18 @@ with socket.create_connection(('127.0.0.1',int(Path('address').read_text())),tim
         .await
         .unwrap();
     assert_block_reminder(probe.captured_requests().last().unwrap(), &test, true);
+    assert!(probe.captured_requests()[0]
+        .items
+        .iter()
+        .any(|item| match item {
+            ConversationItem::SystemReminder(r) =>
+                r.content.contains("you may start a background service"),
+            ConversationItem::System(s) => s.content.contains("you may start a background service"),
+            _ => false,
+        }));
+    if revoke {
+        f.root_handle.revoke_retained_service(&id).unwrap();
+    }
     assert!(parent.record_snapshot(&id).is_none());
     assert!(tasks.record_snapshot(&test).unwrap().observed.is_none());
     ping();
@@ -14643,6 +14670,27 @@ with socket.create_connection(('127.0.0.1',int(Path('address').read_text())),tim
             stop,
             tool_call("stop", "kill_task", json!({"task_id":test})),
         );
+    }
+    if revoke {
+        timeout(Duration::from_secs(8), declined.notified())
+            .await
+            .unwrap();
+        assert!(probe.captured_requests().last().unwrap().items.iter().any(|item| matches!(item,
+            ConversationItem::SystemReminder(r) if r.content.contains("no active host authorization")
+                && r.content.contains(&id))));
+        assert!(tasks.record_snapshot(&test).unwrap().observed.is_some());
+        assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
+        assert!(parent.record_snapshot(&id).is_none());
+        ping();
+        f.root_handle
+            .authorize_retained_service(&worker.session_id, &id, true)
+            .unwrap();
+        submit
+            .send(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(expected, vec![]),
+            }])
+            .unwrap();
     }
     let result = worker_result(&f, expected).await;
     let record = tasks.record_snapshot(&test).unwrap();

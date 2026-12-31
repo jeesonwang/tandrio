@@ -545,6 +545,7 @@ pub struct AgentCapabilities {
     pub registered_tools: BTreeSet<String>,
     pub deferred_tools: BTreeSet<String>,
     pub auto_wake: bool,
+    pub service_handoff: bool,
     pub can_background_bash: bool,
     pub max_resident_subagents: usize,
     pub wait_bounds: WaitBounds,

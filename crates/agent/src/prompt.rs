@@ -95,6 +95,7 @@ fn default_prompt_tool_surface(profile: &PromptProfile) -> PromptToolSurface {
         background_policy: tools::BackgroundTaskPolicy {
             can_background_bash: true,
             auto_wake: profile.interaction_mode != InteractionMode::Headless,
+            service_handoff: false,
             finish_policy: if profile.interaction_mode == InteractionMode::Headless {
                 tools::FinishPolicy::HeadlessBlock
             } else {
@@ -200,7 +201,9 @@ fn render_tools_section(
                 );
             }
             if deferred_tools.contains("get_task_output") {
-                guidance.push_str(" Wait with get_task_output and inspect the exit status.");
+                guidance.push_str(
+                    " For ordinary tasks, wait with get_task_output and inspect the exit status.",
+                );
             }
         }
         bullets.push(guidance);
@@ -775,6 +778,7 @@ pub fn render_system_prompt_with_capabilities_and_agents_and_git_with_ranges(
         tools::BackgroundTaskPolicy {
             can_background_bash: caps.can_background_bash,
             auto_wake: caps.auto_wake,
+            service_handoff: caps.service_handoff,
             finish_policy: if caps.self_path != "/root" {
                 tools::FinishPolicy::ChildBlock
             } else if profile.interaction_mode == InteractionMode::Headless {

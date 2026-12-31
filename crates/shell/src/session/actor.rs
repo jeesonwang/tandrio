@@ -2162,7 +2162,11 @@ impl SessionActor {
                     && request.hard_stop.is_none()
                     && self.turn_ctx.finish_policy == tools::FinishPolicy::ChildBlock =>
             {
-                cut.reserve_services(&self.turn_ctx.bridge.tasks, final_text)
+                cut.reserve_services(
+                    &self.turn_ctx.bridge.tasks,
+                    final_text,
+                    self.turn_ctx.bridge.background_policy().service_handoff,
+                )
             }
             _ => None,
         };
@@ -6858,6 +6862,7 @@ impl SessionActor {
             role,
             effective_tool_scope,
             can_background_bash,
+            service_handoff: false,
             initial_items: None,
             fork_surface: self.turn_ctx.inherited_fork_surface.as_deref().cloned(),
             reload_spec,

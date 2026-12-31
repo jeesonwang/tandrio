@@ -456,6 +456,7 @@ pub fn build_child_capabilities(
         registered_tools,
         deferred_tools,
         auto_wake: bridge.background_policy().auto_wake,
+        service_handoff: bridge.background_policy().service_handoff,
         can_background_bash,
         max_resident_subagents,
         wait_bounds: config.reload_spec.wait_bounds,
@@ -607,6 +608,7 @@ pub(crate) fn build_child_config_for_spawn_with_source(
         role,
         effective_tool_scope,
         can_background_bash,
+        service_handoff: parent_config.service_handoff,
         initial_items: None,
         fork_surface,
         reload_spec,
@@ -809,7 +811,7 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
     let policy = config.background_policy();
     let mut summary = format!(
         "{base}. Host background policy v1. Parent task IDs cannot be reused here. \
-         Inherited instructions and tool results describe the parent. {}",
+         Inherited instructions and tool results describe the parent. This child policy overrides inherited background and service instructions. {}",
         policy.guidance()
     );
     if policy.can_background_bash {
@@ -822,7 +824,7 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
             summary.push_str(" For deferred tools use tool_search then tool_call.");
         }
     }
-    summary.push_str(" Your direct parent has read-only access by qualified ID. You must diagnose, stop and verify your own tasks.");
+    summary.push_str(" Your direct parent has read-only access by qualified ID. Diagnose and verify your own tasks.");
     Some(summary)
 }
 
@@ -901,7 +903,17 @@ pub(crate) fn verified_boundary(
                 return Ok((raw.clone(), projected));
             }
         }
-        return Ok((raw.clone(), raw.clone()));
+        // Compaction can remove the original followup. Keep the authenticated
+        // task preview intact and project only the host restrictions, never
+        // restore a saved host's capability from the archived reminder.
+        let marker = "\n         - Execution restrictions: ";
+        let template = render("", contract.as_deref());
+        let (_, suffix) = template.rsplit_once(marker).ok_or_else(invalid)?;
+        let (prefix, _) = raw
+            .rsplit_once("\n\nNote: Inherited tool calls")
+            .ok_or_else(invalid)?;
+        let prefix = prefix.rsplit_once(marker).map_or(prefix, |(head, _)| head);
+        return Ok((raw.clone(), format!("{prefix}{marker}{suffix}")));
     }
     let (index, msg) = first.ok_or_else(invalid)?;
     if index != row + 1
@@ -2457,6 +2469,7 @@ mod tests {
             role: crate::subagents::config::default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
+            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
@@ -2568,6 +2581,7 @@ mod tests {
             role: crate::subagents::config::default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
+            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
@@ -3040,6 +3054,7 @@ mod tests {
             role: crate::subagents::config::default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
+            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
@@ -3235,6 +3250,7 @@ mod tests {
             role: crate::subagents::config::default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
+            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
@@ -3329,6 +3345,7 @@ mod tests {
             role: crate::subagents::config::default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
+            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
@@ -3526,6 +3543,7 @@ mod tests {
             role: crate::subagents::config::default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
+            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {

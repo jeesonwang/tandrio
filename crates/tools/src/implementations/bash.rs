@@ -129,6 +129,7 @@ pub struct BashTool {
     pub can_background_bash: bool,
     pub auto_wake: bool,
     pub finish_policy: crate::FinishPolicy,
+    pub service_handoff: bool,
     pub defaults_seeded: AtomicBool,
 }
 
@@ -148,6 +149,7 @@ impl BashTool {
             can_background_bash: true,
             auto_wake: true,
             finish_policy: crate::FinishPolicy::InteractiveRoot,
+            service_handoff: false,
             defaults_seeded: AtomicBool::new(false),
         }
     }
@@ -193,6 +195,7 @@ impl BashTool {
             can_background_bash: self.can_background_bash,
             auto_wake: self.auto_wake,
             finish_policy: self.finish_policy,
+            service_handoff: self.service_handoff,
         }
     }
 
@@ -891,10 +894,10 @@ fn background_prompt(
     deferred: bool,
     summary: String,
 ) -> ToolRunResult {
-    let guidance = if !policy.finish_policy.blocks() {
-        "Check terminal status before claiming success."
-    } else {
-        "Before reporting in this turn, wait with get_task_output and check terminal status and exit code."
+    let guidance = match policy.finish_policy {
+        crate::FinishPolicy::InteractiveRoot => "Check terminal status before claiming success.",
+        crate::FinishPolicy::ChildBlock if policy.service_handoff => "For ordinary tasks, wait with get_task_output and check terminal status and exit code. This launch does not grant retention. For a host-authorized service, check readiness, verify the tests, then report its ID and leave it running for handoff. You own it until host commit.",
+        crate::FinishPolicy::HeadlessBlock | crate::FinishPolicy::ChildBlock => "Before reporting in this turn, wait with get_task_output and check terminal status and exit code.",
     };
     let example = format!(
             "Use get_task_output for {id} with a positive timeout suited to expected duration or timeout:0 for a snapshot. \
@@ -3374,6 +3377,47 @@ mod tests {
                 block_until_ms: block,
             };
             assert_eq!(args.guaranteed_foreground(true), foreground);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p1_guidance_background_receipt() {
+        let tasks = TaskRegistry::new();
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "service".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        for (finish_policy, service_handoff) in [
+            (crate::FinishPolicy::ChildBlock, true),
+            (crate::FinishPolicy::ChildBlock, false),
+            (crate::FinishPolicy::HeadlessBlock, true),
+            (crate::FinishPolicy::HeadlessBlock, false),
+        ] {
+            let result = background_prompt(
+                &tasks,
+                "READY",
+                &id,
+                None,
+                crate::BackgroundTaskPolicy {
+                    can_background_bash: true,
+                    auto_wake: false,
+                    finish_policy,
+                    service_handoff,
+                },
+                false,
+                String::new(),
+            );
+            assert!(result.prompt_text.contains("terminal status and exit code"));
+            assert!(result.prompt_text.contains("only task_id"));
+            assert!(result.prompt_text.contains("detached: false"));
+            assert_eq!(
+                result.prompt_text.contains("host-authorized service"),
+                service_handoff && finish_policy == crate::FinishPolicy::ChildBlock
+            );
+            assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
         }
     }
 

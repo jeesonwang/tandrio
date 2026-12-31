@@ -2129,6 +2129,7 @@ fn prompt_v1_render_matrix() {
             role_instructions: "Lead subagents.".to_string(),
             role_output: Some(reviewer_schema),
             auto_wake: false,
+            service_handoff: false,
             registered_tools: BTreeSet::from([
                 "read_file".to_string(),
                 "bash".to_string(),
@@ -2388,7 +2389,38 @@ fn bg_contract_prompt_surface() {
         .description
         .contains("may wake an eligible idle session"));
     assert!(!bash.description.contains("detach"));
-    assert!(bash.description.contains("Only interactive roots"));
+    assert!(!bash.description.contains("Only interactive roots"));
+    assert!(bash.description.contains("Service handoff is unavailable"));
+    assert!(!bash
+        .description
+        .contains("a subagent may start the service"));
+    let host = ToolBridge::mvp();
+    let enabled = ToolBridge::mvp().with_background_policy(tools::BackgroundTaskPolicy {
+        service_handoff: true,
+        ..host.background_policy()
+    });
+    let spec = enabled.snapshot().get("bash").unwrap().tool.definition();
+    assert!(spec
+        .description
+        .contains("a subagent may start the service"));
+    assert!(spec
+        .description
+        .contains("Only the host can authorize a registered service"));
+    assert!(spec.description.contains("Host commit transfers ownership"));
+    assert!(spec
+        .description
+        .contains("active host authorization and a fresh request"));
+    let kill = enabled
+        .snapshot()
+        .get("kill_task")
+        .unwrap()
+        .tool
+        .definition();
+    assert!(kill.description.contains("healthy transferred service"));
+    assert!(kill.description.contains("stop only a confirmed hang"));
+    assert_eq!(kill.parameters["properties"].as_object().unwrap().len(), 1);
+    assert!(kill.parameters["properties"].get("task_id").is_some());
+    assert!(bash.parameters["properties"].get("handoff").is_none());
     assert!(bash.description.contains("30000"));
     let fg = ToolBridge::mvp().with_can_background_bash(false);
     let spec = fg

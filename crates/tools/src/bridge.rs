@@ -182,6 +182,8 @@ pub struct BackgroundTaskPolicy {
     pub can_background_bash: bool,
     pub auto_wake: bool,
     pub finish_policy: FinishPolicy,
+    /// Host integration is present. This never grants permission for a task.
+    pub service_handoff: bool,
 }
 
 impl BackgroundTaskPolicy {
@@ -198,12 +200,22 @@ impl BackgroundTaskPolicy {
         if !self.can_background_bash {
             return format!("{wake} Shell commands are foreground only where permitted.");
         }
-        let check = if !self.finish_policy.blocks() {
-            ""
-        } else {
-            " Before reporting in this turn, wait for ordinary tasks and check terminal status and exit code. Unresolved tasks block normal completion."
+        let local = match self.finish_policy {
+            FinishPolicy::InteractiveRoot => "Check terminal status before claiming success. Start long-lived services here by default.",
+            FinishPolicy::HeadlessBlock => "Wait for all local tasks and check terminal status and exit code. Unresolved tasks block normal completion. This root cannot hand off its own tasks.",
+            FinishPolicy::ChildBlock if self.service_handoff => "Wait for ordinary tasks, including failed tests, and check terminal status and exit code. Unresolved tasks block normal completion except for services the host accepts at final submission.",
+            FinishPolicy::ChildBlock => "Run only work with a definite end. Wait for all tasks and check terminal status and exit code. Unresolved tasks block normal completion.",
         };
-        format!("{wake}{check} Only interactive roots should start long-lived services. Subagents must run work with a definite end.")
+        if !self.service_handoff {
+            return format!(
+                "{wake} {local} Service handoff is unavailable. Do not delegate service retention."
+            );
+        }
+        let role = match self.finish_policy {
+            FinishPolicy::ChildBlock => "For an explicit retention request you may start a background service. Check readiness, verify ordinary tasks first, then report the service ID and leave it running for handoff. You remain responsible until the host commits.",
+            _ => "For an explicit retention request a subagent may start the service and report its ID after verifying tests. Wait for the host receipt before managing it.",
+        };
+        format!("{wake} {local} {role} Only the host can authorize a registered service. A user request or task ID alone grants nothing. Host commit transfers ownership to the direct parent. The receipt only confirms it. The new owner queries and verifies by bare ID. Normal shutdown requires active host authorization and a fresh request after transfer. Never reuse an old stall alert.")
     }
 }
 
@@ -248,6 +260,7 @@ impl ToolBridge {
                 can_background_bash: true,
                 auto_wake: true,
                 finish_policy: FinishPolicy::InteractiveRoot,
+                service_handoff: false,
             },
         }
     }
@@ -389,6 +402,7 @@ impl ToolBridge {
                         can_background_bash: enabled,
                         auto_wake: policy.auto_wake,
                         finish_policy: policy.finish_policy,
+                        service_handoff: policy.service_handoff,
                         defaults_seeded: AtomicBool::new(false),
                     })),
                     origin: ToolOrigin::Builtin,
@@ -621,6 +635,7 @@ impl ToolBridge {
             can_background_bash: true,
             auto_wake: true,
             finish_policy: FinishPolicy::InteractiveRoot,
+            service_handoff: false,
             defaults_seeded: AtomicBool::new(false),
         });
         b.register(crate::implementations::task_output::TaskOutputTool {

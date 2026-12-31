@@ -121,6 +121,7 @@ impl TaskCheckSnapshot {
         &mut self,
         registry: &tools::TaskRegistry,
         final_text: &str,
+        advertised: bool,
     ) -> Option<Arc<tools::TransferReservation>> {
         use crate::subagents::task_policy::{finish_action, FinishAction, FinishFacts, Purpose};
         if self.actions.is_empty()
@@ -131,7 +132,17 @@ impl TaskCheckSnapshot {
         {
             return None;
         }
-        let (directory, from) = registry.service_context(final_text)?;
+        // The advertised capability only controls diagnostics. It cannot
+        // authorize a service or bypass any of the submission checks.
+        let Some((directory, from)) = registry.service_context(final_text) else {
+            if advertised {
+                self.report.handoff_error = Some(
+                    "No eligible direct parent or valid final report. Ownership remains here."
+                        .into(),
+                );
+            }
+            return None;
+        };
         let ids: Vec<_> = self.actions.keys().cloned().collect();
         let mut target = None;
         for id in &ids {
@@ -140,6 +151,11 @@ impl TaskCheckSnapshot {
                 return None;
             }
             let receiver = directory.receiver(id, &from);
+            if receiver.is_none() && advertised {
+                self.report.handoff_error = Some(format!(
+                    "{id} has no active host authorization (missing or revoked). It remains yours. Verify ordinary tasks. For requested retention report the issue to the host, never infer a hang."
+                ));
+            }
             let purpose = if receiver.is_some() {
                 Purpose::RetainedService
             } else {
@@ -764,6 +780,21 @@ mod tests {
         CheckCause::Finish {
             sample: seq,
             final_text: Some(text),
+        }
+    }
+
+    #[test]
+    fn bg_p1_missing_receiver_explains_block_only_when_advertised() {
+        let registry = tools::TaskRegistry::new();
+        for advertised in [false, true] {
+            let mut cut = snapshot(&[task("service", TaskPhase::Running, false)]);
+            assert!(cut
+                .reserve_services(&registry, "retained", advertised)
+                .is_none());
+            assert_eq!(cut.report.handoff_error.is_some(), advertised);
+            assert!(cut.report.handoffs.is_empty());
+            assert_eq!(cut.report.unresolved.len(), 1);
+            assert_eq!(cut.actions["service"], TaskAction::Wait(TaskPhase::Running));
         }
     }
 

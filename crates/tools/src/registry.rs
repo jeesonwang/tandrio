@@ -246,7 +246,8 @@ fn bash_digest(spec: &ToolSpec) -> String {
 
 // Canonical full-declaration digests. Keep backend families separate so a
 // deferred catalog cannot authorize a different shell. Within each family,
-// the current entries cover the waking root, child and quiet root.
+// each set covers waking/quiet interactive roots, headless root and child,
+// first without an embedded handoff workflow, then with it.
 struct BashDeclarations {
     prior: &'static [&'static str],
     current: &'static [&'static str],
@@ -273,11 +274,24 @@ const BASH_DECLARATIONS: &[BashDeclarations] = &[
             "a68a36c3f5523a39060f20e43190d57c1c9e52d2a3c917304a97495238f73fab",
             "3c6e4b40f87282e35946edb9a4601b8c5ccad510d98a9bb2849b8bf9912a31b7",
             "7bf33d40ad68da3d04a79fc98c6dece186f6274e42e7dd3de1892fc8c35e6574",
-        ],
-        current: &[
+            // Last declarations before host-authorized service handoff
             "74cfb2435ad5a2fae8884e562bc0cfc6859fcbcf60ae91daa585b1614b765d6e",
             "062c3bc94d6ee2beccc8abcb50d267e2c2d999ea01656ab05cd9b465f72651df",
             "4e777d0a6bb6f99608a52a71b84123431ec4d1fc0e8b04630d697de633864e88",
+            // Guidance before explicit host opt-in
+            "a28edf4f3c07856ea047be3510a2e20daef5755ea5dcea27bc3d0a6569d36523",
+            "0deca765a725f5ecf718bf99c1587940c3f63e941fdde15aa0824f4ae12ff9a8",
+            "604f71c517ed9f5c8d81c46174c88ee3d0823566bf813418ce2ccc8b8aecf01c",
+        ],
+        current: &[
+            "db531f948497d9db7d253c73de1657fbab337120a7eb31551ffff94203afe627",
+            "d8c5b9b7d1bc19e61f050aa0034b46a4a23e856cd9c6698dd5958941e17e7c45",
+            "6d68f16bf434c76b464f293f6faca39e234d8a1974ce9f97f6131e8b2b7b2b99",
+            "9fadb4aac0eec2bfe73f86a022986c6bedbac6d2b52ea50807ddefe344a906fa",
+            "91f989644d05667d08fd0ad330a938f9b8868a07632661fb07f0b919d9765380",
+            "5a2ca0aba2c1ad17cf6e0d1bf2900765500b8a20b9ebcf9f91d84b6961cc5dcd",
+            "22def0b7a94833e19a2093608d811c2b04c170f6ece0d885200dcfcf87020395",
+            "2b81e578f3b1ffc85b3e9b1868ce03b29ce55cd817d0884bb5812b911027973d",
         ],
     },
     // POSIX /bin/sh
@@ -294,11 +308,24 @@ const BASH_DECLARATIONS: &[BashDeclarations] = &[
             "c2ceec4b5d368590293c0fb15e14773e19093c0b6c52164730d5c40a32973001",
             "0ef7f59b45a47cae882b1c662098d9edd6e9ca25ffbaf454129cf9e8ae52f2bf",
             "ad189af50aca78e09c4de2767f36c0b274d992122bcf8bc1dd017eaf52051dfe",
-        ],
-        current: &[
+            // Last declarations before host-authorized service handoff
             "a1422b18aa68ad650583c25eddff98339378bbb43486b401d16801f2b69f4c3d",
             "f161d67b5ac3782a5d68b03b18c001a7d0bd0588b8f03c5801066d72b1c9723d",
             "c10e902500e9c1b5cb221889b711274e5c1ef8a3d28019103caf28917bf71888",
+            // Guidance before explicit host opt-in
+            "729b056e190a5ebf1ab782e74546bf1c0fc53c4aba2e126b20206d156ea4837a",
+            "3a937cb81b5fa5c6e0b4dbed5734117e88c3987a50ee93c226e417f5ecc517fa",
+            "b8066984fa5ae964f149ccb06a5f7b72490f64cde81061925cf6cd820659d16d",
+        ],
+        current: &[
+            "17ebbf84996bc6e0d6e123f3bf3bb09557edfb2736b9360fd103c3ed486b9733",
+            "67c7f8cf31aef8c07cd4e0b5e07c19709ee12060d7032acf766931ba7b220341",
+            "c822fbec41c6f0f16e5acd3ec004ac184905e8646c3d83224326ba6909f87b14",
+            "10b22858d0b276ff6e52895194593ad45c8c6243ca2fa03e0ad94c91f44a9f35",
+            "ccf8ab30477b2364031a96981c2b71445884d31b2c6f8596e1b36cdee52a61e2",
+            "f6d0db7ecc79573c05216e6529934758f1c20845e5d4ebbff6a7852058391824",
+            "5e8a3ce6b6bf3b9943e1699c5c205ee4b11be32d4ddc5e5c6b25313a30e6ba0c",
+            "ccf5e51494773718e8f624dcc5a8bbc849f4be3e928f21d0ea5d747cccbc7816",
         ],
     },
     // Unspecified host shell
@@ -315,21 +342,35 @@ const BASH_DECLARATIONS: &[BashDeclarations] = &[
             "2d2e9cd5447a4238b932cf36074de26509416c8f6d0c58a85247c348c56a8009",
             "deb9226b87bbe79381b49f96c2859abaf0fff67b9938690352a900feb87ad1cb",
             "e494f18f74c7de5280dc1b737805e5a1696f231085b4bd40be720f8303e5d35c",
-        ],
-        current: &[
+            // Last declarations before host-authorized service handoff
             "547f18fcdd0fada690ae89686fdcdfc6a4e73e4d825cd8e26ea6f45c716f6bb9",
             "47d0d95af99433d2efb4435235c1152182995d6c5c10317925237da33cfe444d",
             "909d748d78bcff8585eb01debc2c273855e61c784cf680edc33ee3f11d39281d",
+            // Guidance before explicit host opt-in
+            "80fcbcb380fc5febfd3e90de28444680c74a388a0e3ddf276ac2f21bbc10ade9",
+            "a96ccab71d0e44f78adb59e5c431e7027db27f90160eb55b9da55e07397f46c4",
+            "c4ba2e746038a2ce0705a546eecc1ff0411adea9677474d11f9935d6acc31b29",
+        ],
+        current: &[
+            "0e49418e376d34b8c09afed6e8a389702d3f1439e8237c0ea5214e37031df321",
+            "990d57e88ae0bc2e0fd98a4d36f56927c6a1b7fb50337e5a24bfe4536942c968",
+            "3b44ddc3222913dc5cffe0490a628874641877ff6dd66dbcd2ae5c8f152b52df",
+            "8551c98ac0482bf5745bc23d09d502124d0d2a9011448e1859d6590e09098273",
+            "ddcda8f2193e19b8caba0912ad3d9d0aa55e3b4e7f871ce8cf54957ee1e7c803",
+            "ff1e9d2dd06a9782451e28cd0740c9b6f1e3faf11ba781058e82d9b3b729857a",
+            "f96976c21eb187a9c1096a6d5dabe0bb7c874425ed615c1dba448d5e68d95e0d",
+            "ee8ecc9b9338adce1d969af6b123734f5fade373947b0bc5d5baac13bd4a89c8",
         ],
     },
 ];
 
 impl ToolSnapshot {
-    /// A prior host declaration can only be upgraded within its backend family.
+    /// Accept only exact host declarations from the same backend family.
     pub fn compatible_bash_declarations(prior: &str, current: &str) -> bool {
-        BASH_DECLARATIONS
-            .iter()
-            .any(|family| family.prior.contains(&prior) && family.current.contains(&current))
+        BASH_DECLARATIONS.iter().any(|family| {
+            (family.prior.contains(&prior) || family.current.contains(&prior))
+                && family.current.contains(&current)
+        })
     }
 
     /// Recognize an exact current declaration in an origin-less saved fork.
@@ -341,6 +382,8 @@ impl ToolSnapshot {
 
     /// Caller checks provenance. Never widen the child's execution scope.
     pub fn migrate_verified_bash(&self, spec: &mut ToolSpec) {
+        // Full-history forks preserve current parent declarations byte-for-byte.
+        // The child's live bridge and boundary enforce its effective scope.
         if !matches_legacy_bash(spec) {
             return;
         }
@@ -352,10 +395,11 @@ impl ToolSnapshot {
             return;
         };
         let current = entry.tool.definition();
+        // A restricted host may narrow a verified legacy declaration to foreground.
         if current.parameters["properties"]
             .get("block_until_ms")
             .is_none()
-            || Self::current_bash_declaration(&bash_digest(&current))
+            || Self::compatible_bash_declarations(&bash_digest(spec), &bash_digest(&current))
         {
             *spec = current;
         }

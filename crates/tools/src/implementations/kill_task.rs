@@ -33,7 +33,7 @@ impl Tool for KillTaskTool {
     }
 
     fn description(&self) -> &'static str {
-        "Stop your own background command by task_id. After a stall, inspect output and relevant code first. Stop only a confirmed hang, then verify terminal status and cleanup."
+        "Use only task_id. Closing a healthy transferred service requires current ownership, active host authorization and a fresh request after transfer. For a stall, inspect output and code and stop only a confirmed hang. Never reuse stale alerts. Verify terminal status and cleanup as owner."
     }
 
     fn should_defer(&self) -> bool {
@@ -107,6 +107,8 @@ impl Tool for KillTaskTool {
                     .is_some_and(|e| e.progress_version != progress.progress_version)
                 {
                     "任务在告警后已恢复进展，未发送停止信号"
+                } else if registry.received_service(id) && !view.contains_key(id) {
+                    "Check active service authorization and use a fresh request after handoff. No signal sent."
                 } else {
                     "Cannot confirm an active stall from the original request. No signal sent."
                 };

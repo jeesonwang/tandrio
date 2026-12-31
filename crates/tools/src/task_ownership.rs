@@ -1079,6 +1079,50 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn bg_p1_service_revocation_preserves_owner_but_denies_both_samples() {
+        let (child, parent) = pair();
+        let (directory, from, to) = tree(&child, &parent);
+        let id = service(&child, 0);
+        let signals = count_stops(&child, &id);
+        directory
+            .authorize_service(&id, &from, &to, true, true)
+            .unwrap();
+        let reservation = directory
+            .reserve_transfer(std::slice::from_ref(&id), &from, &to)
+            .unwrap();
+        directory.revoke_service(&id);
+        assert!(reservation
+            .commit_at(&child, child.versioned_records().0, || true)
+            .is_err());
+        assert!(child.record_snapshot(&id).is_some());
+        assert!(parent.record_snapshot(&id).is_none());
+        directory
+            .authorize_service(&id, &from, &to, true, true)
+            .unwrap();
+        directory
+            .reserve_transfer(std::slice::from_ref(&id), &from, &to)
+            .unwrap()
+            .commit_at(&child, child.versioned_records().0, || true)
+            .unwrap();
+        let before = sample(&parent, "before-revoke");
+        directory.revoke_service(&id);
+        for ctx in [before, sample(&parent, "after-revoke")] {
+            let denied = request(&parent, &ctx, &id).await;
+            assert!(!denied.ok);
+            assert!(
+                denied.prompt_text.contains("service authorization"),
+                "{}",
+                denied.prompt_text
+            );
+        }
+        assert!(!request(&child, &sample(&child, "old-owner"), &id).await.ok);
+        assert_eq!(signals.load(Ordering::Acquire), 0);
+        let task = parent.record_snapshot(&id).unwrap();
+        assert_eq!(task.owner_session_id.as_ref(), Some(&to.session_id));
+        assert!(task.observed.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn bg_p1_stop_handoff() {
         let (child, parent) = pair();
         let (directory, from, to) = tree(&child, &parent);

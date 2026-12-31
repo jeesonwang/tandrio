@@ -314,6 +314,7 @@ pub struct ChildSessionFactory {
     aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
     host_interaction_mode: agent::InteractionMode,
     host_tool_scope: tools::ToolScope,
+    service_handoff: bool,
     workspace_trust_source: Option<Arc<dyn crate::WorkspaceTrustSource>>,
 }
 
@@ -342,6 +343,7 @@ impl ChildSessionFactory {
             aux_llm_client: None,
             host_interaction_mode: agent::InteractionMode::Interactive,
             host_tool_scope: tools::ToolScope::All,
+            service_handoff: false,
             workspace_trust_source: None,
         }
     }
@@ -441,7 +443,13 @@ impl ChildSessionFactory {
         self
     }
 
+    pub(crate) fn with_service_handoff(mut self, enabled: bool) -> Self {
+        self.service_handoff = enabled;
+        self
+    }
+
     pub(crate) fn enforce_host_constraints(&self, config: &mut ChildSessionConfig) {
+        config.service_handoff = self.service_handoff;
         config.prompt_profile.interaction_mode = self.host_interaction_mode;
         config.effective_tool_scope = config
             .effective_tool_scope
@@ -1619,6 +1627,7 @@ mod tests {
             role,
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
+            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec,
@@ -1658,14 +1667,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bg_p1_guidance_fork_and_restricted_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = parent_config(dir.path(), test_route("model", 256000));
+        let summary = build_fork_restrictions_summary(&config).unwrap();
+        assert!(summary.contains("Service handoff is unavailable"));
+        assert!(!summary.contains("a subagent may start the service"));
+        config.service_handoff = true;
+        let summary = build_fork_restrictions_summary(&config).unwrap();
+        assert!(summary.contains("Only the host can authorize a registered service"));
+        assert!(summary.contains("Host commit transfers ownership"));
+        assert!(summary.contains("The receipt only confirms it"));
+        assert!(summary.contains("fresh request after transfer"));
+        assert!(summary.contains("you may start a background service"));
+        assert!(summary.contains("overrides inherited background and service instructions"));
+        assert!(summary.contains("read-only access by qualified ID"));
+        assert!(summary.contains("only task_id"));
+        assert!(summary.contains("check terminal status and exit code"));
+        assert!(!summary.contains("Only interactive roots"));
+        assert!(!summary.contains("You must diagnose, stop and verify your own tasks."));
+        config.reload_spec.can_background_bash = false;
+        let restricted = build_fork_restrictions_summary(&config).unwrap();
+        assert!(restricted.contains("foreground only"));
+        assert!(!restricted.contains("you may start a background service"));
+    }
+
+    #[tokio::test]
+    async fn bg_p1_frozen_policy_after_compaction_uses_live_host() {
+        use super::super::fork::{stable_prefix_len, verified_boundary};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = parent_config(dir.path(), test_route("model", 256000));
+        let mut surface: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        let snapshot = tools::ToolBridge::mvp().snapshot();
+        surface.tool_specs = snapshot.definitions();
+        surface.capture_origins(&snapshot, None);
+        let previous = "Only interactive roots should start long-lived services. Subagents must run work with a definite end.";
+        surface.effective_system_prompt = previous.into();
+        let original = agent::render_fork_boundary_message_with_restrictions(
+            "/root/child",
+            "child",
+            &config.role.name,
+            "keep service",
+            Some(previous),
+        );
+        let mut history = vec![
+            ConversationItem::system(previous),
+            ConversationItem::user("context"),
+        ];
+        surface
+            .origins
+            .as_mut()
+            .unwrap()
+            .bind("child", stable_prefix_len(&history), &original);
+        history.push(ConversationItem::system_reminder(original.clone()));
+        config.fork_surface = Some(surface);
+        for enabled in [true, false] {
+            config.service_handoff = enabled;
+            let (raw, projected) =
+                verified_boundary(&config, "/root/child", "child", &history).unwrap();
+            assert_eq!(raw, original);
+            assert!(projected.contains("keep service"));
+            assert!(projected.contains("overrides inherited background and service instructions"));
+            assert!(!projected.contains(previous));
+            assert_eq!(
+                projected.contains("you may start a background service"),
+                enabled
+            );
+            assert_eq!(
+                projected.contains("Service handoff is unavailable"),
+                !enabled
+            );
+            assert_eq!(
+                config
+                    .fork_surface
+                    .as_ref()
+                    .unwrap()
+                    .effective_system_prompt,
+                previous
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn bg_p0_tool_contract_full_fork() {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
         };
-        struct Counter(AtomicUsize);
+        struct Counter(AtomicUsize, tools::BackendShell);
         #[async_trait::async_trait]
         impl tools::CommandBackend for Counter {
+            fn shell_capability(&self) -> tools::BackendShell {
+                self.1.clone()
+            }
+
             async fn spawn(
                 &self,
                 _: tools::CommandSpec,
@@ -1675,7 +1773,6 @@ mod tests {
                 Err(tools::BackendError::io("unexpected spawn"))
             }
         }
-        let backend = Arc::new(Counter(AtomicUsize::new(0)));
 
         let dir = tempfile::tempdir().unwrap();
         let mut config = parent_config(dir.path(), test_route("model", 256000));
@@ -1691,24 +1788,38 @@ mod tests {
             }
         }
         config.fork_surface = Some(surface.clone());
-        let (_, bridge) = super::super::fork::build_child_tool_bridge_and_prompt_with(
-            &config,
-            FileOpLock::new(),
-            "/root/a",
-            &RoleCatalog::builtin(),
-            None,
-            false,
-            Some(super::super::fork::ChildBridgeOverrides {
-                commands: Some(backend.clone()),
-                files: None,
-                native_shell_files: None,
-                remote_workspace: false,
-                agents_text: None,
-                agents_ranges: None,
-                agent_paths: None,
-                interaction: None,
-            }),
-        );
+        let build = |backend: Arc<Counter>| {
+            super::super::fork::build_child_tool_bridge_and_prompt_with(
+                &config,
+                FileOpLock::new(),
+                "/root/a",
+                &RoleCatalog::builtin(),
+                None,
+                false,
+                Some(super::super::fork::ChildBridgeOverrides {
+                    commands: Some(backend),
+                    files: None,
+                    native_shell_files: None,
+                    remote_workspace: false,
+                    agents_text: None,
+                    agents_ranges: None,
+                    agent_paths: None,
+                    interaction: None,
+                }),
+            )
+        };
+        // This saved declaration is for native Bash. An unspecified shell
+        // must not inherit its background capability.
+        let unknown = Arc::new(Counter(AtomicUsize::new(0), tools::BackendShell::Unknown));
+        assert!(!build(unknown.clone()).1.can_background_bash());
+        assert_eq!(unknown.0.load(Ordering::SeqCst), 0);
+        let backend = Arc::new(Counter(
+            AtomicUsize::new(0),
+            tools::BackendShell::Bash {
+                program: "/bin/bash".into(),
+            },
+        ));
+        let (_, bridge) = build(backend.clone());
         assert!(bridge.can_background_bash());
         for value in [true, false] {
             let ctx = tools::ToolContext::new(

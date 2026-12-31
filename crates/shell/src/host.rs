@@ -187,6 +187,7 @@ pub struct WorkspaceWiring {
     pub tool_scope: ToolScope,
     pub tools_config: tools::ToolsConfig,
     pub can_background_bash: bool,
+    service_handoff: bool,
     file_op_lock: Option<FileOpLock>,
     workspace: Option<WorkspaceIdentity>,
     authorized_workspace: Option<WorkspaceIdentity>,
@@ -204,6 +205,7 @@ impl Default for WorkspaceWiring {
             tool_scope: ToolScope::All,
             tools_config: tools::ToolsConfig::default(),
             can_background_bash: true,
+            service_handoff: false,
             file_op_lock: None,
             workspace: None,
             authorized_workspace: None,
@@ -538,6 +540,13 @@ impl SessionWiring {
 
     pub fn with_tool_scope(mut self, scope: ToolScope) -> Self {
         self.workspace_config.tool_scope = scope;
+        self
+    }
+
+    /// Advertise the embedding's retention workflow. The host must still approve
+    /// each registered service via SessionHandle::authorize_retained_service.
+    pub fn with_service_handoff(mut self, enabled: bool) -> Self {
+        self.workspace_config.service_handoff = enabled;
         self
     }
 
@@ -925,6 +934,7 @@ fn build_prompt_and_bridge(
     }
     .with_background_policy(tools::BackgroundTaskPolicy {
         can_background_bash: effective_can_bg,
+        service_handoff: wiring.workspace_config.service_handoff,
         auto_wake: profile.interaction_mode != agent::InteractionMode::Headless
             && wiring.runtime.background_task_auto_wake,
         finish_policy: if profile.interaction_mode == agent::InteractionMode::Headless {
@@ -1023,6 +1033,7 @@ fn build_prompt_and_bridge(
         role_instructions: String::new(),
         can_background_bash: effective_can_bg && registered_tools.contains("bash"),
         auto_wake: bridge.background_policy().auto_wake,
+        service_handoff: bridge.background_policy().service_handoff,
         max_resident_subagents: wiring.subagents.max_resident_subagents,
         wait_bounds: wiring.subagents.wait_bounds,
         available_roles,
@@ -3008,6 +3019,7 @@ fn build_child_factory_from_wiring(
     let mut factory = ChildSessionFactory::new(handle.permission(), sessions_dir)
         .with_host_interaction_mode(wiring.prompt.interaction_mode)
         .with_host_tool_scope(host_tool_scope)
+        .with_service_handoff(wiring.workspace_config.service_handoff)
         .with_changes_if_absent(handle.changes_ledger())
         .with_task_log_limits(
             wiring.runtime.task_log_limit_bytes,
@@ -4682,6 +4694,7 @@ mod tests {
                 role,
                 effective_tool_scope: ToolScope::All,
                 can_background_bash: true,
+                service_handoff: false,
                 initial_items: None,
                 fork_surface: None,
                 reload_spec,

@@ -9026,6 +9026,7 @@ async fn bounded_gateway_bash_announce_release_overtake() {
                 can_background_bash: true,
                 auto_wake: true,
                 finish_policy: tools::FinishPolicy::InteractiveRoot,
+                service_handoff: false,
                 defaults_seeded: std::sync::atomic::AtomicBool::new(false),
             };
             let ctx = tools::ToolContext::new(dir, tokio_util::sync::CancellationToken::new())
