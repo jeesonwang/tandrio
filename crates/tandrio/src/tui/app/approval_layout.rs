@@ -74,6 +74,25 @@ impl ApprovalLayout {
         self.measured
     }
 
+    /// Mouse-down freezes the old rows before selecting the clicked option.
+    /// Refresh only equal-width radio marks, then verify the entire copy map.
+    pub(super) fn sync_selection_lines(&self, frozen: &mut [Option<SelectableLine>]) -> bool {
+        let footer = self.layout.footer;
+        for y in footer.y..footer.bottom() {
+            let i = usize::from(y - self.layout.outer.y);
+            let (Some(Some(old)), Some(Some(new))) = (frozen.get_mut(i), self.selectable.get(i))
+            else {
+                continue;
+            };
+            for (from, to) in [("(○) ", "(●) "), ("(●) ", "(○) ")] {
+                if old.text.starts_with(from) && new.text.starts_with(to) {
+                    old.text.replace_range(..from.len(), to);
+                }
+            }
+        }
+        frozen == self.selectable
+    }
+
     pub(super) fn finish_selection(
         &mut self,
         footer: &[PermissionOptionRenderRow],

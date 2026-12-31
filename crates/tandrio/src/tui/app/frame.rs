@@ -1,4 +1,4 @@
-use super::super::card::{compact_edit_review, ScreenLayout, EDIT_PREVIEW_ROWS};
+use super::super::card::{compact_edit_review, edit_preview_rows, ScreenLayout, EDIT_PREVIEW_ROWS};
 use super::super::rail::activity::RailGroupKind;
 use super::super::rail::{
     plan_rail, RailBlock, RailChanges, RailControl, RailFrame, RailInput, RailTodoMode,
@@ -58,8 +58,7 @@ impl TuiView {
         // A failed size query returns before draw_for_area can invalidate the frame.
         let size = size.inspect_err(|_| {
             self.painted_slash = None;
-            self.invalidate_approval_entry();
-            self.approval_layout = None;
+            self.invalidate_unpainted_approval();
         })?;
         let mut area = Rect::new(0, 0, size.width, size.height);
         let mut retried = false;
@@ -97,6 +96,10 @@ impl TuiView {
             self.width = expected.width;
             self.height = expected.height;
             return Ok(FrameOutcome::Skipped);
+        }
+        // The backend can resize before we receive Event::Resize.
+        if (self.width, self.height) != (expected.width, expected.height) {
+            self.permission_text_selection = None;
         }
         self.width = expected.width;
         self.height = expected.height;
@@ -401,7 +404,6 @@ impl TuiView {
         } else {
             self.selection_highlights(&slots)
         };
-        let permission_selection_highlights = permission_overlay::selection_highlights(self);
 
         let permission_hint = approval.as_ref().and_then(|plan| {
             if self.permission.as_ref().is_some_and(|s| s.edit_preview)
@@ -503,6 +505,24 @@ impl TuiView {
             approval_title = chrome.title;
             approval_entry = target.and_then(|target| self.approval_entry(target, chrome.nav_rect));
         }
+        // A copy notice can move a released selection with the whole card.
+        // A pending count can reflow the rows even in the same rectangle.
+        if let Some(frozen) = self.permission_text_selection.as_mut() {
+            if let Some(plan) = approval.as_ref().filter(|plan| {
+                let area = plan.layout.outer;
+                frozen.area.x == area.x
+                    && frozen.area.width == area.width
+                    && frozen.area.height == area.height
+                    && (!frozen.held || frozen.area.y == area.y)
+                    && frozen.omissions == plan.omissions
+                    && plan.sync_selection_lines(&mut frozen.lines)
+            }) {
+                frozen.area = plan.layout.outer;
+            } else {
+                self.permission_text_selection = None;
+            }
+        }
+        let permission_selection_highlights = permission_overlay::selection_highlights(self);
         let action_line = if startup.is_some() || screen.footer.height == 0 {
             None
         } else if let Some(hint) = approval_hint {
@@ -1552,12 +1572,12 @@ impl TuiView {
         // Keep the rows recovered by the combined heading, inline status
         // and shorter choices available to the diff at the existing split.
         let recovered = pass.approval.as_ref().map_or(0, |plan| {
-            // The previous guide occupied two rows below 46 cells including
-            // its marker and number. Only a narrow split gains this extra row.
+            // Count the legacy guide's marker and number at the old split boundary.
+            const LEGACY_GUIDE_ROW_WIDTH: u16 = 46;
             let compact_guide = pass.screen.rail.width > 0
                 && edit.can_guide
                 && !edit.guidance_active
-                && plan.layout.footer.width < 46;
+                && plan.layout.footer.width < LEGACY_GUIDE_ROW_WIDTH;
             u16::from(compact_guide)
                 + u16::from(plan.tool_line.is_none())
                 + u16::from(plan.body.rows.first().is_some_and(|row| {
@@ -1583,6 +1603,21 @@ impl TuiView {
             if let Some(compact) = compact_edit_review(&pass.request) {
                 pass.screen = compact;
                 pass.approval = self.plan_approval(pass.screen.card);
+            }
+        } else if !self.has_diff_viewport(pass.screen.transcript.height)
+            && edit.root_edit_visible != Some(true)
+            && !edit.inline_edit.is_empty()
+        {
+            // Keep the composer and panels intact. Page the inline diff in
+            // the remaining card space under the same minimum as compact review.
+            let screen = &mut pass.screen;
+            let available = screen.card.bottom().saturating_sub(screen.transcript.y);
+            if let Some(rows) = edit_preview_rows(&pass.request, available) {
+                let shift = rows - screen.transcript.height;
+                screen.transcript.height = rows;
+                screen.card.y += shift;
+                screen.card.height -= shift;
+                pass.approval = self.plan_approval(screen.card);
             }
         }
         pass

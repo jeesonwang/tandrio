@@ -69,6 +69,16 @@ impl TuiView {
         }
     }
 
+    pub(super) fn invalidate_unpainted_approval(&mut self) {
+        self.invalidate_permission_input();
+        self.approval_layout = None;
+        self.permission_text_selection = None;
+        self.permission_frame_drawn = false;
+        if self.permission.is_some() {
+            self.dirty = true;
+        }
+    }
+
     pub(super) fn invalidate_unpainted_frame(&mut self) {
         self.painted_slash = None;
         if let Some(picker) = self.overlays.permissions.as_mut() {
@@ -80,9 +90,7 @@ impl TuiView {
         self.invalidate_rail_frame();
         self.geometry.queue_selection = None;
         self.note_confirmation_frame(false, false);
-        self.invalidate_permission_input();
-        self.approval_layout = None;
-        self.permission_frame_drawn = false;
+        self.invalidate_unpainted_approval();
         self.queue_interrupt = None;
         self.overlays.modal_chrome.resume_delete_target = None;
         self.overlays.modal_chrome.resume_delete_presented_at = None;

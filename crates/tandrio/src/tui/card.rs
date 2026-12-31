@@ -1797,16 +1797,19 @@ fn restack_overlay_fallback_as_tiny(req: &LayoutRequest, stacked: ScreenLayout) 
 // and the deleted and inserted lines of a one-line replacement.
 pub(super) const EDIT_PREVIEW_ROWS: u16 = 6;
 
-/// An empty composer can yield to the diff during review. Keep all options,
-/// a reviewable body row, and the action footer. Never borrow these for a diff.
-pub(super) fn compact_edit_review(req: &LayoutRequest) -> Option<ScreenLayout> {
+/// Share the space above the action footer between the diff and the card.
+/// Keep all options, both borders and at least one reviewable body row.
+pub(super) fn edit_preview_rows(req: &LayoutRequest, available: u16) -> Option<u16> {
     let min_card =
         (req.permission_metrics.header_rows + 2 + 1).saturating_add(req.permission_footer_lines);
-    let available = req.height.checked_sub(1)?;
     let preview = available.checked_sub(min_card)?.min(EDIT_PREVIEW_ROWS);
-    if preview < 4 {
-        return None;
-    }
+    (preview >= 4).then_some(preview)
+}
+
+/// An empty composer can yield to the diff during review.
+pub(super) fn compact_edit_review(req: &LayoutRequest) -> Option<ScreenLayout> {
+    let available = req.height.checked_sub(1)?;
+    let preview = edit_preview_rows(req, available)?;
     Some(stack_screen(
         LayoutMode::PermissionTiny,
         req.width,
