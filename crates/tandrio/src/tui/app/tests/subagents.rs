@@ -9919,6 +9919,42 @@ fn rail7b2_answer_in_place_and_navigate() {
 }
 
 #[test]
+fn rail7b2_history_can_leave_for_a_verified_target() {
+    for (source, expected) in [
+        (None, None),
+        (Some("reviewer"), Some("/root/reviewer")),
+        (Some("b"), None),
+    ] {
+        let mut rt = crate::session_ui_tests::test_runtime();
+        let mut v = approval_view(120, 36, Some("/root/b"));
+        let mut b = snapshot("b", AgentStatus::Shutdown);
+        b.resident = false;
+        v.set_subagents(&[snapshot("reviewer", AgentStatus::Running), b]);
+        assert_eq!(v.active_subagent_path(), Some("/root/b"));
+        assert!(!v.active_subagent_view().unwrap().is_live());
+        let (ask, mut rx) = approval_ask(source);
+        let id = ask.prompt_id;
+        queue_permission_ask(&mut rt, &mut v, ask);
+        paint_approval(&rt, &mut v);
+        let label = if expected.is_some() {
+            "F6 View agent"
+        } else {
+            "F6 View root"
+        };
+        assert!(buffer_has(&v, label), "{source:?}: {}", v.test_backend());
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
+        assert_eq!(v.active_subagent_path(), expected);
+        assert_eq!(rt.active_ask.as_ref().unwrap().prompt_id, id);
+        assert!(!v.permission_frame_drawn);
+        assert_eq!(v.handle_crossterm(key('y')), None);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[test]
 fn rail7b2_path_reuse() {
     let a = snapshot("reviewer", AgentStatus::Running);
     let b = snapshot("b", AgentStatus::Running);

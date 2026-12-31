@@ -144,27 +144,21 @@ impl TuiView {
             return None;
         }
         let current = self.active_subagent_view();
-        if current.is_some_and(|view| {
-            !view.live || !self.approval_agent_is_live(&view.session_id, &view.agent_path)
-        }) {
-            return None;
-        }
+        // The current view may be frozen history. Only a child destination
+        // needs a live snapshot; returning to the bound root never does.
         if card.source_agent_id.is_none() {
             return current.map(|_| ApprovalTarget::Root);
         }
         let id = card.source_session_id.as_ref()?;
         let path = card.source_agent_path.as_ref()?;
-        if !self.approval_agent_is_live(id, path) {
-            return None;
-        }
         if current.is_some_and(|view| view.session_id == *id && view.agent_path == *path) {
-            Some(ApprovalTarget::Root)
-        } else {
-            Some(ApprovalTarget::Agent {
+            return Some(ApprovalTarget::Root);
+        }
+        self.approval_agent_is_live(id, path)
+            .then(|| ApprovalTarget::Agent {
                 session_id: id.clone(),
                 path: path.clone(),
             })
-        }
     }
 
     pub(crate) fn approval_tool_line(&self, card: &PermissionCardState, width: usize) -> String {
