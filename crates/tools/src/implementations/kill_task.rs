@@ -69,7 +69,35 @@ impl Tool for KillTaskTool {
         } else {
             &empty
         };
-        let outcome = match registry.stop_from_sample(id, view).await {
+        let (supervising, outcome) = registry
+            .stop_for_request(id, ctx.sampling_request_id.as_deref(), view)
+            .await;
+        if supervising {
+            // The supervisor receives no output, terminal observation or delivery proof.
+            return match outcome {
+                Ok(KillOutcome::Killed) => ToolRunResult::new(
+                    true,
+                    "Supervised stop completed. Verification remains with the original owner.",
+                    "supervised stop",
+                ),
+                Err(progress) if !progress.progress_known => ToolRunResult::new(
+                    false,
+                    "Live output unavailable. No signal sent.",
+                    "stop refused",
+                ),
+                Err(_) => ToolRunResult::new(
+                    false,
+                    "授权已失效或任务已恢复进展，未发送停止信号",
+                    "stop refused",
+                ),
+                _ => ToolRunResult::new(
+                    false,
+                    "Supervised stop unavailable or unconfirmed.",
+                    "stop unconfirmed",
+                ),
+            };
+        }
+        let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(progress) => {
                 let reason = if !progress.progress_known {

@@ -8378,6 +8378,43 @@ impl AgentTreeManager {
         )
     }
 
+    /// Trusted recovery action, scoped to an abnormal child that cannot
+    /// continue on its own. Never inferred from quiet time or relationship.
+    pub fn authorize_supervised_stop(
+        &self,
+        child_session_id: &str,
+        task_id: &str,
+    ) -> Result<(), tools::TransferError> {
+        let (from, to, can_manage) = self
+            .shared
+            .service_pair(child_session_id)
+            .ok_or(tools::TransferError::Unavailable)?;
+        let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        if !can_manage
+            || !state
+                .nodes_by_session
+                .get(child_session_id)
+                .is_some_and(|n| {
+                    matches!(n.status, AgentStatus::Errored | AgentStatus::Interrupted)
+                })
+            || [&from, &to].iter().any(|key| {
+                !state
+                    .runtimes_by_session
+                    .get(&key.session_id)
+                    .is_some_and(|r| r.runtime_gen == key.generation && !r.stopping)
+            })
+        {
+            return Err(tools::TransferError::Denied);
+        }
+        self.shared
+            .task_directory
+            .authorize_supervision(task_id, &from, &to)
+    }
+
+    pub fn revoke_supervised_stop(&self, task_id: &str) {
+        self.shared.task_directory.revoke_supervision(task_id);
+    }
+
     pub fn revoke_retained_service(&self, task_id: &str) {
         self.shared.task_directory.revoke_service(task_id);
     }

@@ -91,9 +91,199 @@ fn available(inner: &RegistryInner, key: &OwnerKey) -> bool {
             .is_some_and(|s| s.recovery_pending())
 }
 
+// These capabilities are captured before submission. They are never
+// serialized into the conversation or accepted as tool arguments.
+#[derive(Clone)]
+pub(super) struct Supervision {
+    owner: Weak<TaskRegistry>,
+    version: u64,
+    active: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+pub(super) enum StopAuthority {
+    Service(String),
+    Rescue(Supervision),
+}
+
+#[derive(Default)]
+pub(super) struct Management {
+    services: HashMap<String, Option<String>>,
+    children: HashMap<String, Supervision>,
+    grants: HashMap<String, Supervision>,
+    samples: std::collections::VecDeque<(String, HashMap<String, StopAuthority>)>,
+}
+
+impl Management {
+    fn revoke(&mut self, id: &str) {
+        if let Some(ticket) = self.grants.remove(id) {
+            ticket.active.store(false, Ordering::Release);
+        }
+    }
+
+    fn retire(&mut self) {
+        for ticket in self.grants.values().chain(self.children.values()) {
+            ticket.active.store(false, Ordering::Release);
+        }
+        self.samples.clear();
+        for value in self.services.values_mut() {
+            *value = None;
+        }
+    }
+
+    pub(super) fn finished(&mut self, id: &str) {
+        self.revoke(id);
+        self.services.remove(id);
+    }
+
+    // Called inside the same registry critical section as stop_intent.
+    pub(super) fn authorize_stop(
+        &self,
+        id: &str,
+        authority: Option<&StopAuthority>,
+        task: &BackgroundTask,
+    ) -> bool {
+        match authority {
+            Some(StopAuthority::Rescue(grant)) => {
+                task.activity.known
+                    && task.activity.version == grant.version
+                    && self
+                        .grants
+                        .get(id)
+                        .is_some_and(|g| Arc::ptr_eq(&g.active, &grant.active))
+                    && grant
+                        .active
+                        .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+            }
+            Some(StopAuthority::Service(commit)) => {
+                self.services.get(id).and_then(Option::as_ref) == Some(commit)
+            }
+            None => !self.services.contains_key(id),
+        }
+    }
+}
+
+impl TaskRegistry {
+    pub fn resume_self_management(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        for (_, grant) in inner.management.grants.drain() {
+            grant.active.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn bind_stop_authority(&self, request: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        if request.is_empty() || inner.shutting_down {
+            return;
+        }
+        let m = &mut inner.management;
+        m.children.retain(|_, g| g.active.load(Ordering::Acquire));
+        let mut eligible = HashMap::new();
+        for (id, key) in &m.services {
+            if let Some(key) = key {
+                eligible.insert(id.clone(), StopAuthority::Service(key.clone()));
+            }
+        }
+        for (id, grant) in &m.children {
+            eligible.insert(id.clone(), StopAuthority::Rescue(grant.clone()));
+        }
+        if !eligible.is_empty() {
+            m.samples.push_back((request.to_owned(), eligible));
+            while m.samples.len() > MAX_UNDELIVERED_TASKS {
+                m.samples.pop_front();
+            }
+        }
+    }
+
+    pub(crate) async fn stop_for_request(
+        &self,
+        id: &str,
+        request: Option<&str>,
+        view: &StallView,
+    ) -> (bool, Result<KillOutcome, TaskProgress>) {
+        let auth = request.and_then(|request| {
+            let inner = self.inner.lock().unwrap();
+            if inner.shutting_down {
+                return None;
+            }
+            inner
+                .management
+                .samples
+                .iter()
+                .find(|(r, _)| r == request)?
+                .1
+                .get(id)
+                .cloned()
+        });
+        if let Some(StopAuthority::Rescue(grant)) = &auth {
+            let Some(owner) = grant.owner.upgrade() else {
+                return (true, Ok(KillOutcome::NotFound));
+            };
+            if !grant.active.load(Ordering::Acquire) || view.contains_key(id) {
+                return (true, Ok(KillOutcome::NotFound));
+            }
+            Self::sample_output(&Arc::downgrade(&owner.inner), id).await;
+            return (
+                true,
+                owner
+                    .kill_inner(id, StopOrigin::Model, None, false, auth.as_ref())
+                    .await,
+            );
+        }
+        (
+            false,
+            self.kill_inner(id, StopOrigin::Model, view.get(id), false, auth.as_ref())
+                .await,
+        )
+    }
+}
+
 impl TaskDirectory {
+    pub fn authorize_supervision(
+        &self,
+        id: &str,
+        from: &OwnerKey,
+        to: &OwnerKey,
+    ) -> Result<(), TransferError> {
+        let state = self.0.lock().unwrap();
+        let (src, dst) = state.pair(from, to)?;
+        let mut a = src.inner.lock().unwrap();
+        let mut b = dst.inner.lock().unwrap();
+        if !available(&a, from) || !available(&b, to) || !transferable(&a, id, from) {
+            return Err(TransferError::Denied);
+        }
+        let task = &a.tasks[id];
+        if !task.activity.known {
+            return Err(TransferError::Changed);
+        }
+        let grant = Supervision {
+            owner: Arc::downgrade(&src),
+            version: task.activity.version,
+            active: Arc::new(AtomicBool::new(true)),
+        };
+        a.management.revoke(id);
+        a.management.grants.insert(id.into(), grant.clone());
+        b.management.children.insert(id.into(), grant);
+        Ok(())
+    }
+    pub fn revoke_supervision(&self, id: &str) {
+        let state = self.0.lock().unwrap();
+        for resident in state.live.values() {
+            if let Some(src) = resident.tasks.upgrade() {
+                src.inner.lock().unwrap().management.revoke(id);
+            }
+        }
+    }
     pub fn bind(&self, key: OwnerKey, parent: Option<String>, tasks: &Arc<TaskRegistry>) {
         let mut state = self.0.lock().unwrap();
+        if let Some(old) = state
+            .live
+            .get(&key.session_id)
+            .and_then(|r| r.tasks.upgrade())
+        {
+            old.inner.lock().unwrap().management.retire();
+        }
         state.live.insert(
             key.session_id.clone(),
             Resident {
@@ -144,7 +334,22 @@ impl TaskDirectory {
     }
 
     pub fn revoke_service(&self, id: &str) {
-        self.0.lock().unwrap().grants.remove(id);
+        let mut state = self.0.lock().unwrap();
+        state.grants.remove(id);
+        for resident in state.live.values() {
+            if let Some(registry) = resident.tasks.upgrade() {
+                if let Some(key) = registry
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .management
+                    .services
+                    .get_mut(id)
+                {
+                    *key = None;
+                }
+            }
+        }
     }
 
     pub fn receiver(&self, id: &str, from: &OwnerKey) -> Option<OwnerKey> {
@@ -319,6 +524,10 @@ impl TransferReservation {
             }
             a.forwarded.insert(id.clone(), (*dst).clone());
             a.unobserved.remove(id);
+            a.management.finished(id);
+            b.management
+                .services
+                .insert(id.clone(), Some(self.commit_id.clone()));
             b.unobserved.insert(id.clone());
             state.grants.remove(id);
             dst.monitor_output(id, &task);
@@ -530,5 +739,177 @@ mod tests {
             Some(TerminationReason::SessionClosed)
         );
         assert!(group_is_gone(pgid));
+    }
+
+    fn sample(registry: &TaskRegistry, name: &str) -> crate::ToolContext {
+        let mut ctx = crate::ToolContext::new(Default::default(), Default::default());
+        ctx.execution_owner.session_id = registry.owner_session_id().unwrap();
+        ctx.sampling_request_id = Some(name.into());
+        registry.bind_stop_authority(name);
+        ctx
+    }
+    async fn request(
+        registry: &Arc<TaskRegistry>,
+        ctx: &crate::ToolContext,
+        id: &str,
+    ) -> crate::ToolRunResult {
+        use crate::tool::Tool;
+        crate::implementations::kill_task::KillTaskTool {
+            tasks: registry.clone(),
+        }
+        .run(
+            ctx,
+            serde_json::from_value(serde_json::json!({"task_id":id})).unwrap(),
+        )
+        .await
+    }
+    fn count_stops(registry: &Arc<TaskRegistry>, id: &str) -> Arc<AtomicUsize> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let stops = count.clone();
+        let notify = registry.stop_notify(id).unwrap();
+        let src = registry.clone();
+        let key = id.to_owned();
+        registry.attach_waiter(
+            id,
+            tokio::spawn(async move {
+                notify.notified().await;
+                stops.fetch_add(1, Ordering::AcqRel);
+                src.commit_terminal(&key, TerminationReason::ModelStopped, false, false, None);
+            }),
+        );
+        count
+    }
+    #[tokio::test(start_paused = true)]
+    async fn bg_p1_stop_matrix() {
+        let (child, parent) = pair();
+        let (directory, from, to) = tree(&child, &parent);
+        let id = service(&child, 0);
+        let signals = count_stops(&child, &id);
+        let old = sample(&parent, "early");
+        let ancestor = OwnerKey {
+            session_id: "ancestor".into(),
+            generation: 1,
+        };
+        let unrelated = Arc::new(TaskRegistry::new());
+        unrelated.set_owner_session_id("ancestor");
+        directory.bind(ancestor.clone(), None, &unrelated);
+        assert_eq!(
+            directory.authorize_supervision(&id, &from, &ancestor),
+            Err(TransferError::Denied)
+        );
+        type Args = crate::implementations::kill_task::KillTaskArgs;
+        for args in [
+            serde_json::json!({"task_ids":[id]}),
+            serde_json::json!({"task_id":id,"authority":"rescue"}),
+            serde_json::json!({"arguments":{"task_id":id}}),
+        ] {
+            assert!(serde_json::from_value::<Args>(args).is_err());
+        }
+        assert!(!request(&parent, &old, &id).await.ok);
+        directory.authorize_supervision(&id, &from, &to).unwrap();
+        let granted = sample(&parent, "granted");
+        let sibling = Arc::new(TaskRegistry::new());
+        sibling.set_owner_session_id("sibling");
+        assert!(!request(&sibling, &granted, &id).await.ok);
+        assert!(
+            !request(&parent, &granted, &format!("/root/worker:{id}"))
+                .await
+                .ok
+        );
+        assert!(!request(&parent, &old, &id).await.ok);
+        directory.revoke_supervision(&id);
+        assert!(!request(&parent, &granted, &id).await.ok);
+        directory.authorize_supervision(&id, &from, &to).unwrap();
+        let stale = sample(&parent, "stale");
+        child.append_log_chunk(&id, b"progress");
+        let refusal = request(&parent, &stale, &id).await;
+        assert!(!refusal.ok && refusal.prompt_text.contains("恢复进展"));
+        assert_eq!(signals.load(Ordering::Acquire), 0);
+        directory.authorize_supervision(&id, &from, &to).unwrap();
+        let now = sample(&parent, "new");
+        let (a, b) = tokio::join!(request(&parent, &now, &id), request(&parent, &now, &id));
+        assert!(a.ok || b.ok);
+        assert_eq!(signals.load(Ordering::Acquire), 1);
+        assert_eq!(directory.lookup(&id), Some(from));
+        assert!(parent.record_snapshot(&id).is_none());
+        assert!(child.record_snapshot(&id).unwrap().observed.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p1_stop_wins_before_batch_and_invalidates_all_grants() {
+        let (child, parent) = pair();
+        let (directory, from, to) = tree(&child, &parent);
+        let ids = [service(&child, 0), service(&child, 0)];
+        let first = &ids[0];
+        let count = count_stops(&child, first);
+        for id in &ids {
+            directory
+                .authorize_service(id, &from, &to, true, true)
+                .unwrap();
+        }
+        let reservation = directory.reserve_transfer(&ids, &from, &to).unwrap();
+        let rev = child.versioned_records().0;
+        directory.authorize_supervision(first, &from, &to).unwrap();
+        let obsolete = sample(&parent, "obsolete");
+        child.resume_self_management();
+        assert!(!request(&parent, &obsolete, first).await.ok);
+        assert!(child.try_pause_commands().is_none());
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        assert!(request(&child, &sample(&child, "self"), first).await.ok);
+        assert!(reservation
+            .commit_at(&child, rev, || panic!("stale close"))
+            .is_err());
+        assert!(parent.record_snapshots().is_empty());
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        assert_eq!(directory.lookup(&ids[1]), Some(from.clone()));
+        directory
+            .authorize_supervision(&ids[1], &from, &to)
+            .unwrap();
+        let pending = sample(&parent, "old-generation");
+        let replacement = Arc::new(TaskRegistry::new());
+        replacement.set_owner_session_id("root");
+        directory.bind(
+            OwnerKey {
+                generation: 2,
+                ..to
+            },
+            None,
+            &replacement,
+        );
+        assert!(!request(&parent, &pending, &ids[1]).await.ok);
+        assert!(!request(&replacement, &pending, &ids[1]).await.ok);
+        assert!(child.stop_reason(&ids[1]).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p1_stop_handoff() {
+        let (child, parent) = pair();
+        let (directory, from, to) = tree(&child, &parent);
+        let id = service(&child, 0);
+        let signals = count_stops(&child, &id);
+        tokio::time::sleep(Duration::from_secs(121)).await;
+        let mut stale = sample(&child, "alert");
+        let evidence = child.stall(&id).unwrap().0;
+        assert!(child.confirm_stall(&evidence));
+        stale.stall_view = Arc::new([(id.clone(), evidence)].into());
+        child.append_log_chunk(&id, b"alive");
+        let early = sample(&parent, "before");
+        directory
+            .authorize_service(&id, &from, &to, true, true)
+            .unwrap();
+        let batch = directory
+            .reserve_transfer(std::slice::from_ref(&id), &from, &to)
+            .unwrap();
+        batch
+            .commit_at(&child, child.versioned_records().0, || true)
+            .unwrap();
+        assert!(!request(&child, &stale, &id).await.ok);
+        assert!(!request(&parent, &early, &id).await.ok);
+        let mut replay = sample(&parent, "replay");
+        replay.stall_view = stale.stall_view;
+        assert!(!request(&parent, &replay, &id).await.ok);
+        assert_eq!(signals.load(Ordering::Acquire), 0);
+        assert!(request(&parent, &sample(&parent, "close"), &id).await.ok);
+        assert_eq!(signals.load(Ordering::Acquire), 1);
     }
 }

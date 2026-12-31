@@ -818,6 +818,7 @@ struct NativeReap {
 struct RegistryInner {
     // Only the original output pump and waiter follow these routes.
     // Queries, stop requests, observations and cleanup always stay local.
+    management: ownership::Management,
     forwarded: HashMap<String, TaskRegistry>,
     incoming: usize,
     supervisor: Option<Arc<dyn TaskSupervisor>>,
@@ -885,6 +886,7 @@ impl TaskRegistry {
             stall_notify: Arc::new(Notify::new()),
             native_shutdown: CancellationToken::new(),
             inner: Arc::new(Mutex::new(RegistryInner {
+                management: Default::default(),
                 forwarded: HashMap::new(),
                 incoming: 0,
                 supervisor: None,
@@ -1638,6 +1640,7 @@ impl TaskRegistry {
                 (snap, terminal_tx, notify)
             };
 
+            inner.management.finished(id);
             inner.active_count = inner.active_count.saturating_sub(1);
             prune_completed_locked(inner);
             if let Some(store) = inner.log_store.clone() {
@@ -2495,7 +2498,7 @@ impl TaskRegistry {
         origin: StopOrigin,
         expected: Option<&StallEvidence>,
     ) -> Result<KillOutcome, TaskProgress> {
-        self.kill_inner(id, origin, expected, false).await
+        self.kill_inner(id, origin, expected, false, None).await
     }
 
     async fn kill_inner(
@@ -2504,6 +2507,7 @@ impl TaskRegistry {
         origin: StopOrigin,
         expected: Option<&StallEvidence>,
         turn_cleanup: bool,
+        authority: Option<&ownership::StopAuthority>,
     ) -> Result<KillOutcome, TaskProgress> {
         if let Some(evidence) = expected {
             // A snapshot may involve an external RPC. Check authority first and
@@ -2528,7 +2532,7 @@ impl TaskRegistry {
         let (mut terminal_rx, stop_notify, standalone_handle, cleanup_retry, needs_waiter_signal) = {
             let mut inner = self.inner.lock().expect("task registry");
             let owner = inner.owner_session_id.clone();
-            let Some(task) = inner.tasks.get_mut(id) else {
+            let Some(task) = inner.tasks.get(id) else {
                 return Ok(
                     if inner
                         .log_store
@@ -2566,7 +2570,16 @@ impl TaskRegistry {
                 {
                     return Err(progress);
                 }
-                if expected.is_some() || task.activity.stalls > 0 {
+                if (authority.is_some()
+                    && (inner.shutting_down
+                        || *task.phase.lock().unwrap() != TaskPhase::Running
+                        || task.stop_intent.lock().unwrap().is_some()
+                        || task.cleanup_unconfirmed.load(Ordering::Acquire)))
+                    || !inner.management.authorize_stop(id, authority, task)
+                {
+                    return Err(progress);
+                }
+                if expected.is_some() || (authority.is_none() && task.activity.stalls > 0) {
                     // A repeat alert during continuous silence does not invalidate
                     // the original diagnosis. Output or lost observation does.
                     let Some(e) = expected else {
@@ -2583,6 +2596,7 @@ impl TaskRegistry {
                     }
                 }
             }
+            let task = inner.tasks.get_mut(id).unwrap();
             task.activity.alert = false;
             let cleanup_retry = if matches!(
                 current_status,
@@ -2836,7 +2850,7 @@ impl TaskRegistry {
                 if Instant::now() < deadline {
                     let _ = tokio::time::timeout_at(
                         deadline,
-                        registry.kill_inner(&id, StopOrigin::SessionClosed, None, true),
+                        registry.kill_inner(&id, StopOrigin::SessionClosed, None, true, None),
                     )
                     .await;
                 }

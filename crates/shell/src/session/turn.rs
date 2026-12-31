@@ -2591,6 +2591,7 @@ async fn process_conversation_turn(
         ctx.events
             .turn_stop_log()
             .request(target.generation, request_uuid);
+        ctx.bridge.tasks.bind_stop_authority(&request_id);
         if let Err(error) = binding.submit(
             &ctx.sampler,
             request_id.clone(),

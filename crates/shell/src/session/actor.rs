@@ -3778,6 +3778,7 @@ impl SessionActor {
             start_rx,
             sampling,
         );
+        self.turn_ctx.bridge.tasks.resume_self_management();
         self.running = Some(RunningTurn {
             prompt_id,
             key,
