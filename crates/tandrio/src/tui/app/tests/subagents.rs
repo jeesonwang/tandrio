@@ -457,6 +457,69 @@ fn stale_cancelled_row_does_not_drop_a_live_permission() {
 }
 
 #[test]
+fn rail7b1_marker_and_card_order() {
+    fn check(v: &mut TuiView, waiting: bool, live: bool) {
+        v.draw().unwrap();
+        let rail = v.geometry.rail_area;
+        let buf = v.test_backend().buffer();
+        let row = (rail.y..rail.bottom())
+            .map(|y| {
+                (rail.x..rail.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .replace(' ', "")
+            })
+            .find(|s| s.contains("验证重试"))
+            .expect("reviewer in rail");
+        assert_eq!(row.contains("◆验证重试"), waiting, "{row}");
+        assert_eq!(row.contains("approval"), waiting, "{row}");
+        assert_eq!(v.permission.is_some(), live);
+    }
+
+    for marker_first in [false, true] {
+        let mut rt = crate::session_ui_tests::test_runtime();
+        let mut v = TuiView::headless_for_test(80, 36);
+        let mut agent = snapshot("/root/reviewer", AgentStatus::Running);
+        agent.task_line = Some("验证重试策略".into());
+        let (ask, mut rx) = child_ask("bash", "/root/reviewer");
+        let id = ask.prompt_id;
+        v.set_subagents(std::slice::from_ref(&agent));
+        check(&mut v, false, false);
+        agent.waiting_for_approval = true;
+        if marker_first {
+            v.set_subagents(std::slice::from_ref(&agent));
+            check(&mut v, true, false);
+            rt.answer_permission_action(id, crate::ui::PermissionAction::AllowOnce, &mut v);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        queue_permission_ask(&mut rt, &mut v, ask);
+        check(&mut v, marker_first, true);
+        if !marker_first {
+            v.set_subagents(std::slice::from_ref(&agent));
+            check(&mut v, true, true);
+        }
+        rt.publish_presented_permission(&v);
+        rt.answer_permission_action(id, crate::ui::PermissionAction::AllowOnce, &mut v);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            tools::ApprovalReply::Decision(PermissionDecision::Allow)
+        );
+        check(&mut v, true, false);
+        agent.waiting_for_approval = false;
+        v.set_subagents(std::slice::from_ref(&agent));
+        check(&mut v, false, false);
+        agent.status = AgentStatus::Completed;
+        agent.waiting_for_approval = true;
+        v.rail_subagent_group.toggle_filter(false);
+        v.set_subagents(&[agent]);
+        check(&mut v, false, false);
+    }
+}
+
+#[test]
 fn subagent_view_permission_queue_keeps_both_and_survives_parent_turn() {
     let mut rt = crate::session_ui_tests::test_runtime();
     let mut v = TuiView::headless_for_test(80, 24);
@@ -9731,5 +9794,518 @@ fn bg_contract_e2e_input_and_cleanup_live_views() {
             assert_eq!(v.input.cursor(), 0);
             assert!(v.toast.is_none());
         }
+    }
+}
+
+pub(super) fn approval_view(width: u16, height: u16, start: Option<&str>) -> TuiView {
+    let mut v = TuiView::headless_for_test(width, height);
+    let mut a = snapshot("reviewer", AgentStatus::Running);
+    a.active_turn_id = Some("turn".into());
+    v.root_session_id.clone_from(&a.root_session_id);
+    v.bind_permission_session(&a.root_session_id, None);
+    let mut b = snapshot("b", AgentStatus::Running);
+    b.task_name.clone_from(&a.task_name);
+    v.set_subagents(&[a, b]);
+    if let Some(path) = start {
+        v.open_live_subagent(path.into());
+    }
+    v
+}
+
+pub(super) fn approval_ask(
+    source: Option<&str>,
+) -> (
+    PermissionAsk,
+    oneshot::Receiver<tools::ApprovalReply<PermissionDecision>>,
+) {
+    let (mut ask, rx) = child_ask("bash", source.unwrap_or("reviewer"));
+    let p = ask.preview.as_mut().unwrap();
+    if source.is_none() {
+        p.source_agent_path = None;
+        p.source_session_id = None;
+    }
+    p.execution_owner = Some(protocol::ExecutionOwner {
+        session_id: p
+            .source_session_id
+            .clone()
+            .unwrap_or_else(|| snapshot("reviewer", AgentStatus::Running).root_session_id),
+        executor_id: Some("executor".into()),
+        turn_id: Some("turn".into()),
+    });
+    p.display = Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
+        command: "cargo test retry".into(),
+        task_id: None,
+        terminal_id: None,
+    }));
+    (ask, rx)
+}
+
+pub(super) fn paint_approval(rt: &crate::session_ui::SessionRuntime, v: &mut TuiView) {
+    v.draw().unwrap();
+    rt.publish_presented_permission(v);
+}
+
+pub(super) fn answer_key(
+    rt: &mut crate::session_ui::SessionRuntime,
+    v: &mut TuiView,
+    event: Event,
+) {
+    let Some(InputEvent::PermissionAction { prompt_id, action }) = v.handle_crossterm(event) else {
+        panic!("expected approval action: {}", v.test_backend());
+    };
+    rt.answer_permission_action(prompt_id, action, v);
+}
+
+#[test]
+fn rail7b2_answer_in_place_and_navigate() {
+    let a = Some("/root/reviewer");
+    let b = Some("/root/b");
+    for (start, source) in [
+        (None, a),
+        (a, a),
+        (b, a),
+        (a, None),
+        (b, None),
+        (None, None),
+    ] {
+        for action in [Some('y'), Some('n'), None] {
+            let mut rt = crate::session_ui_tests::test_runtime();
+            let mut v = approval_view(120, 36, start);
+            let (ask, mut rx) = approval_ask(source);
+            let id = ask.prompt_id;
+            queue_permission_ask(&mut rt, &mut v, ask);
+            paint_approval(&rt, &mut v);
+            assert_eq!(v.active_subagent_path(), start);
+            if let Some(ch) = action {
+                answer_key(&mut rt, &mut v, key(ch));
+                let expected = if ch == 'y' {
+                    PermissionDecision::Allow
+                } else {
+                    PermissionDecision::Deny
+                };
+                assert_eq!(
+                    rx.try_recv().unwrap(),
+                    tools::ApprovalReply::Decision(expected)
+                );
+                assert!(rt.active_ask.is_none() && v.permission.is_none());
+                continue;
+            }
+            for current in [start, source] {
+                assert_eq!(v.active_subagent_path(), current);
+                if current == source {
+                    assert!(!buffer_has(&v, "F6"), "{}", v.test_backend());
+                } else {
+                    let hint = if source.is_some() {
+                        "F6 View agent"
+                    } else {
+                        "F6 View root"
+                    };
+                    assert!(buffer_has(&v, hint), "{}", v.test_backend());
+                }
+                if source.is_some() || v.active_subagent_path().is_some() {
+                    assert!(
+                        buffer_has(&v, source.unwrap_or("Run · /root")),
+                        "{}",
+                        v.test_backend()
+                    );
+                }
+                assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
+                assert_eq!(v.active_subagent_path(), source);
+                if current == source {
+                    assert!(
+                        v.permission_frame_drawn,
+                        "F6 at the source invalidated the card"
+                    );
+                }
+                assert_eq!(rt.active_ask.as_ref().unwrap().prompt_id, id);
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                paint_approval(&rt, &mut v);
+            }
+        }
+    }
+}
+
+#[test]
+fn rail7b2_history_can_leave_for_a_verified_target() {
+    for (source, expected) in [
+        (None, None),
+        (Some("reviewer"), Some("/root/reviewer")),
+        (Some("b"), Some("/root/b")),
+    ] {
+        let mut rt = crate::session_ui_tests::test_runtime();
+        let mut v = approval_view(120, 36, Some("/root/b"));
+        let mut b = snapshot("b", AgentStatus::Shutdown);
+        b.resident = false;
+        v.set_subagents(&[snapshot("reviewer", AgentStatus::Running), b]);
+        assert_eq!(v.active_subagent_path(), Some("/root/b"));
+        assert!(!v.active_subagent_view().unwrap().is_live());
+        let (ask, mut rx) = approval_ask(source);
+        let id = ask.prompt_id;
+        queue_permission_ask(&mut rt, &mut v, ask);
+        paint_approval(&rt, &mut v);
+        let already_here = expected == Some("/root/b");
+        if already_here {
+            assert!(!buffer_has(&v, "F6"));
+        } else {
+            let label = if expected.is_some() {
+                "F6 View agent"
+            } else {
+                "F6 View root"
+            };
+            assert!(buffer_has(&v, label), "{source:?}: {}", v.test_backend());
+        }
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
+        assert_eq!(v.active_subagent_path(), expected);
+        assert_eq!(rt.active_ask.as_ref().unwrap().prompt_id, id);
+        assert_eq!(v.permission_frame_drawn, already_here);
+        if !already_here {
+            assert_eq!(v.handle_crossterm(key('y')), None);
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[test]
+fn rail7b2_path_reuse() {
+    let a = snapshot("reviewer", AgentStatus::Running);
+    let b = snapshot("b", AgentStatus::Running);
+    for case in [
+        "reused",
+        "unloaded",
+        "missing",
+        "conflict",
+        "root",
+        "history",
+        "path only",
+        "wrong root",
+        "wrong path",
+    ] {
+        let mut rt = crate::session_ui_tests::test_runtime();
+        let mut v = approval_view(120, 36, Some("/root/b"));
+        let (mut ask, mut rx) = approval_ask(Some("reviewer"));
+        if case == "path only" {
+            let p = ask.preview.as_mut().unwrap();
+            p.source_agent_id = p.source_session_id.take();
+        }
+        let id = ask.prompt_id;
+        let mut changed = a.clone();
+        changed.resident = false;
+        if case == "history" {
+            v.set_subagents(&[changed.clone(), b.clone()]);
+        }
+        queue_permission_ask(&mut rt, &mut v, ask);
+        paint_approval(&rt, &mut v);
+        if !matches!(case, "path only" | "history") {
+            let row = find_row(&v, "F6 View agent").unwrap();
+            let line = buffer_row(&v, row);
+            let col = line[..line.find("F6").unwrap()].width() as u16;
+            v.handle_crossterm(mouse_down(col, row));
+            let mut rows = vec![b.clone()];
+            match case {
+                "root" => v.root_session_id = "different-root".into(),
+                "missing" => {}
+                "unloaded" => rows.push(changed),
+                "wrong root" => rows.push(AgentSnapshot {
+                    root_session_id: "other".into(),
+                    ..a.clone()
+                }),
+                "wrong path" => rows.push(AgentSnapshot {
+                    canonical_path: "/root/other".into(),
+                    ..a.clone()
+                }),
+                _ => {
+                    if case == "conflict" {
+                        rows.push(a.clone());
+                    }
+                    rows.push(AgentSnapshot {
+                        session_id: "other".into(),
+                        ..a.clone()
+                    });
+                }
+            }
+            if case != "root" {
+                v.set_subagents(&rows);
+            }
+            assert_eq!(v.handle_crossterm(mouse_up(col, row)), None);
+        }
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
+        assert_eq!(v.active_subagent_path(), Some("/root/b"), "{case}");
+        paint_approval(&rt, &mut v);
+        assert!(!buffer_has(&v, "F6 "), "{case}");
+        assert_eq!(rt.active_ask.as_ref().unwrap().prompt_id, id);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[test]
+fn rail7b2_grandchild_parent_end() {
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let mut v = approval_view(120, 36, Some("/root/reviewer"));
+    let mut child = snapshot("/root/reviewer/check", AgentStatus::Running);
+    child.parent_session_id = deterministic_uuid("/root/reviewer");
+    let path = child.canonical_path.clone();
+    v.set_subagents(&[snapshot("reviewer", AgentStatus::Running), child]);
+    let (ask, mut rx) = approval_ask(Some(&path));
+    queue_permission_ask(&mut rt, &mut v, ask);
+    v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
+        prompt_id: "parent".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "done".into(),
+        },
+    });
+    for at_source in [false, true] {
+        paint_approval(&rt, &mut v);
+        assert_eq!(buffer_has(&v, "F6 View agent"), !at_source);
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
+        assert_eq!(v.active_subagent_path(), Some(path.as_str()));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[test]
+fn rail7b2_drafts_and_anchors() {
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let mut v = approval_view(100, 24, None);
+    let lines = "reading line\n".repeat(100);
+    v.echo_user(&lines);
+    v.input.set_text("root draft");
+    v.draw().unwrap();
+    v.scroll_by(-30);
+    v.draw().unwrap();
+    let root = v.anchor.expect("root reading position");
+    for path in ["/root/reviewer", "/root/b"] {
+        let row = snapshot(path, AgentStatus::Running);
+        v.note_subagent_transcript(
+            &AgentEventCorrelation {
+                root_session_id: row.root_session_id,
+                parent_session_id: Some(row.parent_session_id),
+                session_id: row.session_id,
+                agent_path: path.into(),
+                turn_id: None,
+                tool_call_id: None,
+            },
+            &SessionEvent::TextDelta {
+                text: lines.clone(),
+            },
+        );
+        v.open_live_subagent(path.into());
+        v.input.set_text(path);
+        v.draw().unwrap();
+    }
+    assert!(
+        v.child_reading.is_empty(),
+        "ordinary sibling navigation does not create bookmarks"
+    );
+    v.scroll_subagent_view(-30);
+    v.draw().unwrap();
+    let b_offset = v.child_anchor_source_offset().expect("B reading position");
+    let (ask, _rx) = approval_ask(Some("reviewer"));
+    queue_permission_ask(&mut rt, &mut v, ask);
+    paint_approval(&rt, &mut v);
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    paint_approval(&rt, &mut v);
+    v.handle_crossterm(key_code(KeyCode::F(6)));
+    paint_approval(&rt, &mut v);
+    assert_eq!(v.input.buffer(), "/root/reviewer");
+    v.scroll_subagent_view(-20);
+    paint_approval(&rt, &mut v);
+    let a_offset = v.child_anchor_source_offset().expect("A reading position");
+    // A new root request can take us to root after the child request is answered.
+    let (root_ask, _root_rx) = approval_ask(None);
+    queue_permission_ask(&mut rt, &mut v, root_ask);
+    answer_key(&mut rt, &mut v, key('n'));
+    paint_approval(&rt, &mut v);
+    if buffer_has(&v, "Tab review approval") {
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        paint_approval(&rt, &mut v);
+    }
+    assert!(buffer_has(&v, "F6 View root"));
+    v.handle_crossterm(key_code(KeyCode::F(6)));
+    paint_approval(&rt, &mut v);
+    assert_eq!(v.input.buffer(), "root draft");
+    answer_key(&mut rt, &mut v, key('n'));
+    v.draw().unwrap();
+    // The root request updates the transcript generation, not the reading position.
+    let restored = v.anchor.expect("restored root reading position");
+    assert_eq!(restored.target, root.target);
+    assert_eq!(restored.point, root.point);
+    assert_eq!(
+        restored.visual.map(|(_, row)| row),
+        root.visual.map(|(_, row)| row)
+    );
+    for (path, offset) in ["/root/reviewer", "/root/b"]
+        .into_iter()
+        .zip([a_offset, b_offset])
+    {
+        v.open_live_subagent(path.into());
+        v.draw().unwrap();
+        assert_eq!(v.input.buffer(), path);
+        assert!(v.child_top_covers(offset), "{}", v.test_backend());
+    }
+    let (next, _next_rx) = approval_ask(Some("reviewer"));
+    queue_permission_ask(&mut rt, &mut v, next);
+    paint_approval(&rt, &mut v);
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    paint_approval(&rt, &mut v);
+    v.handle_crossterm(key_code(KeyCode::F(6)));
+    assert!(v.child_reading.contains_key(&deterministic_uuid("/root/b")));
+    let mut b = snapshot("b", AgentStatus::Running);
+    b.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: b });
+    assert!(v.child_reading.is_empty());
+}
+
+#[test]
+fn rail7b2_live_destination_does_not_replay_a_path_only_mirror() {
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let mut v = approval_view(100, 30, None);
+    v.note_subagent_transcript(
+        &AgentEventCorrelation {
+            root_session_id: v.root_session_id.clone(),
+            parent_session_id: Some(v.root_session_id.clone()),
+            session_id: String::new(),
+            agent_path: "/root/reviewer".into(),
+            turn_id: None,
+            tool_call_id: None,
+        },
+        &SessionEvent::TextDelta {
+            text: "PATH-ONLY-OLD-TRANSCRIPT".into(),
+        },
+    );
+    assert!(v.subagent_mirrors.contains_key("/root/reviewer"));
+    let (ask, mut rx) = approval_ask(Some("reviewer"));
+    queue_permission_ask(&mut rt, &mut v, ask);
+    paint_approval(&rt, &mut v);
+    v.handle_crossterm(key_code(KeyCode::F(6)));
+    paint_approval(&rt, &mut v);
+    assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
+    assert!(!buffer_has(&v, "PATH-ONLY-OLD-TRANSCRIPT"));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+}
+
+#[test]
+fn rail7b2_queue_edit_isolated_until_root_return() {
+    for case in [
+        "save",
+        "abort",
+        "ctrl-c",
+        "closed",
+        "changed",
+        "removed",
+        "replaced",
+        "leased",
+        "reordered",
+    ] {
+        let mut rt = crate::session_ui_tests::test_runtime();
+        let mut v = approval_view(120, 36, None);
+        v.set_input("root stash");
+        assert!(v.input.insert_image(protocol::ImageRef::path("root.png")));
+        let stash = v.input_draft();
+        open_row_for_edit(&mut v, queued_view("q", "queued"));
+        v.draw().unwrap();
+        assert_eq!(
+            v.handle_crossterm(key('e')),
+            Some(InputEvent::QueueBeginEdit("q".into()))
+        );
+        type_chars(&mut v, " unsaved");
+        assert!(v.input.insert_image(protocol::ImageRef::path("edit.png")));
+        let draft = v.input_draft();
+        let (ask, rx) = approval_ask(Some("reviewer"));
+        queue_permission_ask(&mut rt, &mut v, ask);
+        paint_approval(&rt, &mut v);
+        assert!(buffer_has(&v, "Tab review approval"));
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::Tab)), None);
+        paint_approval(&rt, &mut v);
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
+        paint_approval(&rt, &mut v);
+        assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
+        assert!(v.input.is_empty());
+        if matches!(case, "abort" | "ctrl-c") {
+            answer_key(&mut rt, &mut v, key('n'));
+            v.draw().unwrap();
+            assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+            v.draw().unwrap();
+            assert_eq!(v.active_subagent_path(), None);
+            assert_eq!(v.input_draft(), draft);
+            if case == "ctrl-c" {
+                let cancel = v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+                assert_eq!(
+                    cancel,
+                    Some(InputEvent::CtrlC {
+                        queue_edit_aborted: true,
+                        editing_prompt_id: Some("q".into()),
+                        edit_stash: Some(stash),
+                    })
+                );
+                continue;
+            }
+            assert_eq!(
+                v.handle_crossterm(key_code(KeyCode::Esc)),
+                Some(InputEvent::QueueAbortEdit { drain: true })
+            );
+            assert_eq!(v.input_draft(), stash);
+            continue;
+        }
+        if case == "closed" {
+            drop(rx);
+            settle_idle_permissions(&mut rt, &mut v);
+        } else {
+            answer_key(&mut rt, &mut v, key('y'));
+        }
+        v.draw().unwrap();
+        type_chars(&mut v, "child message");
+        let mut row = queued_view("q", "queued");
+        let queued = match case {
+            "changed" => vec![queued_view("q", "external change")],
+            "removed" => Vec::new(),
+            "replaced" => vec![queued_view("new", "replacement")],
+            "leased" => {
+                row.leased = true;
+                vec![row]
+            }
+            "reordered" => vec![queued_view("new", "another"), row],
+            _ => vec![row],
+        };
+        v.set_queue(&PromptQueueView {
+            queued,
+            running_prompt_id: Some("running".into()),
+            unconfirmed: vec![],
+        });
+        assert_eq!(v.input.buffer(), "child message");
+        let event = v.handle_crossterm(key_enter());
+        assert!(
+            matches!(&event, Some(InputEvent::SubagentSubmit { session_id, submission, .. })
+                if *session_id == deterministic_uuid("/root/reviewer") && submission.text == "child message"),
+            "{case}: {event:?}"
+        );
+        assert!(v.editing_queue.is_none());
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+        assert_eq!(v.active_subagent_path(), None);
+        if matches!(case, "save" | "closed" | "reordered") {
+            assert_eq!(v.input_draft(), draft);
+            assert!(matches!(
+                v.handle_crossterm(key_enter()),
+                Some(InputEvent::QueueEdit { prompt_id, text, image_spans, .. })
+                    if prompt_id == "q" && text == draft.text && image_spans == draft.image_spans
+            ));
+        }
+        assert!(v.editing_queue.is_none(), "{case}");
+        assert_eq!(v.input_draft(), stash, "{case}");
     }
 }

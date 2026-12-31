@@ -71,6 +71,9 @@ impl TuiView {
         mouse: MouseEvent,
         captured_at: Instant,
     ) -> Option<InputEvent> {
+        if self.approval_mouse(mouse, captured_at) {
+            return None;
+        }
         if !matches!(
             mouse.kind,
             MouseEventKind::Down(MouseButton::Left)
@@ -493,12 +496,8 @@ impl TuiView {
     /// Original overlay wheel dispatch, shared by direct and pointer wheel input.
     /// Returning false lets the event reach an activity list or the transcript.
     fn handle_overlay_wheel_at(&mut self, dir: i32, pos: Option<Position>) -> bool {
-        if self.permission.as_ref().is_some_and(|s| s.edit_preview) {
-            self.scroll_edit_diff(dir.saturating_mul(3));
-            return true;
-        }
         if self.permission.is_some() {
-            permission_overlay::scroll(self, dir.saturating_mul(3));
+            permission_overlay::scroll_preview_or_body(self, dir.saturating_mul(3));
             return true;
         }
         if let Some(state) = self.overlays.session_confirm.as_mut() {

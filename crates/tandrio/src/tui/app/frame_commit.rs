@@ -11,6 +11,7 @@ pub(super) struct FrameCommit {
     pub(super) cue_visible: bool,
     pub(super) cue_button: Rect,
     pub(super) card_layout: Option<CardLayout>,
+    pub(super) approval_entry: Option<super::permission_navigation::ApprovalEntry>,
     pub(super) offset: usize,
     pub(super) page: u16,
     pub(super) total: usize,
@@ -58,11 +59,12 @@ impl TuiView {
         self.rail_has_elapsed_rows = false;
     }
 
-    pub(crate) fn invalidate_permission_review(&mut self) {
+    pub(crate) fn invalidate_permission_input(&mut self) {
+        self.invalidate_approval_entry();
         self.permission_press = None;
         self.last_permission_click = None;
         if let Some(state) = self.permission.as_mut() {
-            state.review_presented_at = None;
+            state.actions_presented_at = None;
         }
     }
 
@@ -77,7 +79,7 @@ impl TuiView {
         self.invalidate_rail_frame();
         self.geometry.queue_selection = None;
         self.note_confirmation_frame(false, false);
-        self.invalidate_permission_review();
+        self.invalidate_permission_input();
         self.permission_frame_drawn = false;
         self.queue_interrupt = None;
         self.overlays.modal_chrome.resume_delete_target = None;
@@ -99,6 +101,7 @@ impl TuiView {
             cue_visible,
             cue_button,
             card_layout,
+            approval_entry,
             offset,
             page,
             total,
@@ -222,6 +225,7 @@ impl TuiView {
         } else {
             Rect::default()
         };
+        self.commit_approval_navigation(approval_entry);
         self.geometry.card_layout = card_layout;
         self.permission_frame_drawn = self.permission.is_some();
         if !self.subagent_view_stack.is_empty() {

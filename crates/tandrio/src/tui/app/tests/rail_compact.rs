@@ -29,7 +29,8 @@ fn rail_compact_total_filter_and_terminal_history() {
     assert!(buffer_has(&v, "Worker 0"));
     assert!(!buffer_has(&v, "Worker 1"));
     assert!(buffer_has(&v, "See all"));
-    assert!(!buffer_has(&v, "running"));
+    assert!(buffer_has(&v, "1 running"));
+    assert!(!buffer_row(&v, find_row(&v, "Worker 0").unwrap()).contains("running"));
     v.rail_subagent_group.toggle_filter(true);
     v.draw().unwrap();
     assert!(buffer_has(&v, "✓ Worker 1"));
@@ -1314,4 +1315,300 @@ fn rail_compact_collision_disambiguation_and_elapsed_stay_within_27_cols() {
         }
         assert!(UnicodeWidthStr::width(row.as_str()) <= 27, "row={row:?}");
     }
+}
+
+fn seven_agents() -> Vec<AgentSnapshot> {
+    let mut rows = agents(7, 3);
+    for (row, (name, status)) in rows.iter_mut().zip([
+        ("检查请求日志", AgentStatus::Running),
+        ("验证重试策略", AgentStatus::Running),
+        ("检查变更范围", AgentStatus::PendingInit),
+        ("运行集成测试", AgentStatus::Errored),
+        ("定位调用入口", AgentStatus::Completed),
+        ("复查旧版行为", AgentStatus::Interrupted),
+        ("核对接口文档", AgentStatus::Shutdown),
+    ]) {
+        row.task_line = Some(name.into());
+        row.status = status;
+    }
+    rows[0].segment_started_at = Some("2026-01-01T00:01:16Z".into());
+    rows[1].segment_started_at = Some("2026-01-01T00:00:00Z".into());
+    rows[1].waiting_for_approval = true;
+    rows[4].resident = false;
+    rows[4].waiting_for_approval = true;
+    rows[4].segment_started_at = rows[1].segment_started_at.clone();
+    rows
+}
+
+#[test]
+fn rail7b1_counts_before_filter() {
+    let mut v = TuiView::headless_for_test(80, 36);
+    let mut rows = seven_agents();
+    let mut old = rows[4].clone();
+    old.status = AgentStatus::Running;
+    rows.insert(0, old);
+    let mut root = running_agent("root");
+    root.canonical_path = "/root".into();
+    rows.push(root);
+    v.set_subagents(&rows);
+    v.draw().unwrap();
+    let kind = RailGroupKind::Subagents;
+    let title = |v: &TuiView| {
+        let p = control_position(v, RailControl::ToggleGroup(kind));
+        buffer_row_in(v, Rect::new(p.x, p.y, 27, 1), p.y)
+    };
+    let hits = |v: &TuiView| {
+        v.geometry
+            .rail_controls
+            .iter()
+            .filter(|(control, _)| matches!(control, RailControl::OpenSubagent(_)))
+            .count()
+    };
+    assert_eq!(title(&v), "Subagents 6     1 waiting ▾");
+    assert_eq!(hits(&v), 3);
+    click_control(&mut v, RailControl::ToggleFilter(kind));
+    assert_eq!(hits(&v), 7);
+    assert_eq!(title(&v), "Subagents 6     1 waiting ▾");
+    click_control(&mut v, RailControl::ToggleGroup(kind));
+    assert_eq!(title(&v), "Subagents 6     1 waiting ▸");
+    assert_eq!(hits(&v), 0);
+    click_control(&mut v, RailControl::ToggleGroup(kind));
+    click_control(&mut v, RailControl::ToggleFilter(kind));
+    assert_eq!(hits(&v), 3);
+    click_control(&mut v, RailControl::ToggleFilter(kind));
+    v.set_subagents(&agents(7, 0));
+    v.draw().unwrap();
+    assert_eq!(title(&v), "Subagents 7               ▾");
+    assert_eq!(hits(&v), 7);
+}
+
+fn subagent_plan(rows: &[AgentSnapshot]) -> crate::tui::rail::RailActivityGroupPlan {
+    let mut v = TuiView::headless_for_test(80, 36);
+    v.set_subagents(rows);
+    v.rail_subagent_group.filter = RailFilter::All;
+    v.plan_rail_at(36)
+        .activity_groups()
+        .find(|g| g.kind == RailGroupKind::Subagents)
+        .cloned()
+        .unwrap()
+}
+
+fn paint_group(
+    plan: &crate::tui::rail::RailActivityGroupPlan,
+    width: u16,
+    theme: ThemePreference,
+) -> Vec<Line<'static>> {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:02:00Z")
+        .unwrap()
+        .timestamp_millis();
+    activity_rail::paint_activity_group(plan, Rect::new(0, 0, width, 36), 0, now, theme).lines
+}
+#[test]
+fn rail7b1_title_prioritizes_waits_and_keeps_closed_history_accessible() {
+    let mut rows = seven_agents();
+    let title = |rows: &[AgentSnapshot]| {
+        let lines = paint_group(&subagent_plan(rows), 27, ThemePreference::Oscura);
+        line_text(&lines[0])
+    };
+    rows[2].waiting_for_approval = true;
+    assert_eq!(title(&rows), "Subagents 6     2 waiting ▾");
+    rows[2].waiting_for_approval = false;
+    rows[1].waiting_for_approval = false;
+    assert_eq!(title(&rows), "Subagents 6     2 running ▾");
+    assert_eq!(title(&rows[2..]), "Subagents 4    1 starting ▾");
+    let closed = paint_group(&subagent_plan(&rows[6..]), 27, ThemePreference::Oscura);
+    assert_eq!(line_text(&closed[0]), "Subagents 0               ▾");
+    assert!(line_text(&closed[1]).ends_with("closed"));
+}
+
+#[test]
+fn rail7b1_status_and_elapsed() {
+    let mut rows = seven_agents();
+    let plan = subagent_plan(&rows);
+    let lines = paint_group(&plan, 27, ThemePreference::Oscura);
+    assert_eq!(line_text(&lines[2]), "◆ 验证重试策略 2m  approval");
+    assert_eq!(line_text(&lines[1]), "⠋ 检查请求日志          44s");
+    assert_eq!(line_text(&lines[3]), "◌ 检查变更范围");
+    assert_eq!(line_text(&lines[4]), "! 运行集成测试       failed");
+    assert_eq!(line_text(&lines[5]), "✓ 定位调用入口");
+    assert_eq!(line_text(&lines[7]), "○ 核对接口文档       closed");
+    rows[1].segment_started_at = Some("2025-12-31T23:52:00Z".into());
+    let elapsed = paint_group(&subagent_plan(&rows), 27, ThemePreference::Oscura);
+    assert_eq!(line_text(&elapsed[2]), "◆ 验证重试策略 10m approval");
+    rows[1].segment_started_at = Some("invalid".into());
+    rows[1].status = AgentStatus::PendingInit;
+    let lines = paint_group(&subagent_plan(&rows), 27, ThemePreference::Oscura);
+    assert_eq!(line_text(&lines[2]), "◆ 验证重试策略     approval");
+}
+
+#[test]
+fn rail7b1_interrupted_and_status_colors() {
+    use ratatui::buffer::Buffer;
+    use ratatui::widgets::Widget;
+    let plan = subagent_plan(&seven_agents());
+    for theme in [
+        ThemePreference::Oscura,
+        ThemePreference::Paper,
+        ThemePreference::NeonPink,
+        ThemePreference::KittyPink,
+        ThemePreference::Terminal,
+    ] {
+        let lines = paint_group(&plan, 27, theme);
+        assert_eq!(line_text(&lines[6]), "■ 复查旧版行为  interrupted");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 27, 8));
+        for (y, line) in lines.into_iter().take(8).enumerate() {
+            line.render(Rect::new(0, y as u16, 27, 1), &mut buf);
+        }
+        let c = theme.colors();
+        let (diamond, approval) = match theme {
+            ThemePreference::Oscura => ((255, 218, 69), (255, 218, 69)),
+            ThemePreference::Paper => ((181, 138, 0), (128, 99, 0)),
+            _ => (c.writing, c.writing),
+        };
+        for (y, icon, name) in [
+            (1, c.running, c.fg),
+            (2, diamond, c.fg),
+            (3, c.muted, c.fg),
+            (4, c.accent_error, c.accent_error),
+            (5, c.accent_success, c.muted),
+            (6, c.muted, c.muted),
+            (7, c.muted, c.muted),
+        ] {
+            assert_eq!(buf[(0, y)].fg, rgb(icon), "{theme:?} icon {y}");
+            assert_eq!(buf[(2, y)].fg, rgb(name), "{theme:?} name {y}");
+        }
+        for (x, y, expected) in [
+            (24, 1, c.muted),
+            (19, 2, approval),
+            (15, 2, c.muted),
+            (21, 4, c.accent_error),
+            (16, 6, c.muted),
+            (21, 7, c.muted),
+        ] {
+            assert_eq!(buf[(x, y)].fg, rgb(expected), "{theme:?} ({x},{y})");
+        }
+    }
+}
+
+#[test]
+fn rail7b1_zero_width_prefix_reserves_visible_name_before_elapsed() {
+    let mut rows = agents(2, 2);
+    for (row, id) in rows.iter_mut().zip(["reviewer01", "reviewer02"]) {
+        row.canonical_path = format!("/root/{id}");
+        row.task_line = Some("\u{200b}验证重试策略".into());
+        row.waiting_for_approval = true;
+        row.segment_started_at = Some("2026-01-01T00:00:00Z".into());
+    }
+    let plan = subagent_plan(&rows);
+    for (width, name) in [(27, "\u{200b}验…"), (26, "\u{200b}验")] {
+        let lines = paint_group(&plan, width, ThemePreference::Oscura);
+        assert_eq!(
+            line_text(&lines[1]),
+            format!("◆ {name} (reviewer01) approval")
+        );
+        assert_eq!(lines[1].width(), width as usize);
+    }
+}
+
+#[test]
+fn rail7b1_widths_preserve_identity_and_whole_words() {
+    let mut rows = agents(2, 2);
+    for (row, id) in rows.iter_mut().zip(["a", "b"]) {
+        row.canonical_path = format!("/root/{id}");
+        row.task_line = Some("\x1b[31me\u{301}界👩‍💻很长的同名任务名称".into());
+        row.waiting_for_approval = true;
+        row.segment_started_at = Some("2026-01-01T00:00:00Z".into());
+    }
+    let mut plan = subagent_plan(&rows);
+    for width in 1..=27 {
+        let lines = paint_group(&plan, width, ThemePreference::Paper);
+        let title = line_text(&lines[0]);
+        assert!(
+            lines[0].width() <= width as usize && title.ends_with('▾'),
+            "{width}: {title}"
+        );
+        assert_eq!(title.contains(" 2 waiting "), width >= 23);
+        for (line, suffix) in lines[1..=2].iter().zip([" (a)", " (b)"]) {
+            let text = line_text(line);
+            assert!(
+                line.width() <= width as usize && text.starts_with('◆'),
+                "{width}: {text}"
+            );
+            assert_eq!(text.contains(suffix), width >= 7, "{width}: {text}");
+            assert_eq!(text.contains(" approval"), width >= 16, "{width}: {text}");
+            assert_eq!(
+                text.contains(&format!("{suffix} 2m")) && text.ends_with(" approval"),
+                width >= 19,
+                "{width}: {text}"
+            );
+            let identity = text
+                .trim_end_matches(" approval")
+                .trim_end()
+                .trim_end_matches(" 2m")
+                .trim_end_matches(suffix)
+                .trim_start_matches('◆')
+                .trim_start()
+                .trim_end_matches('…');
+            assert!(
+                plan.rows[0]
+                    .label
+                    .graphemes(true)
+                    .take(identity.graphemes(true).count())
+                    .eq(identity.graphemes(true)),
+                "{width}: {text}"
+            );
+            if width >= 3 {
+                assert!(identity.starts_with("e\u{301}"), "{width}: {text}");
+            }
+        }
+    }
+    let chinese = subagent_plan(&seven_agents());
+    let lines = paint_group(&chinese, 4, ThemePreference::Paper);
+    assert_eq!(line_text(&lines[2]), "◆ 验");
+    let lines = paint_group(&chinese, 13, ThemePreference::Paper);
+    assert_eq!(line_text(&lines[2]), "◆ 验 approval");
+    plan.total = None;
+    let lines = paint_group(&plan, 27, ThemePreference::Paper);
+    assert_eq!(line_text(&lines[0]), "Subagents                 ▾");
+}
+
+#[test]
+fn rail7b1_resize_keeps_only_visible_targets() {
+    let mut v = TuiView::headless_for_test(80, 36);
+    v.set_subagents(&seven_agents());
+    let sizes = [
+        (40, 12),
+        (55, 14),
+        (77, 24),
+        (78, 24),
+        (80, 24),
+        (120, 36),
+        (20, 6),
+        (20, 7),
+        (80, 0),
+    ];
+    for (w, h) in sizes.into_iter().chain(sizes.into_iter().rev()) {
+        resize_view(&mut v, w, h);
+        let expected = if w >= 78 && h > 0 { 3 } else { 0 };
+        let hits = v
+            .geometry
+            .rail_controls
+            .iter()
+            .filter(|(c, _)| matches!(c, RailControl::OpenSubagent(_)))
+            .count();
+        assert_eq!(hits, expected, "{w}x{h}");
+        assert_eq!(v.active_subagent_path(), None);
+    }
+}
+
+#[test]
+fn rail7b1_background_title_retains_legacy_count_when_narrow() {
+    let v = mouse_fixture();
+    let frame = v.plan_rail_at(30);
+    let tasks = frame
+        .activity_groups()
+        .find(|g| g.kind == RailGroupKind::BackgroundTasks)
+        .unwrap();
+    let lines = paint_group(tasks, 4, ThemePreference::Paper);
+    assert_eq!(line_text(&lines[0]), " 32▾");
 }

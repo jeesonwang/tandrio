@@ -212,7 +212,7 @@ fn size_permission_blocks_approval_when_rail_collapse_hides_command() {
 }
 
 #[test]
-fn size_permission_layout_matches_visible_context_with_panels() {
+fn size_permission_availability_matches_layout_with_panels() {
     for width in [20, 40, 77, 78, 80, 120] {
         for height in 7..27 {
             for multiline in [false, true] {
@@ -221,7 +221,7 @@ fn size_permission_layout_matches_visible_context_with_panels() {
                 v.set_permission_ask(Some(("bash", &"command-part ".repeat(40))));
                 v.draw().unwrap();
                 assert_eq!(
-                    permission_overlay::context_visible(&v),
+                    permission_overlay::unavailable_hint(&v).is_none(),
                     v.geometry.card_layout.as_ref().unwrap().body.height > 0,
                     "{width}x{height}, multiline={multiline}"
                 );

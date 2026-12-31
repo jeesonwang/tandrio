@@ -15,6 +15,7 @@ mod navigation;
 mod notifications;
 mod overlay_commands;
 mod paint_line;
+mod permission_navigation;
 mod policy;
 mod queue;
 mod queue_edit;
@@ -182,6 +183,11 @@ fn esc_arm_hint(arm: EscArm) -> Option<&'static str> {
 enum EscPolicy {
     NotEsc,
     Handled(Option<InputEvent>),
+}
+
+struct SuspendedQueueEdit {
+    prompt_id: String,
+    draft: ComposerDraft,
 }
 
 pub struct QueueEditSession {
@@ -423,8 +429,11 @@ pub struct TuiView {
     queued: Vec<QueuedPromptView>,
     queue_interrupt: Option<queue_edit::QueueInterrupt>,
     pub(crate) editing_queue: Option<QueueEditSession>,
+    suspended_queue_edit: Option<SuspendedQueueEdit>,
     pub(crate) permission: Option<PermissionCardState>,
     pub(crate) permission_frame_drawn: bool,
+    approval_navigation: permission_navigation::ApprovalNavigation,
+    child_reading: HashMap<String, subagent_transcript::ChildReading>,
     pub(crate) question: Option<question_overlay::QuestionCardState>,
     last_question_shortcut: Option<(KeyCode, Instant)>,
     subagents: Vec<tools::AgentSnapshot>,
@@ -693,8 +702,11 @@ impl TuiView {
             queued: Vec::new(),
             queue_interrupt: None,
             editing_queue: None,
+            suspended_queue_edit: None,
             permission: None,
             permission_frame_drawn: false,
+            approval_navigation: Default::default(),
+            child_reading: HashMap::new(),
             question: None,
             last_question_shortcut: None,
             subagents: Vec::new(),

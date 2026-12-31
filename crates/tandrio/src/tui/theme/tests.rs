@@ -62,9 +62,14 @@ fn oscura_palette_matches_the_role_constants() {
     assert_eq!(oscura.writing, WRITING);
     assert_eq!(oscura.slash_sel, SLASH_SEL);
     assert_eq!(BG_RESET, Some(oscura.background));
-    assert_eq!(todo_palette(ThemePreference::Oscura), oscura.todo());
+    assert_eq!(oscura.todo().in_progress_bg, oscura.select_bg);
+    let todo = TodoPalette {
+        in_progress_bg: (0x25, 0x21, 0x34),
+        ..oscura.todo()
+    };
+    assert_eq!(todo_palette(ThemePreference::Oscura), todo);
     assert_eq!(queue_palette(ThemePreference::Oscura), oscura.queue());
-    assert_eq!(todo_palette(ThemePreference::Terminal), oscura.todo());
+    assert_eq!(todo_palette(ThemePreference::Terminal), todo);
     assert_eq!(queue_palette(ThemePreference::Terminal), oscura.queue());
 }
 
@@ -165,6 +170,29 @@ fn terminal_and_oscura_share_the_queue_palette() {
 }
 
 #[test]
+fn rail7a_todo_colors_are_readable_across_themes() {
+    for theme in [
+        ThemePreference::Oscura,
+        ThemePreference::Terminal,
+        ThemePreference::Paper,
+        ThemePreference::NeonPink,
+        ThemePreference::KittyPink,
+    ] {
+        let todo = todo_palette(theme);
+        let colors = theme.colors();
+        if matches!(
+            theme,
+            ThemePreference::NeonPink | ThemePreference::KittyPink
+        ) {
+            assert_eq!(todo.in_progress_bg, colors.select_bg);
+        }
+        assert_eq!(todo.completed, colors.accent_success);
+        assert_readable_contrast(theme, todo.in_progress, todo.in_progress_bg);
+        assert_readable_contrast(theme, todo.completed, colors.background);
+    }
+}
+
+#[test]
 fn terminal_and_oscura_share_the_todo_palette() {
     let oscura = todo_palette(ThemePreference::Oscura);
     assert_eq!(todo_palette(ThemePreference::Terminal), oscura);
@@ -176,6 +204,8 @@ fn terminal_and_oscura_share_the_todo_palette() {
             header_title: ACCENT_PRIMARY,
             pending: FG,
             in_progress: TODO_IN_PROGRESS,
+            in_progress_bg: (0x25, 0x21, 0x34),
+            completed: OSCURA.accent_success,
             dim: DIM,
         }
     );

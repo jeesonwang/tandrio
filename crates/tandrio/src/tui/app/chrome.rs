@@ -450,7 +450,7 @@ impl TuiView {
                 )
             } else if state.guidance_active {
                 ActionHints::new("Enter send · Esc back", "Esc back")
-            } else if !permission_overlay::context_visible(self) {
+            } else if permission_overlay::unavailable_hint(self).is_some() {
                 ActionHints::single("n/Esc deny")
             } else {
                 let allow_session = state.can_allow_session && state.requirement.allows_reusable();

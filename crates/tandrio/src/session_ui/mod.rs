@@ -124,9 +124,20 @@ pub(crate) trait TerminalEvents {
 
     fn edit_before_approval(&mut self, _event: &crossterm::event::Event, _active: uuid::Uuid) {}
 
+    fn can_interrupt_transition(
+        &self,
+        _id: uuid::Uuid,
+        _event: &crossterm::event::Event,
+        _at: Instant,
+    ) -> bool {
+        false
+    }
+
     fn clear_stale_left_release(&mut self) {}
 
     fn permission_shortcut_blocked(&mut self, _prompt_id: uuid::Uuid) {}
+
+    fn permission_shortcut_held(&mut self, _prompt_id: uuid::Uuid) {}
 }
 
 impl TerminalEvents for NullView {}
@@ -155,6 +166,20 @@ impl TerminalEvents for TuiView {
 
     fn permission_shortcut_blocked(&mut self, prompt_id: uuid::Uuid) {
         self.show_permission_shortcut_hint(prompt_id);
+    }
+
+    fn permission_shortcut_held(&mut self, prompt_id: uuid::Uuid) {
+        self.show_permission_hold_hint(prompt_id);
+    }
+
+    fn can_interrupt_transition(
+        &self,
+        id: uuid::Uuid,
+        event: &crossterm::event::Event,
+        at: Instant,
+    ) -> bool {
+        self.permission.as_ref().and_then(|card| card.prompt_id) == Some(id)
+            && self.fresh_transition_cancel(event, at)
     }
 
     fn clear_stale_left_release(&mut self) {

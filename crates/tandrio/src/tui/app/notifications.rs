@@ -196,13 +196,24 @@ impl TuiView {
     }
 
     pub(crate) fn show_permission_shortcut_hint(&mut self, prompt_id: uuid::Uuid) {
+        self.permission_key_hint(prompt_id, "Press Tab, then retry the permission shortcut");
+    }
+
+    pub(crate) fn show_permission_hold_hint(&mut self, prompt_id: uuid::Uuid) {
+        self.permission_key_hint(prompt_id, "Release key, wait 1s, then retry");
+    }
+
+    fn permission_key_hint(&mut self, prompt_id: uuid::Uuid, hint: &str) {
         if self.permission.as_ref().and_then(|card| card.prompt_id) == Some(prompt_id) {
-            self.post_notice(
-                "Press Tab, then retry the permission shortcut",
-                Duration::from_secs(4),
-                ToastKind::Info,
-                NoticeSource::PermissionShortcut(prompt_id),
-            );
+            let source = NoticeSource::PermissionShortcut(prompt_id);
+            if self
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.source == source && toast.text == hint)
+            {
+                return;
+            }
+            self.post_notice(hint, Duration::from_secs(4), ToastKind::Info, source);
         }
     }
 

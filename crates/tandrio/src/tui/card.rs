@@ -116,7 +116,7 @@ pub(crate) struct PermissionChoice {
 }
 
 impl PermissionChoice {
-    pub(crate) fn requires_review(self) -> bool {
+    pub(crate) fn requires_content(self) -> bool {
         self.key != 'n'
     }
 
@@ -181,7 +181,8 @@ pub(crate) struct PermissionCardState {
     pub(crate) can_guide: bool,
     pub(crate) grant_label: Option<String>,
     pub(crate) mcp_display: Option<tools::McpDisplay>,
-    pub(crate) review_presented_at: Option<std::time::Instant>,
+    /// Input captured before the active card's first usable frame is stale.
+    pub(crate) actions_presented_at: Option<std::time::Instant>,
     /// Latched for this prompt until the user explicitly enters review.
     pub(crate) focus: PermissionFocus,
     pub(crate) guidance_active: bool,
@@ -190,6 +191,13 @@ pub(crate) struct PermissionCardState {
     pub(crate) summary: String,
     pub(crate) source_agent_id: Option<String>,
     pub(crate) source_agent_path: Option<String>,
+    pub(crate) source_session_id: Option<String>,
+    pub(crate) root_session_id: String,
+    pub(crate) pending_count: usize,
+    pub(crate) root_edit_entry: Option<super::EntryId>,
+    /// Only Some(true) replaces the inline preview with a fully visible root diff.
+    /// None means the current transcript cannot supply the preview.
+    pub(crate) root_edit_visible: Option<bool>,
     pub(crate) classifier_reason: Option<String>,
     pub(crate) command: Option<String>,
     pub(crate) details: Option<String>,
@@ -197,8 +205,6 @@ pub(crate) struct PermissionCardState {
     pub(crate) edit_preview: bool,
     /// Diff carried by this prompt when the visible transcript does not own the edit.
     pub(crate) inline_edit: Vec<super::tool_display::ToolLogicalLine>,
-    /// End of the contiguous prefix actually painted at the current edit width.
-    pub(crate) edit_seen_end: usize,
     pub(crate) body_scroll: usize,
     pub(crate) selected: usize,
     pub(crate) hovered: Option<usize>,
@@ -213,7 +219,7 @@ impl PermissionCardState {
             can_guide: false,
             grant_label: None,
             mcp_display: None,
-            review_presented_at: None,
+            actions_presented_at: None,
             focus: PermissionFocus::Review,
             guidance_active: false,
             guidance_editor: super::overlays::rename::RenameState {
@@ -224,13 +230,17 @@ impl PermissionCardState {
             summary: summary.to_string(),
             source_agent_id: None,
             source_agent_path: None,
+            source_session_id: None,
+            root_session_id: String::new(),
+            pending_count: 0,
+            root_edit_entry: None,
+            root_edit_visible: None,
             classifier_reason: None,
             command: (tool_name == "bash").then(|| summary.to_string()),
             details: None,
             expanded: false,
             edit_preview: false,
             inline_edit: Vec::new(),
-            edit_seen_end: 0,
             body_scroll: 0,
             selected: 0,
             hovered: None,
@@ -238,6 +248,10 @@ impl PermissionCardState {
     }
 
     pub(crate) fn header_tool_line(&self) -> String {
+        self.header_tool_line_in(usize::MAX, false)
+    }
+
+    pub(crate) fn header_tool_line_in(&self, width: usize, in_child: bool) -> String {
         let mcp_label;
         let tool = match self.mcp_display.as_ref() {
             Some(mcp) => {
@@ -251,8 +265,21 @@ impl PermissionCardState {
             .as_deref()
             .filter(|s| !s.is_empty())
             .or_else(|| self.source_agent_id.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| (in_child && self.source_agent_id.is_none()).then_some("/root"))
         {
-            Some(agent) => format!("{tool} · {agent}"),
+            Some(agent) => {
+                let reserved = " · ".width() + agent.width();
+                if reserved >= width {
+                    return truncate_width(agent, width);
+                }
+                let budget = width - reserved;
+                if tool.width() <= budget {
+                    format!("{tool} · {agent}")
+                } else {
+                    format!("{}… · {agent}", truncate_width(tool, budget - 1))
+                }
+            }
+            None if tool.width() > width => truncate_width(tool, width),
             None => tool.to_string(),
         }
     }
@@ -277,7 +304,7 @@ impl PermissionCardState {
         &self,
         theme: ThemePreference,
         inner_width: usize,
-        review_blocked: bool,
+        content_unavailable: bool,
     ) -> Vec<PermissionOptionRenderRow> {
         let colors = theme.colors();
         if self.guidance_active {
@@ -337,7 +364,7 @@ impl PermissionCardState {
             inner_width,
             (self.focus == PermissionFocus::Review).then_some(self.selected),
             self.hovered,
-            review_blocked,
+            content_unavailable,
         )
     }
 
@@ -366,11 +393,6 @@ impl PermissionCardState {
         }
     }
 
-    pub(crate) fn reset_body_scroll(&mut self) {
-        self.body_scroll = 0;
-        self.edit_seen_end = 0;
-    }
-
     pub(crate) fn scroll_by(&mut self, delta: i32, visible: usize, body_len: usize) {
         let max = body_len.saturating_sub(visible);
         if delta < 0 {
@@ -381,11 +403,6 @@ impl PermissionCardState {
             self.body_scroll = self.body_scroll.saturating_add(delta as usize).min(max);
         }
         self.body_scroll = self.body_scroll.min(max);
-        if self.edit_preview {
-            // Several inputs can arrive before a redraw. Never jump past a
-            // page the terminal hasn't presented yet.
-            self.body_scroll = self.body_scroll.min(self.edit_seen_end);
-        }
     }
 }
 
@@ -571,7 +588,7 @@ pub(crate) fn permission_option_rows(
     inner_width: usize,
     selected: Option<usize>,
     hovered: Option<usize>,
-    review_blocked: bool,
+    content_unavailable: bool,
 ) -> Vec<PermissionOptionRenderRow> {
     let colors = theme.colors();
     if inner_width == 0 {
@@ -579,7 +596,7 @@ pub(crate) fn permission_option_rows(
     }
     let mut rows = Vec::new();
     for (index, choice) in choices.iter().enumerate() {
-        let blocked = review_blocked && choice.requires_review();
+        let blocked = content_unavailable && choice.requires_content();
         let is_selected = !blocked && selected == Some(index);
         let is_hovered = !blocked && hovered == Some(index);
         let row_bg = if is_selected {
@@ -2005,6 +2022,7 @@ pub(crate) fn render_permission_card(
     header_lines: &[String],
     body_lines: &[Line<'static>],
     footer_rows: &[PermissionOptionRenderRow],
+    title: &str,
 ) {
     let colors = theme.colors();
     if layout.outer.width == 0 || layout.outer.height == 0 {
@@ -2039,10 +2057,7 @@ pub(crate) fn render_permission_card(
         let mut rows = Vec::with_capacity(layout.header.height as usize);
         if layout.header.height >= 1 {
             rows.push(Line::from(Span::styled(
-                truncate_width(
-                    permission_title(layout.outer.width),
-                    layout.header.width as usize,
-                ),
+                truncate_width(title, layout.header.width as usize),
                 Style::default()
                     .fg(rgb(colors.fg))
                     .bg(rgb(colors.permission_bg))

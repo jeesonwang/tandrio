@@ -19,7 +19,7 @@ impl TuiView {
         slash: Option<&SlashLayout>,
         slash_entries: &[SlashEntryView],
         mention_open: bool,
-        review_blocked: bool,
+        content_unavailable: bool,
     ) -> CardPresentation {
         let colors = self.theme.colors();
         // Keep selection visible without color and separate it from the active
@@ -56,7 +56,8 @@ impl TuiView {
             let perm_inner = permission_content_width(screen.card.width as usize);
             card_header_lines = vec![state.header_tool_line()];
             card_body_lines = permission_overlay::body_rows(self.theme, state, perm_inner);
-            card_permission_footer_rows = state.footer_rows(self.theme, perm_inner, review_blocked);
+            card_permission_footer_rows =
+                state.footer_rows(self.theme, perm_inner, content_unavailable);
             let footer_owners: Vec<usize> = card_permission_footer_rows
                 .iter()
                 .map(|row| row.option_index)
