@@ -15,7 +15,7 @@ pub(super) struct ApprovalEntry {
     root: String,
     origin: ApprovalTarget,
     target: ApprovalTarget,
-    rect: Rect,
+    rect: Option<Rect>,
 }
 
 #[derive(Default)]
@@ -198,7 +198,7 @@ impl TuiView {
     pub(super) fn approval_entry(
         &self,
         target: ApprovalTarget,
-        rect: Rect,
+        rect: Option<Rect>,
     ) -> Option<ApprovalEntry> {
         Some(ApprovalEntry {
             prompt_id: self.permission.as_ref()?.prompt_id?,
@@ -323,7 +323,9 @@ impl TuiView {
         let hit = nav
             .entry
             .as_ref()
-            .filter(|(e, at)| e.rect.contains(pos) && captured_at >= *at);
+            .filter(|(_, at)| captured_at >= *at)
+            .and_then(|(entry, _)| entry.rect)
+            .filter(|rect| rect.contains(pos));
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let double = nav.last_click.is_some_and(|(rect, at)| {
@@ -345,8 +347,7 @@ impl TuiView {
             MouseEventKind::Up(MouseButton::Left) if nav.captured => {
                 nav.captured = false;
                 let armed = std::mem::take(&mut nav.armed);
-                if let Some((entry, _)) = hit.filter(|_| armed) {
-                    let rect = entry.rect;
+                if let Some(rect) = hit.filter(|_| armed) {
                     if self.activate_approval_navigation(captured_at) {
                         self.approval_navigation.last_click = Some((rect, captured_at));
                     }

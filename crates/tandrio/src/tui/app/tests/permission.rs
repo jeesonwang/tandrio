@@ -4447,6 +4447,27 @@ mod rail7b2_tests {
     }
 
     #[test]
+    fn rail7b2_hidden_label_is_keyboard_only() {
+        let mut rt = test_runtime();
+        let mut v = approval_view(20, 7, None);
+        let (ask, mut rx) = approval_ask(Some("reviewer"));
+        queue_permission_ask(&mut rt, &mut v, ask);
+        let stale = Instant::now();
+        paint_approval(&rt, &mut v);
+        assert!(!buffer_has(&v, "F6"));
+        assert_eq!(v.handle_crossterm_at(key_code(KeyCode::F(6)), stale), None);
+        let header = v.geometry.card_layout.as_ref().unwrap().header;
+        let x = header.right() - 1;
+        v.handle_crossterm(mouse_down(x, header.y));
+        v.handle_crossterm(mouse_up(x, header.y));
+        assert_eq!(v.active_subagent_path(), None);
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
+        assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
+        assert_eq!(v.handle_crossterm(key('y')), None);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
     fn rail7b2_geometry() {
         let mut rt = test_runtime();
         let mut v = approval_view(120, 36, None);
@@ -4480,19 +4501,21 @@ mod rail7b2_tests {
             if w <= 55 {
                 assert!(!text.contains("more pending"));
             }
-            if w == 40 || w == 55 {
-                assert!(text.contains("Esc deny"), "{text}");
+            if h > 0 && w <= 55 {
+                if w >= 40 {
+                    assert!(text.contains("Esc deny"), "{text}");
+                }
                 for path in [Some("/root/reviewer"), None] {
                     assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
                     assert_eq!(v.active_subagent_path(), path, "{text}");
                     paint_approval(&rt, &mut v);
-                    assert_eq!(buffer_text(&v).matches("F6 ").count(), 1);
+                    assert_eq!(buffer_text(&v).matches("F6 ").count(), usize::from(w >= 40));
                 }
             }
             if h == 6 {
                 assert!(text.contains("Resize"), "{text}");
             }
-            if w == 20 {
+            if h == 0 {
                 v.handle_crossterm(key_code(KeyCode::F(6)));
                 assert_eq!(v.active_subagent_path(), None);
             }

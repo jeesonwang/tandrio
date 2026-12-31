@@ -501,9 +501,10 @@ impl TuiView {
                     vec![self.approval_tool_line(state, layout.header.width as usize)];
             }
             let title = self.approval_heading(layout, permission_hint);
+            // F6 belongs to the reviewed request even when only the safety hints fit.
             let target = self
                 .approval_target()
-                .filter(|_| startup.is_none() && self.height >= 7 && self.width >= 20);
+                .filter(|_| startup.is_none() && !layout.outer.is_empty());
             let hint = action_line
                 .as_ref()
                 .map(ToString::to_string)
@@ -513,7 +514,9 @@ impl TuiView {
                 layout.header,
                 &hint,
                 action_area,
-                target.as_ref(),
+                target
+                    .as_ref()
+                    .filter(|_| self.height >= 7 && self.width >= 20),
                 state.pending_count,
             );
             if let (Some(line), Some(suffix)) = (&mut action_line, chrome.hint_suffix) {
@@ -523,9 +526,7 @@ impl TuiView {
                 ));
             }
             approval_title = chrome.title;
-            approval_entry = target
-                .zip(chrome.nav_rect)
-                .and_then(|(target, rect)| self.approval_entry(target, rect));
+            approval_entry = target.and_then(|target| self.approval_entry(target, chrome.nav_rect));
         }
         let actions_visible = action_line.is_some();
         let question_visible = self.permission.is_none()
