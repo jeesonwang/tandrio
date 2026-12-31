@@ -411,7 +411,7 @@ impl TuiView {
             {
                 if key.code == KeyCode::Tab && key.modifiers.is_empty() {
                     if self.permission_frame_drawn && key.kind == KeyEventKind::Press {
-                        self.invalidate_permission_review();
+                        self.invalidate_permission_input();
                         if let Some(state) = self.permission.as_mut() {
                             state.focus = PermissionFocus::Review;
                         }
@@ -422,10 +422,10 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
-                self.invalidate_permission_review();
+                self.invalidate_permission_input();
                 if let Some(state) = self.permission.as_mut() {
                     state.expanded = !state.expanded;
-                    state.reset_body_scroll();
+                    state.body_scroll = 0;
                     self.permission_text_selection = None;
                 }
                 None
@@ -553,7 +553,7 @@ impl TuiView {
                 self.invalidate_rail_frame();
                 self.geometry.queue_selection = None;
                 self.note_confirmation_frame(false, false);
-                self.invalidate_permission_review();
+                self.invalidate_permission_input();
                 self.width = w;
                 self.height = h;
                 self.text_selection = None;

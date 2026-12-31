@@ -59,12 +59,12 @@ impl TuiView {
         self.rail_has_elapsed_rows = false;
     }
 
-    pub(crate) fn invalidate_permission_review(&mut self) {
+    pub(crate) fn invalidate_permission_input(&mut self) {
         self.invalidate_approval_entry();
         self.permission_press = None;
         self.last_permission_click = None;
         if let Some(state) = self.permission.as_mut() {
-            state.review_presented_at = None;
+            state.actions_presented_at = None;
         }
     }
 
@@ -79,7 +79,7 @@ impl TuiView {
         self.invalidate_rail_frame();
         self.geometry.queue_selection = None;
         self.note_confirmation_frame(false, false);
-        self.invalidate_permission_review();
+        self.invalidate_permission_input();
         self.permission_frame_drawn = false;
         self.queue_interrupt = None;
         self.overlays.modal_chrome.resume_delete_target = None;

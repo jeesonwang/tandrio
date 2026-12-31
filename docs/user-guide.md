@@ -202,8 +202,9 @@ While reviewing, press `F6` or click its label to view the requesting subagent.
 From that conversation, or for a root request, the shortcut returns to root.
 The shortcut also works from a historical conversation and when the label
 does not fit. Only visible labels are clickable.
-Switching conversations keeps the same request open and restarts review from
-the beginning. Page through the request again before allowing it.
+Switching conversations keeps the request open and preserves your place
+in the card as far as the new layout allows. Use the new view's controls
+after the switch. Keystrokes and clicks from the previous view are ignored.
 
 | Key | Action |
 | --- | --- |
@@ -222,12 +223,20 @@ the beginning. Page through the request again before allowing it.
 | `Esc` | Deny the request, or leave the guidance editor |
 | `Ctrl+C` | Cancel the request |
 
-Allow, session-allow, guidance, numbered, and `Enter` submissions only take
-effect once the card has been drawn with the choice fully visible; if the
-footer asks you to resize or page, review the request first. Deny (`n` or
-`Esc`) always works. While editing guidance, a basic set of text editing keys
-applies (typing, `Backspace`, `Delete`, `←`, `→`, `Home`, `End`). Press
-`Enter` to submit non-empty guidance and `Esc` to leave the guidance editor.
+You can allow a command or edit from the first page. On a small screen,
+the first page may show only a warning or explanation. Use `PageUp` and
+`PageDown` to inspect the full command or edit.
+Paging and switching conversations do not change the available choices.
+Keyboard shortcuts work even when a choice is outside the visible area.
+
+If the card says `Resize`, enlarge the terminal to show the request.
+`Incomplete arguments` means the MCP request lacks displayable argument
+values. You can still deny either request with `n` or `Esc`, but you
+cannot allow it while that warning is shown.
+
+While editing guidance, use `Backspace`, `Delete`, `←`, `→`, `Home` and
+`End` to edit the text. Press `Enter` to submit non-empty guidance and
+`Esc` to leave the guidance editor.
 
 For how Tandrio remembers trusted and restricted directories, see
 [Workspace trust](configuration.md#workspace-trust).

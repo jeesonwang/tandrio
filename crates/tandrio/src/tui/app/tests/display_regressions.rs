@@ -40,7 +40,7 @@ fn display_selected_message_border_stays_in_left_column() {
 }
 
 #[test]
-fn display_permission_context_matches_painted_body() {
+fn display_permission_availability_matches_painted_body() {
     let mut mismatches = Vec::new();
     for width in [78, 80, 100, 120] {
         for height in 7..26 {
@@ -52,10 +52,10 @@ fn display_permission_context_matches_painted_body() {
                     v.set_permission_ask(Some(("bash", &"a".repeat(len))));
                     v.set_input(&vec!["y"; input_lines].join("\n"));
                     v.draw().unwrap();
-                    let visible = permission_overlay::context_visible(&v);
+                    let visible = permission_overlay::unavailable_hint(&v).is_none();
                     let body = v.geometry.card_layout.as_ref().map_or(0, |l| l.body.height);
                     if visible != (body > 0) {
-                        mismatches.push(format!("{width}x{height}, text={len}, input={input_lines}: context_visible={visible}, body={body}, rail={:?}", v.geometry.rail_area));
+                        mismatches.push(format!("{width}x{height}, text={len}, input={input_lines}: available={visible}, body={body}, rail={:?}", v.geometry.rail_area));
                     }
                 }
             }

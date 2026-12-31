@@ -777,7 +777,7 @@ impl TuiView {
                     self.sync_queue_card_slot();
                 }
             }
-            self.reset_approval_after_view_change();
+            self.invalidate_approval_view();
         }
         // List refreshes and individual updates must freeze the same history.
         let unloaded: Vec<_> = self

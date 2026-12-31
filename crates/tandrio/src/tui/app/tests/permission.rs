@@ -507,33 +507,21 @@ fn tiny_permission_card_keeps_keyboard_selection_visible() {
 }
 
 #[test]
-fn permission_shortcuts_require_the_requested_option_on_screen() {
+fn permission_shortcuts_do_not_depend_on_footer_scroll() {
     let mut v = TuiView::headless_for_test(20, 7);
     v.set_permission_ask(Some(("bash", "echo")));
     for _ in 0..3 {
         v.handle_crossterm(key_code(KeyCode::Down));
     }
     v.draw().unwrap();
-    assert!(
-        permission_overlay::context_visible(&v),
-        "{}",
-        v.test_backend()
-    );
+    assert!(permission_overlay::unavailable_hint(&v).is_none());
     assert!(!card_has(&v, "Allow"), "{}", v.test_backend());
-    let queued = Instant::now();
-    for ch in ['y', 'a', '1', '2'] {
-        assert_eq!(v.handle_crossterm(key(ch)), None);
+    for (ch, line) in [('y', "y"), ('a', "a"), ('1', "y"), ('2', "a")] {
+        assert_eq!(
+            v.handle_crossterm(key(ch)),
+            Some(InputEvent::Line(line.into()))
+        );
     }
-    for _ in 0..3 {
-        v.handle_crossterm(key_code(KeyCode::Up));
-    }
-    assert_eq!(v.handle_crossterm(key_enter()), None);
-    v.draw().unwrap();
-    assert_eq!(v.handle_crossterm_at(key_enter(), queued), None);
-    assert_eq!(
-        v.handle_crossterm(key_enter()),
-        Some(InputEvent::Line("y".into()))
-    );
 }
 
 #[test]
@@ -563,7 +551,7 @@ fn permission_border_clicks_do_not_select_or_submit() {
             assert_eq!(v.permission.as_ref().unwrap().selected, last_idx);
             assert!(v.handle_crossterm(mouse_down(x, cancel_hit.y)).is_none());
             let submit = v.handle_crossterm(mouse_up(x, cancel_hit.y));
-            if permission_overlay::context_visible(&v) || last_idx == 2 {
+            if permission_overlay::unavailable_hint(&v).is_none() || last_idx == 2 {
                 match last_idx {
                     0 => assert!(matches!(submit, Some(InputEvent::Line(ref line)) if line == "y")),
                     1 => assert!(matches!(submit, Some(InputEvent::Line(ref line)) if line == "a")),
@@ -623,7 +611,7 @@ fn permission_mouse_submission_requires_visible_context() {
         v.set_permission_ask(Some(("bash", "critical command context")));
         v.draw().expect("tiny permission card");
         assert!(buffer_has(&v, "Resize"));
-        assert!(!permission_overlay::context_visible(&v));
+        assert_eq!(permission_overlay::unavailable_hint(&v), Some("Resize"));
         for _ in 0..idx {
             assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
         }
@@ -1472,7 +1460,7 @@ fn approval_boundary_preserves_threshold_input() {
 }
 
 #[test]
-fn approval_boundary_blocks_shortcuts_when_only_diagnostics_fit() {
+fn approval_boundary_accepts_shortcuts_when_only_diagnostics_fit() {
     for (width, height, expand) in [(56, 15, false), (80, 17, true)] {
         let mut v = TuiView::headless_for_test(width, height);
         v.begin_turn();
@@ -1499,26 +1487,27 @@ fn approval_boundary_blocks_shortcuts_when_only_diagnostics_fit() {
         let layout = v.geometry.card_layout.as_ref().unwrap();
         assert!(layout.body.height > 0);
         assert!(!buffer_has(&v, "git status"), "{}", v.test_backend());
-        assert!(
-            !permission_overlay::context_visible(&v),
-            "{}",
-            v.test_backend()
-        );
         let hit = layout.row_hits[0].1;
-        for _ in 0..2 {
-            assert_eq!(v.handle_crossterm(mouse_down(hit.x, hit.y)), None);
-            assert_eq!(v.handle_crossterm(mouse_up(hit.x, hit.y)), None);
-        }
-        assert!(buffer_has(&v, "PgDn review"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "(●) 1. Allow once"));
+        assert_eq!(v.handle_crossterm(mouse_down(hit.x, hit.y)), None);
+        assert_eq!(v.handle_crossterm(mouse_up(hit.x, hit.y)), None);
+        assert_eq!(v.handle_crossterm(mouse_down(hit.x, hit.y)), None);
+        assert_eq!(
+            v.handle_crossterm(mouse_up(hit.x, hit.y)),
+            Some(InputEvent::Line("y".into()))
+        );
         for event in [key('y'), key('1'), key_enter()] {
-            assert_eq!(v.handle_crossterm(event), None);
+            assert_eq!(
+                v.handle_crossterm(event),
+                Some(InputEvent::Line("y".into()))
+            );
         }
         let queued = Instant::now();
         v.handle_crossterm(key_code(KeyCode::PageDown));
         assert_eq!(v.handle_crossterm(key_enter()), None);
         v.draw().unwrap();
         assert!(buffer_has(&v, "git status"), "{}", v.test_backend());
-        assert!(permission_overlay::context_visible(&v));
+        assert!(!buffer_has(&v, "PgDn review"));
         for event in [key_enter(), key('y'), key('1')] {
             assert_eq!(v.handle_crossterm_at(event, queued), None);
         }
@@ -1528,7 +1517,10 @@ fn approval_boundary_blocks_shortcuts_when_only_diagnostics_fit() {
         );
         v.handle_crossterm(key_code(KeyCode::PageUp));
         v.draw().unwrap();
-        assert!(!permission_overlay::context_visible(&v));
+        assert_eq!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::Line("y".into()))
+        );
         assert_eq!(
             v.handle_crossterm(key_code(KeyCode::Esc)),
             Some(InputEvent::Line("n".into()))
@@ -2892,18 +2884,14 @@ fn review_echo_file(v: &mut TuiView) {
         let body = v.geometry.card_layout.as_ref().unwrap().body;
         assert!(body.height > 0, "20x{}\n{}", v.height, v.test_backend());
         let visible = (body.y..body.bottom()).any(|y| buffer_row(v, y).contains("notes.txt"));
-        assert_eq!(
-            permission_overlay::context_visible(v),
-            visible,
-            "20x{}\n{}",
-            v.height,
-            v.test_backend()
-        );
+        assert!(permission_overlay::unavailable_hint(v).is_none());
         if visible {
             return;
         }
-        assert!(buffer_has(v, "PgDn review"), "{}", v.test_backend());
-        assert_eq!(v.handle_crossterm(key('y')), None);
+        assert_eq!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::Line("y".into()))
+        );
         assert_eq!(v.handle_crossterm(key_code(KeyCode::PageDown)), None);
         assert_eq!(v.handle_crossterm(key('y')), None, "unpainted page");
         v.draw().unwrap();
@@ -2940,8 +2928,11 @@ fn mcp_approval_pages_over_rewind_and_restores_the_target_after_allow_or_deny() 
         review_echo_file(&mut v);
         assert_eq!(v.handle_crossterm(key_code(KeyCode::PageUp)), None);
         v.draw().unwrap();
-        assert!(buffer_has(&v, "PgDn review"), "{}", v.test_backend());
-        assert_eq!(v.handle_crossterm(key('y')), None);
+        assert!(!card_has(&v, "notes.txt"));
+        assert_eq!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::Line("y".into()))
+        );
         assert_eq!(v.handle_crossterm(key_code(KeyCode::PageDown)), None);
         v.draw().unwrap();
         assert!(card_has(&v, "notes.txt"), "{}", v.test_backend());
@@ -2975,7 +2966,7 @@ fn mcp_collapsed_ellipsis_keeps_the_first_value_character_visible() {
         show_echo_approval(&mut v, &args);
         v.draw().unwrap();
         assert!(card_has(&v, value), "spaces={spaces}\n{}", v.test_backend());
-        assert!(permission_overlay::context_visible(&v));
+        assert!(permission_overlay::unavailable_hint(&v).is_none());
         assert_eq!(
             v.handle_crossterm(key('y')),
             Some(InputEvent::Line("y".into()))
@@ -2992,7 +2983,7 @@ fn mcp_truncated_value_keeps_the_last_visible_character_in_both_views() {
         v.draw().unwrap();
         assert!(card_has(&v, "Z"), "{}", v.test_backend());
         assert!(card_has(&v, "…"));
-        assert!(permission_overlay::context_visible(&v));
+        assert!(permission_overlay::unavailable_hint(&v).is_none());
         v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
     }
 }
@@ -3011,8 +3002,10 @@ fn mcp_long_keys_leave_room_for_the_first_value() {
             if card_has(&v, "notes.txt") {
                 break;
             }
-            assert_eq!(v.handle_crossterm(key('y')), None);
-            assert!(card_has(&v, "PgDn review"), "{}", v.test_backend());
+            assert_eq!(
+                v.handle_crossterm(key('y')),
+                Some(InputEvent::Line("y".into()))
+            );
             v.handle_crossterm(key_code(KeyCode::PageDown));
             v.draw().unwrap();
         }
@@ -3106,7 +3099,7 @@ fn approval_double_click_uses_capture_times_and_one_visible_frame() {
 }
 
 #[test]
-fn mcp_approval_needs_visible_values_not_just_the_arguments_label() {
+fn mcp_approval_allows_paging_to_values_without_disabling_shortcuts() {
     for expanded in [false, true] {
         for (args, value) in [
             (r#"{"key":"data"}"#, "data"),
@@ -3128,10 +3121,12 @@ fn mcp_approval_needs_visible_values_not_just_the_arguments_label() {
                 if buffer_has(&v, value) {
                     break;
                 }
-                assert!(buffer_has(&v, "PgDn review"), "{}", v.test_backend());
-                assert_eq!(v.handle_crossterm(key('y')), None);
-                assert_eq!(v.handle_crossterm(key('a')), None);
-                assert_eq!(v.handle_crossterm(key_enter()), None);
+                for (event, line) in [(key('y'), "y"), (key('a'), "a"), (key_enter(), "a")] {
+                    assert_eq!(
+                        v.handle_crossterm(event),
+                        Some(InputEvent::Line(line.into()))
+                    );
+                }
                 v.handle_crossterm(key_code(KeyCode::PageDown));
                 assert_eq!(v.handle_crossterm(key('y')), None, "scroll was not painted");
                 v.draw().unwrap();
@@ -3739,7 +3734,7 @@ async fn narrow_20x6_and_20x7_permission_cards_preserve_header_and_scroll() {
         "20x7 must retain >= 1 body row:\n{}",
         v20x7.test_backend()
     );
-    assert!(permission_overlay::context_visible(&v20x7));
+    assert!(permission_overlay::unavailable_hint(&v20x7).is_none());
     rt2.active_ask.take().unwrap().cancel();
     assert_eq!(req2.await, tools::PermissionDecision::Cancelled);
 }
@@ -3793,7 +3788,7 @@ async fn narrow_guidance_resize_header_shows_esc_back_and_escapes_to_options() {
     view.test_backend_mut().resize(34, 6);
     view.handle_crossterm(Event::Resize(34, 6));
     view.draw().unwrap();
-    assert!(!permission_overlay::context_visible(&view));
+    assert_eq!(permission_overlay::unavailable_hint(&view), Some("Resize"));
     assert!(
         buffer_has(&view, "Resize · Esc back"),
         "narrow guidance header must show `Resize · Esc back`:\n{}",
@@ -3808,7 +3803,7 @@ async fn narrow_guidance_resize_header_shows_esc_back_and_escapes_to_options() {
     view.test_backend_mut().resize(18, 10);
     view.handle_crossterm(Event::Resize(18, 10));
     view.draw().unwrap();
-    assert!(!permission_overlay::context_visible(&view));
+    assert_eq!(permission_overlay::unavailable_hint(&view), Some("Resize"));
     assert!(buffer_has(&view, "Resize"));
     assert!(
         !buffer_has(&view, "Esc deny"),
@@ -4649,8 +4644,7 @@ mod rail7b2_tests {
             .clone();
         v.set_subagents(&[reviewer]);
         assert_eq!(v.active_subagent_path(), None);
-        let awaiting_paint = !v.permission_frame_drawn
-            && v.permission.as_ref().unwrap().review_presented_at.is_none();
+        let awaiting_paint = !v.permission_frame_drawn;
         let before_paint = v.handle_crossterm(key('n'));
         paint_approval(&rt, &mut v);
         for event in old {

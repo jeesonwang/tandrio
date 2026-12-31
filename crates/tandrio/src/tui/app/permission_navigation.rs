@@ -19,7 +19,7 @@ pub(super) struct ApprovalEntry {
 }
 
 #[derive(Default)]
-enum SwitchedReview {
+enum ViewTransition {
     #[default]
     Unchanged,
     AwaitingPaint,
@@ -29,7 +29,7 @@ enum SwitchedReview {
 #[derive(Default)]
 pub(super) struct ApprovalNavigation {
     entry: Option<(ApprovalEntry, Instant)>,
-    switched: SwitchedReview,
+    switched: ViewTransition,
     // Keep ownership of the release even when an intervening event disarms the press.
     captured: bool,
     armed: bool,
@@ -185,9 +185,9 @@ impl TuiView {
     pub(crate) fn approval_heading(
         &self,
         layout: &CardLayout,
-        review_hint: Option<&str>,
+        unavailable_hint: Option<&str>,
     ) -> String {
-        let Some(hint) = review_hint else {
+        let Some(hint) = unavailable_hint else {
             return permission_title(layout.outer.width).into();
         };
         let width = if layout.header.height > 0 {
@@ -237,8 +237,8 @@ impl TuiView {
             nav.armed = false;
             nav.entry = entry.map(|e| (e, Instant::now()));
         }
-        if painted && matches!(nav.switched, SwitchedReview::AwaitingPaint) {
-            nav.switched = SwitchedReview::Presented(Instant::now());
+        if painted && matches!(nav.switched, ViewTransition::AwaitingPaint) {
+            nav.switched = ViewTransition::Presented(Instant::now());
         }
     }
 
@@ -246,7 +246,7 @@ impl TuiView {
         let nav = &mut self.approval_navigation;
         nav.entry = None;
         nav.armed = false;
-        nav.switched = SwitchedReview::Unchanged;
+        nav.switched = ViewTransition::Unchanged;
     }
 
     pub(super) fn recheck_approval_entry(&mut self) {
@@ -270,9 +270,9 @@ impl TuiView {
 
     pub(super) fn stale_approval_input(&self, captured_at: Instant) -> bool {
         match self.approval_navigation.switched {
-            SwitchedReview::Unchanged => false,
-            SwitchedReview::AwaitingPaint => true,
-            SwitchedReview::Presented(at) => captured_at < at,
+            ViewTransition::Unchanged => false,
+            ViewTransition::AwaitingPaint => true,
+            ViewTransition::Presented(at) => captured_at < at,
         }
     }
 
@@ -294,16 +294,16 @@ impl TuiView {
         if !self.switch_approval_view(&target) {
             return false;
         }
-        self.reset_approval_after_view_change();
+        self.invalidate_approval_view();
         true
     }
 
-    pub(super) fn reset_approval_after_view_change(&mut self) {
+    pub(super) fn invalidate_approval_view(&mut self) {
         if self.permission.is_none() {
             return;
         }
-        self.invalidate_permission_review();
-        self.approval_navigation.switched = SwitchedReview::AwaitingPaint;
+        self.invalidate_permission_input();
+        self.approval_navigation.switched = ViewTransition::AwaitingPaint;
         self.cancel_pointer_capture();
         self.permission_text_selection = None;
         self.pointer_position = None;
@@ -328,7 +328,6 @@ impl TuiView {
                         )
                 })
                 .map(|_| false);
-            card.reset_body_scroll();
             card.hovered = None;
         }
         self.dirty = true;

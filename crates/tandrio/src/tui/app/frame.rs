@@ -252,8 +252,7 @@ impl TuiView {
             let card = self.permission.as_mut().expect("measured root edit");
             card.root_edit_visible = Some(visible);
             if visible != previously_visible {
-                card.reset_body_scroll();
-                self.invalidate_permission_review();
+                self.invalidate_permission_input();
                 self.permission_text_selection = None;
             }
             if !visible {
@@ -402,23 +401,10 @@ impl TuiView {
         };
         let permission_selection_highlights = permission_overlay::selection_highlights(self);
 
-        // A resize can also arrive through the backend without a Resize event.
-        // Row indices from the old wrapping cannot attest to the new path.
-        if self
-            .geometry
-            .card_layout
-            .as_ref()
-            .is_some_and(|last| last.outer.width != screen.card.width)
-        {
-            if let Some(state) = self.permission.as_mut().filter(|s| s.edit_preview) {
-                state.reset_body_scroll();
-                self.invalidate_permission_review();
-            }
-        }
         let permission_hint = self
             .permission
             .as_ref()
-            .and_then(|_| permission_overlay::review_hint(self));
+            .and_then(|_| permission_overlay::unavailable_hint(self));
         let mut card = self.prepare_card(
             &screen,
             screen.card.width.saturating_sub(2) as usize,
@@ -1190,20 +1176,13 @@ impl TuiView {
             question.note_frame(question_visible);
         }
         if self.permission.is_some() && self.geometry.card_layout != card_layout {
-            self.invalidate_permission_review();
+            self.invalidate_permission_input();
         }
         if let Some(state) = self.permission.as_mut() {
-            if state.edit_preview && permission_choices_visible {
-                if let Some(layout) = &card_layout {
-                    if layout.visible_body.start <= state.edit_seen_end {
-                        state.edit_seen_end = state.edit_seen_end.max(layout.visible_body.end);
-                    }
-                }
-            }
             if permission_hint.is_none() && permission_choices_visible {
-                state.review_presented_at.get_or_insert_with(Instant::now);
+                state.actions_presented_at.get_or_insert_with(Instant::now);
             } else {
-                state.review_presented_at = None;
+                state.actions_presented_at = None;
             }
         }
         self.geometry.input_area = screen.input;
