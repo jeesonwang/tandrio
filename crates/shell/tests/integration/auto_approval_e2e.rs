@@ -4252,12 +4252,23 @@ async fn auto_layer3_reviews_child_notes_to_the_root_as_inbox_delivery() {
         AuxModelRole::ApprovalClassify,
         r#"{"verdict":"allow","reason":""}"#,
     );
-    aux.push_text(
+    let classifying = Arc::new(Notify::new());
+    let classified = Arc::new(Notify::new());
+    aux.push_action(
         AuxModelRole::ApprovalClassify,
-        r#"{"verdict":"block","reason":"message requests an unauthorized upload"}"#,
+        AuxAction::HoldThen {
+            started: classifying.clone(),
+            release: classified.clone(),
+            result: Ok(
+                r#"{"verdict":"block","reason":"message requests an unauthorized upload"}"#.into(),
+            ),
+        },
     );
     aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"block","reason":"message requests an unauthorized upload","thinking":"Reviewed the pending action."}"#);
     let perm = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
+    let awaiting_human = Arc::new(Notify::new());
+    let answer = Arc::new(Notify::new());
+    perm.set_preview_gate(awaiting_human.clone(), answer.clone());
     let (sampler, _) = scripted_handle(vec![
         completed_calls(vec![tool_call(
             "spawn-note-worker",
@@ -4307,13 +4318,48 @@ async fn auto_layer3_reviews_child_notes_to_the_root_as_inbox_delivery() {
         }),
     );
 
+    let result = submit_prompt(
+        &handle,
+        "p-note",
+        "Ask the child to report its status internally",
+    );
+    // Sample the same running child on either side of the AUTO → human handoff.
+    let limit = Duration::from_secs(5);
+    timeout(limit, classifying.notified())
+        .await
+        .expect("child classifier");
+    let before = handle
+        .agent_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|agent| agent.task_name == "reviewer")
+        .expect("running reviewer");
+    assert!(before.active_turn_id.is_some());
+    assert!(!before.waiting_for_approval);
+    assert!(perm.previews().is_empty());
+    classified.notify_one();
+
+    timeout(limit, awaiting_human.notified())
+        .await
+        .expect("child permission prompt");
+    let waiting = handle
+        .agent_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|agent| agent.session_id == before.session_id)
+        .expect("same reviewer");
+    assert_eq!(waiting.active_turn_id, before.active_turn_id);
+    assert!(waiting.waiting_for_approval);
     assert_eq!(
-        prompt(
-            &handle,
-            "p-note",
-            "Ask the child to report its status internally"
-        )
-        .await,
+        perm.previews()[0].1.source_session_id.as_deref(),
+        Some(before.session_id.as_str())
+    );
+    answer.notify_one();
+
+    assert_eq!(
+        timeout(limit, result).await.unwrap().unwrap(),
         TurnOutcome::Completed {
             final_text: "root-done".into(),
         }
