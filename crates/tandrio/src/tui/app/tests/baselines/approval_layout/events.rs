@@ -312,3 +312,27 @@ fn pr19_blank_nonfinal_command_row_has_a_continuation() {
         assert!(card_has(&v, "echo last") && !card_has(&v, "last …"));
     }
 }
+
+#[test]
+fn pr19_sanitized_command_requires_explicit_scope_even_with_raw_label() {
+    for raw in [
+        "printf \x1b[31mred\x1b[0m",
+        "echo a\x07b",
+        "echo \x1b]0;title\x07text",
+    ] {
+        let clean = tools::sanitize_display_text(raw);
+        assert_ne!(raw, clean);
+        for label in [raw, clean.as_str()] {
+            let mut v = show(80, 24, &command_card(raw, Some(label)));
+            assert!(
+                card_has(&v, &format!("Scope: {clean}")),
+                "{}",
+                v.test_backend()
+            );
+            assert!(!card_rows(&v).join("").contains(['\x1b', '\x07']));
+            assert_permission_action(&mut v, key('a'), PermissionAction::AllowSession);
+        }
+        let v = show(80, 24, &command_card(&clean, Some(&clean)));
+        assert!(!card_has(&v, "Scope:"));
+    }
+}

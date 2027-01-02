@@ -41,6 +41,7 @@ pub(crate) struct ApprovalContent {
     pub(crate) scope: Range<usize>,
     pub(crate) truncated: bool,
     pub(crate) scope_omitted: bool,
+    command_changed_by_sanitization: bool,
     /// Exact leading whitespace represented by one selectable cell after the prompt.
     pub(crate) command_indent: Option<String>,
     pub(crate) plain_command_rows: usize,
@@ -97,6 +98,7 @@ pub(crate) fn may_omit_scope(
         || state.approval_source().is_some()
         || state.expanded
         || trial.truncated
+        || trial.command_changed_by_sanitization
         || trial.command_indent.is_some()
         || trial.scope.is_empty()
         || trial.action.is_empty()
@@ -407,8 +409,9 @@ pub(crate) fn approval_content(
     let accent = rgb(theme.colors().accent_primary);
     if state.edit_preview {
         body.path(&state.summary, width, theme);
-    } else if let Some(command) = &state.command {
-        let command = crate::tui::transcript::sanitize_user_visible(command);
+    } else if let Some(raw) = &state.command {
+        let command = crate::tui::transcript::sanitize_user_visible(raw);
+        body.command_changed_by_sanitization = command != *raw;
         let leading = leading_indent(&command, width);
         body.expandable = !leading.is_empty();
         if body.expandable && !state.expanded {

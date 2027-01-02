@@ -197,7 +197,9 @@ You can answer the active request from any conversation. Look for the
 requester in the title or on a separate line. A subagent's session grant
 applies only to that subagent. Check the full command or path next to
 `Scope:` before allowing reuse. A root request can omit this line when
-the entire operation is visible and matches the grant exactly. Expand
+the entire operation is visible and matches the grant exactly. If display
+sanitization changes the command, the card keeps a separate, sanitized
+scope line. Expand
 details to check the grant. `Scope unavailable` means the request did
 not supply a label for the grant.
 `N more pending` counts other requests still waiting, excluding the current one.
