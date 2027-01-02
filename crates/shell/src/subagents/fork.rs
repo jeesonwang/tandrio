@@ -456,7 +456,6 @@ pub fn build_child_capabilities(
         registered_tools,
         deferred_tools,
         auto_wake: bridge.background_policy().auto_wake,
-        service_handoff: bridge.background_policy().service_handoff,
         can_background_bash,
         max_resident_subagents,
         wait_bounds: config.reload_spec.wait_bounds,
@@ -608,7 +607,6 @@ pub(crate) fn build_child_config_for_spawn_with_source(
         role,
         effective_tool_scope,
         can_background_bash,
-        service_handoff: parent_config.service_handoff,
         initial_items: None,
         fork_surface,
         reload_spec,
@@ -815,7 +813,7 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
         policy.guidance()
     );
     if policy.can_background_bash {
-        summary.push_str(" Use get_task_output for a bounded wait (timeout 0 for a snapshot). On suspected_stall inspect the output and source. For a confirmed hang call kill_task with only task_id and verify the final status.");
+        summary.push_str(" Use get_task_output for a bounded wait (timeout 0 for a snapshot). On suspected_stall inspect output, logs or source. Silence or a query deadline alone is insufficient. To stop a confirmed hang or close a service you own, call kill_task with only task_id and verify the final status and cleanup.");
         if config.fork_surface.as_ref().is_some_and(|surface| {
             ["bash", "get_task_output", "kill_task"]
                 .iter()
@@ -824,7 +822,7 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
             summary.push_str(" For deferred tools use tool_search then tool_call.");
         }
     }
-    summary.push_str(" Your direct parent has read-only access by qualified ID. Diagnose and verify your own tasks.");
+    summary.push_str(" Until handoff your direct parent has read-only access by qualified ID. Only the interactive root confirms retention from the host list.");
     Some(summary)
 }
 
@@ -2469,7 +2467,6 @@ mod tests {
             role: crate::subagents::config::default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
-            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
@@ -2581,7 +2578,6 @@ mod tests {
             role: crate::subagents::config::default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
-            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
@@ -3054,7 +3050,6 @@ mod tests {
             role: crate::subagents::config::default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
-            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
@@ -3250,7 +3245,6 @@ mod tests {
             role: crate::subagents::config::default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
-            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
@@ -3345,7 +3339,6 @@ mod tests {
             role: crate::subagents::config::default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
-            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
@@ -3543,7 +3536,6 @@ mod tests {
             role: crate::subagents::config::default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
-            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {

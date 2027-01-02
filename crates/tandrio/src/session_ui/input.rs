@@ -95,6 +95,7 @@ impl SessionRuntime {
             InputEvent::CtrlC { .. }
                 | InputEvent::Eof
                 | InputEvent::Error(_)
+                | InputEvent::CloseCompletedSubagent { .. }
                 | InputEvent::SubagentSubmit { .. }
                 | InputEvent::SubagentSkillInvoke { .. }
         ) || matches!(
@@ -314,6 +315,10 @@ impl SessionRuntime {
                 }
                 self.handle_submission(submission, view, self.follow_up)
                     .await
+            }
+            InputEvent::CloseCompletedSubagent { .. } => {
+                session_operation_error(view, "Closing a subagent requires direct terminal input");
+                None
             }
             InputEvent::SubagentSubmit {
                 root_session_id,

@@ -638,11 +638,16 @@ async fn v1_background_wake_confirms_output_while_client_reserves_foreground() {
     // This is the window before client normalization installs its event holder.
     let foreground = cell.try_begin().unwrap();
     let tasks = cell.handle().tasks().unwrap();
-    let task_id = tasks.insert_test_task(
-        "echo wake",
-        Arc::new(Mutex::new("wake".into())),
-        tools::TaskStatus::Running,
+    // Use the live session's registration path, so a terminal receipt can
+    // actually be delivered to the foreground reservation's owner.
+    let task_id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "echo wake".into(),
+        0,
+        Default::default(),
+        None,
     );
+    tasks.append_log_chunk(&task_id, b"wake");
     tasks
         .commit_terminal(
             &task_id,
@@ -655,6 +660,9 @@ async fn v1_background_wake_confirms_output_while_client_reserves_foreground() {
     tokio::time::timeout(Duration::from_secs(3), next_started.notified())
         .await
         .expect("wake tool output should permit another sample during client reservation");
+    let delivery = tasks.record_snapshot(&task_id).unwrap().delivery.unwrap();
+    assert_eq!(delivery.owner_session_id, tasks.owner_session_id());
+    assert_eq!(delivery.task_id, task_id);
     next_release.notify_one();
     drop(foreground);
     gateway.lifecycle().close(&cell.native_id()).await.unwrap();
@@ -9026,7 +9034,6 @@ async fn bounded_gateway_bash_announce_release_overtake() {
                 can_background_bash: true,
                 auto_wake: true,
                 finish_policy: tools::FinishPolicy::InteractiveRoot,
-                service_handoff: false,
                 defaults_seeded: std::sync::atomic::AtomicBool::new(false),
             };
             let ctx = tools::ToolContext::new(dir, tokio_util::sync::CancellationToken::new())

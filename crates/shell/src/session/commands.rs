@@ -46,6 +46,9 @@ pub enum GuidanceHandoff {
 pub struct InboxProbe {
     /// Read while the admission lock is held, including at final commit.
     pub receiver: Option<tools::OwnerKey>,
+    /// The receiver's active delegation at this cut. Idle and unrelated
+    /// turns leave this empty, even when a previous probe matched.
+    pub takeover_turn: Option<(String, u64)>,
     pub generation: u64,
     pub version: u64,
     pub steer: bool,
@@ -83,6 +86,14 @@ pub trait AgentInboxDrainer: Send + Sync {
     /// The generation is bound to this drainer, never read from a successor.
     fn runtime_generation(&self) -> u64 {
         0
+    }
+    /// Claim a session-tree slot before starting an idle background wake.
+    /// Only WouldBlock permits a retry. Unmanaged sessions need no permit.
+    fn claim_background_wake(
+        &self,
+        _turn_id: &str,
+    ) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>, std::io::ErrorKind> {
+        Ok(None)
     }
     /// A cancelled turn still needs its owner path after admission closes.
     fn background_owner_path(&self) -> Option<String> {

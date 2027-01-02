@@ -475,7 +475,6 @@ async fn check_prompt_requests() {
                 role: saved.to_role(),
                 effective_tool_scope: saved.effective_tool_scope.clone(),
                 can_background_bash: saved.can_background_bash,
-                service_handoff: false,
                 initial_items: None,
                 fork_surface: None,
                 reload_spec: saved.clone(),
@@ -957,6 +956,7 @@ async fn check_prompt_requests() {
         assert!(root_extract
             .system
             .contains("may wake an eligible idle session"));
+        assert!(root_extract.system.contains("retain_task_ids"));
         assert!(none_extract
             .system
             .contains("Completion will not wake this session"));
@@ -1063,10 +1063,12 @@ async fn check_prompt_requests() {
             "tool_call",
             "get_task_output",
             "This root cannot hand off its own tasks",
-            "Service handoff is unavailable",
+            "including transferred ones",
         ] {
             assert!(extract.system.contains(hint), "{hint}");
         }
+        assert!(!extract.system.contains("retain_task_ids"));
+        assert!(!extract.system.contains("host authorization"));
         captured_cases.push(SurfaceCase {
             name: "root_headless_catalog",
             extract,

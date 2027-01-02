@@ -133,9 +133,10 @@ async fn newly_registered_tasks_are_not_mistaken_for_recovered_records() {
 }
 
 #[test]
-fn bg_contract_submit_observation_capacity() {
+fn bg_contract_delivery_capacity() {
     use std::sync::{Arc, Mutex};
     let tasks = tools::TaskRegistry::new();
+    tasks.set_owner_session_id("s");
     let active: Vec<_> = (0..32).map(|_| tasks.reserve_capacity().unwrap()).collect();
     assert!(tasks.reserve_capacity().is_err());
     drop(active);
@@ -149,23 +150,37 @@ fn bg_contract_submit_observation_capacity() {
             None,
         );
         tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
-        tasks.mark_delivered(&id);
         ids.push(id);
     }
     assert_eq!(tasks.undelivered_count(), 256);
     assert!(tasks.reserve_capacity().is_err());
-    tasks.mark_observed(tools::ObservationProof::for_test(&ids[0]));
+    let mut wrong = tools::TerminalDelivery::for_test(&ids[0]);
+    wrong.owner_session_id = Some("other".into());
+    tasks.confirm_delivery(wrong);
+    assert_eq!(tasks.undelivered_count(), 256);
+    assert!(tasks.record_snapshot(&ids[0]).unwrap().delivery.is_none());
+    let first = tools::TerminalDelivery::for_test(&ids[0]);
+    tasks.confirm_delivery(first.clone());
     assert_eq!(tasks.undelivered_count(), 255);
-    tasks.mark_observed(tools::ObservationProof::for_test(&ids[0]));
+    let mut duplicate = first.clone();
+    duplicate.kind = tools::DeliverySource::Notice {
+        delivery_id: "later".into(),
+        notice_seq: 2,
+    };
+    tasks.confirm_delivery(duplicate);
+    assert_eq!(
+        tasks.record_snapshot(&ids[0]).unwrap().delivery,
+        Some(first)
+    );
     assert_eq!(tasks.undelivered_count(), 255);
     for id in &ids[1..] {
-        tasks.mark_observed(tools::ObservationProof::for_test(id));
+        tasks.confirm_delivery(tools::TerminalDelivery::for_test(id));
     }
     assert_eq!(tasks.known_ids().len(), 64);
 }
 
 #[tokio::test]
-async fn bg_contract_submit_observation_sidecar() {
+async fn bg_contract_delivery_sidecar() {
     use std::sync::Arc;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s.jsonl");
@@ -181,26 +196,26 @@ async fn bg_contract_submit_observation_sidecar() {
     );
     tasks.append_log_chunk(&id, b"log");
     tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
-    tasks.mark_delivered(&id);
     tasks.set_log_store(store.clone());
     assert_eq!(tasks.undelivered_count(), 1);
     assert!(!store.evict_delivered_log(&id));
-    tasks.mark_observed(tools::ObservationProof::for_test(&id));
+    tasks.confirm_delivery(tools::TerminalDelivery::for_test(&id));
     assert_eq!(tasks.undelivered_count(), 0);
     store.sync_meta().await.unwrap();
     store.quiesce_for_delete().await;
     let restored = Arc::new(TaskLogStore::new_persistent(path, config()).unwrap());
     let registry = tools::TaskRegistry::new().with_log_store(restored.clone());
+    registry.set_owner_session_id("s");
     assert_eq!(
-        registry.record_snapshot(&id).unwrap().observed,
-        Some(tools::ObservationProof::for_test(&id))
+        registry.record_snapshot(&id).unwrap().delivery,
+        Some(tools::TerminalDelivery::for_test(&id))
     );
     assert_eq!(
         registry.undelivered_count(),
         1,
         "mirror alone is not authority"
     );
-    registry.mark_observed(tools::ObservationProof::for_test(&id));
+    registry.confirm_delivery(tools::TerminalDelivery::for_test(&id));
     assert_eq!(registry.undelivered_count(), 0);
     restored.quiesce_for_delete().await;
 }
@@ -224,13 +239,13 @@ async fn bg_contract_recovery_pruning() {
     let mut records = vec![snap.clone()];
     for i in 0..256 {
         snap.id = format!("seen-{i}");
-        snap.observed = Some(tools::ObservationProof::for_test(&snap.id));
+        snap.delivery = Some(tools::TerminalDelivery::for_test(&snap.id));
         records.push(snap.clone());
     }
     for i in 0..257 {
         snap.id = format!("old-{i}");
         snap.origin_branch_active = false;
-        snap.observed = None;
+        snap.delivery = None;
         records.push(snap.clone());
     }
     std::fs::create_dir(tools::task_dir_for(&path)).unwrap();
@@ -248,13 +263,14 @@ async fn bg_contract_recovery_pruning() {
     // Interrupted reconciliation must leave the full input for a second owner.
     let store = std::sync::Arc::new(TaskLogStore::new_persistent(&path, config()).unwrap());
     let registry = tools::TaskRegistry::new().with_log_store(store.clone());
+    registry.set_owner_session_id("s");
     assert_eq!(store.recovered_snapshots().len(), 514);
     assert_eq!(registry.undelivered_count(), 257);
     assert!(registry.reserve_capacity().is_err());
     let mut eligible = std::collections::HashSet::new();
     for r in records.iter().skip(1) {
-        if let Some(proof) = r.observed.clone() {
-            registry.mark_observed(proof);
+        if let Some(proof) = r.delivery.clone() {
+            registry.confirm_delivery(proof);
         } else {
             registry.release_undelivered_slot(&r.id);
         }
@@ -278,6 +294,7 @@ async fn bg_contract_recovery_pruning_waiter_and_missing_log() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s.jsonl");
     let tasks = tools::TaskRegistry::new();
+    tasks.set_owner_session_id("s");
     let id = tasks.register_reserved(
         tasks.reserve_capacity().unwrap(),
         "job".into(),
@@ -309,7 +326,7 @@ async fn bg_contract_recovery_pruning_waiter_and_missing_log() {
     tasks.set_log_store(store.clone());
     let mut eligible = std::collections::HashSet::new();
     for r in records {
-        tasks.mark_observed(tools::ObservationProof::for_test(&r.id));
+        tasks.confirm_delivery(tools::TerminalDelivery::for_test(&r.id));
         eligible.insert(r.id);
     }
     assert!(tasks.reserve_capacity().is_err());

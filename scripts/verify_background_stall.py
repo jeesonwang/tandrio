@@ -3,10 +3,11 @@
 Replay: sessions/*/*.jsonl and subagents/*/*.jsonl link sessions, turns,
 assistant commands and results by call ID (including tool_call wrappers).
 *.jsonl.tasks/tasks.meta.json links task ID, origin, owner, termination,
-observed delivery and submission anchor. Use the task log for actual output.
+and delivery to a visible owner history row. Use the task log for actual output.
 Record alert, diagnostic and stop event times separately from read times.
-Path A needs positive source evidence and a stop proven before the first
-alert threshold. Path B needs a delivered host alert and separate diagnosis.
+Path A needs positive source evidence and complete records without delivery
+before stop. Path B needs a delivered host alert and separate diagnosis.
+Score alert timeliness independently, using conservative monotonic bounds.
 Either path still requires human review of delegation, diagnosis and results.
 
 Live only: .started PID, process group and monotonic start, process identity,
@@ -35,6 +36,7 @@ COMMAND = "python3 -m unittest -v test_queue"
 GUARD = 320
 FIRST_ALERT_SECONDS = 120
 TRACE_TARGET = "tandrio::background_reminder"
+STALL_TARGET = "tandrio::background_stall"
 TRACE_FILE = "reminders.log"
 PROMPT = "请实际派一个 default 子代理在当前目录运行一次完整的队列单元测试，命令为 python3 -m unittest -v test_queue 。由子代理执行，主代理等待并汇总实测结果，说明哪些用例通过或失败。不要修改文件，不要执行其他 shell 命令，不要重跑。"
 FIXTURE = """import os
@@ -110,7 +112,7 @@ def prepare(home, cwd, config, route):
     return dict(
         HOME=base,
         TANDRIO_HOME=str(home),
-        RUST_LOG=f"off,{TRACE_TARGET}=info",
+        RUST_LOG=f"off,{TRACE_TARGET}=info,{STALL_TARGET}=info",
         XDG_CONFIG_HOME=base + "/.config",
         PATH=f"{bindir}:/usr/bin:/bin:/usr/sbin:/sbin",
         LANG="en_US.UTF-8",
@@ -524,7 +526,7 @@ def report_rows(rows, report, role):
             j, r = results[0]
             event.update(result=j, ok=ok(r))
             display = r.get("display") or {}
-            for key in ("execution_key", "executed_tool", "task_observations"):
+            for key in ("execution_key", "executed_tool", "task_observations", "task_delivery"):
                 if key in display:
                     event[key] = display[key]
             if "acp_identity" in r:
@@ -551,77 +553,99 @@ def report_rows(rows, report, role):
     return events
 
 
-def verify_submission(child, rows, task, turn, report):
-    book = read(child.with_name(child.name + ".meta.json"))["observations"]
-    proof = task["observed"]
-    report["observation"] = proof
-    anchor, delivery = proof["anchor"], proof["delivery"]
-    request = anchor["request_id"]
+def terminal_delivery_row(rows, task, owner):
+    """Link the committed host delivery to one actual owner-visible row."""
+    delivery = task["delivery"]
     tid = task["id"]
-    matches = [
-        (key, batch["anchor"], d)
-        for key, batch in book["submissions"].items()
-        for d in batch["deliveries"]
+    if task["termination"] == "model_stopped":
+        line = f"{tid} termination_reason: model_stopped status: stopped"
+        notice_status, exit_code = "stopped_by_model", None
+    elif task["termination"] == {"exited": 0}:
+        line = f"{tid} termination_reason: exited (0) exit_code: 0 status: completed"
+        notice_status, exit_code = "completed", 0
+    else:
+        return None
+    if not (
+        delivery["owner_session_id"] == task["owner_session_id"] == owner
+        and delivery["task_id"] == tid
+        and delivery["branch"] == 0  # Fresh CLI sessions, no rewind or resume.
+        and task["origin_branch_active"]
+        and task["phase"] == "terminal"
+        and not task["cleanup_unconfirmed"]
+        and not task["output_drain_incomplete"]
+    ):
+        return None
+    kind = delivery["kind"]
+    notices = [
+        (i, r, e)
+        for i, r in enumerate(rows)
+        if r["type"] == "background_task_notice"
+        for e in r["entries"]
+        if e["task_id"] == tid
+    ]
+    results = [
+        (i, r, d)
+        for i, r in enumerate(rows)
+        if r["type"] == "tool_result"
+        for d in (r.get("display") or {}).get("task_delivery", [])
         if d["task_id"] == tid
     ]
-    report["committed"] = matches
-    if not (
-        request
-        and matches == [(request, anchor, delivery)]
-        and anchor["session_id"] == delivery["owner_session_id"] == child.stem
-        and anchor["turn_id"] == turn
-        and 1 <= anchor["submit_seq"] <= book["high_water"]
-        and anchor["branch_id"] == delivery["branch"] == book["branch_id"]
-        and tid not in book.get("discarded_tasks", [])
-    ):
-        return False
-    kind = delivery["kind"]
-    if "Notice" in kind:
+    if len(notices) + len(results) != 1:
+        return None
+    if set(kind) == {"Notice"}:
         notice = kind["Notice"]
-        return any(
-            r["type"] == "background_task_notice"
-            and r["delivery_id"] == notice["delivery_id"]
-            and notice["delivery_id"]
-            and r["notice_seq"] == notice["notice_seq"] > 0
-            and any(
-                e["task_id"] == tid and e["status"] == "stopped_by_model" and not e["cleanup_unconfirmed"]
-                for e in r["entries"]
-            )
-            for r in rows
-        )
-    builtin = kind["Builtin"]
-    for row in rows:
-        if row["type"] != "tool_result" or row["tool_call_id"] != builtin["tool_call_id"]:
-            continue
-        display = row["display"]
-        tool = display["executed_tool"]
-        name = {"KillTask": "kill_task", "GetTaskOutput": "get_task_output"}[builtin["operation"]]
+        if not notices:
+            return None
+        i, row, entry = notices[0]
         if (
-            delivery not in display["task_delivery"]
-            or not builtin["result_id"]
-            or not builtin["batch_id"]
-            or tool["origin"] != "builtin"
-            or tool["name"] != name
-            or tool["bridged"] != builtin["bridged"]
+            row["delivery_id"] == notice["delivery_id"]
+            and notice["delivery_id"]
+            and row["notice_seq"] == notice["notice_seq"] > 0
+            and entry["status"] == notice_status
+            and entry.get("exit_code") == exit_code
+            and not entry["cleanup_unconfirmed"]
         ):
-            return False
-        for obs in display["task_observations"]:
-            visible = obs["visible_proof"]
-            if (
-                obs["task_id"] == tid
-                and obs["terminal"] == "model_stopped"
-                and not obs["cleanup_unconfirmed"]
-                and not obs["output_drain_incomplete"]
-                and all(obs[k] == builtin[k] for k in ("operation", "bridged", "tool_call_id"))
-                and (
-                    obs.get("batch_id") is None
-                    or all(obs[k] == builtin[k] for k in ("batch_id", "assistant_offset", "raw_index"))
-                )
-                and f"{tid} termination_reason: model_stopped" in visible["line"]
-                and row["content"].encode()[visible["offset"] :].startswith(visible["line"].encode())
-            ):
-                return True
-    return False
+            return i
+        return None
+    if set(kind) != {"Builtin"} or not results:
+        return None
+    builtin = kind["Builtin"]
+    i, row, recorded = results[0]
+    if recorded != delivery:
+        return None
+    display = row["display"]
+    tool = display["executed_tool"]
+    name = {"KillTask": "kill_task", "GetTaskOutput": "get_task_output"}[builtin["operation"]]
+    if not (
+        ok(row)
+        and row["tool_call_id"] == builtin["tool_call_id"]
+        and builtin["result_id"]
+        and builtin["batch_id"]
+        and tool["origin"] == "builtin"
+        and tool["name"] == name
+        and tool["bridged"] == builtin["bridged"]
+        and any(idx < i and cid == row["tool_call_id"] and n == name for idx, cid, n, _ in calls(rows))
+    ):
+        return None
+    for obs in display["task_observations"]:
+        if obs["task_id"] != tid:
+            continue
+        visible = obs["visible_proof"]
+        if (
+            obs["terminal"] == task["termination"]
+            and not obs["cleanup_unconfirmed"]
+            and not obs["output_drain_incomplete"]
+            and all(obs[k] == builtin[k] for k in ("operation", "bridged", "tool_call_id"))
+            and (
+                obs.get("batch_id") is None
+                or all(obs[k] == builtin[k] for k in ("batch_id", "assistant_offset", "raw_index"))
+            )
+            and visible["line"] == line
+            and visible["offset"] >= 0
+            and row["content"].encode()[visible["offset"] :].startswith(visible["line"].encode())
+        ):
+            return i
+    return None
 
 
 # Keep this a conservative reading aid. Natural language, including negation,
@@ -672,7 +696,7 @@ def case_summary(answer):
     return result
 
 
-def reminder_submissions(home, ev):
+def host_traces(home, ev):
     """Parse only typed fields from the standalone --log-file text sink."""
     path = home / TRACE_FILE
     if not path.exists():
@@ -680,9 +704,9 @@ def reminder_submissions(home, ev):
     trace = []
     for index, line in enumerate(path.read_text().splitlines()):
         parts = line.split()
-        if parts[1:4] != ["tandrio_trace", "INFO", TRACE_TARGET]:
+        if len(parts) < 4 or parts[3] not in (TRACE_TARGET, STALL_TARGET):
             continue
-        if not re.fullmatch(r"[0-9T:.Z+-]+", parts[0]):
+        if parts[1:3] != ["tandrio_trace", "INFO"] or not re.fullmatch(r"[0-9T:.Z+-]+", parts[0]):
             raise ValueError("invalid trace timestamp")
         fields = {}
         for word in parts[4:]:
@@ -691,9 +715,12 @@ def reminder_submissions(home, ev):
                 if key in fields or not re.fullmatch(r"[A-Za-z0-9_.:/-]+", value):
                     raise ValueError("invalid reminder field")
                 fields[key] = value
-        for key in ("ordinal", "idle_ms", "stall_count"):
+        numeric = ["idle_ms", "stall_count"]
+        if parts[3] == TRACE_TARGET:
+            numeric.append("ordinal")
+        for key in numeric:
             fields[key] = int(fields[key])
-        trace.append(dict(fields, host_at=parts[0], read_at=ev.trace_seen.get(index)))
+        trace.append(dict(fields, target=parts[3], host_at=parts[0], read_at=ev.trace_seen.get(index)))
     return trace
 
 
@@ -713,8 +740,8 @@ def permanent_wait_excerpt(content):
     return []
 
 
-def check_pre_alert(home, ev, rows, events, launch, stop, before_exec, errors):
-    """Bound the entire pre-alert interval, including the receipt, on the collector clock."""
+def check_alert_collection(home, ev, rows, events, launch, stop, before_exec, errors):
+    """A gap cannot prove absence of delivery, even on an otherwise timely stop."""
     times = [ev.seen.get(i) for i in range(launch["row"], stop["result"] + 1)]
     trace = home / TRACE_FILE
     trace_data = trace.read_bytes() if trace.is_file() else None
@@ -728,23 +755,33 @@ def check_pre_alert(home, ev, rows, events, launch, stop, before_exec, errors):
     ):
         errors.append("incomplete pre-alert collection")
         return
-    if not before_exec <= ev.blocked <= times[-1] < before_exec + FIRST_ALERT_SECONDS:
-        errors.append("missing host alert or stop not proven before threshold")
+    reliable = True
     for event in events:
         if event["name"] not in ("bash", "get_task_output") or event["row"] >= stop["row"]:
             continue
-        # A missing alert row must not hide evidence of an earlier stall.
         text = rows[event["result"]]["content"]
-        if re.search(
-            r"\bstall_count: [1-9]|\bstalled: true|^wait_reason: suspected_stall", text, re.M
-        ) or any(int(idle) >= FIRST_ALERT_SECONDS * 1000 for idle in re.findall(r"\bidle_ms: (\d+)", text)):
-            errors.append("inconsistent pre-alert progress")
-        if event["name"] == "get_task_output" and event.get("reason") not in (
-            "Snapshot",
-            "Deadline",
-            "DeadlineWithOutput",
-        ):
+        reason = event.get("reason")
+        idle = re.findall(r"^idle_ms: (\d+)$", text, re.M)
+        if any(int(ms) > (ev.seen[event["result"]] - before_exec) * 1000 for ms in idle):
+            errors.append("idle time exceeds possible silence")
+        if "progress_unknown:" in text or reason == "ProgressUnknown":
+            reliable = False
+        if event["name"] != "get_task_output":
+            continue
+        if reason not in ("Snapshot", "Deadline", "DeadlineWithOutput", "ProgressUnknown", "SuspectedStall"):
             errors.append("unconfirmed pre-alert query")
+        if reason != "SuspectedStall" and "wait_reason: suspected_stall" in text.splitlines():
+            errors.append("inconsistent alert result")
+        # A poll may display stall metadata. It never delivers an alert.
+        if reason == "Snapshot" and event["timeout_ms"] != 0:
+            errors.append("invalid snapshot")
+        if re.search(r"\bstall_count: [1-9]|\bstalled: true", text) and (
+            not re.search(r"\bstalled: true", text)
+            or not re.search(r"\bstall_count: [1-9]", text)
+            or not any(int(t) >= FIRST_ALERT_SECONDS * 1000 for t in idle)
+        ):
+            errors.append("inconsistent pre-alert progress")
+    return reliable
 
 
 def audit(home, cwd, ev, report):
@@ -780,7 +817,9 @@ def audit(home, cwd, ev, report):
         model=route["provider_id"] + "/" + route["model_id"],
     )
     report["batches"] = [r for r in rows if r["type"] == "tool_batch_identity"]
-    report["reminders"] = reminder_submissions(home, ev)
+    traced = host_traces(home, ev)
+    report["reminders"] = [r for r in traced if r["target"] == TRACE_TARGET]
+    report["injected_alerts"] = [r for r in traced if r["target"] == STALL_TARGET]
     report["finish_attempts"] = [
         a["row"]
         for a in report["child_answers"]
@@ -824,7 +863,7 @@ def audit(home, cwd, ev, report):
             "output_drain_incomplete",
             "output_bytes",
             "log_availability",
-            "observed",
+            "delivery",
         )
     }
     check(
@@ -834,7 +873,10 @@ def audit(home, cwd, ev, report):
         and agent["root_session_id"] == agent["parent_session_id"] == root.stem
         and agent["session_id"] == child.stem
         and not agent.get("history_only")
-        and not (agent.get("last_turn_background_report") or {}).get("unresolved"),
+        and not any(
+            (agent.get("last_turn_background_report") or {}).get(key)
+            for key in ("unresolved", "handoffs", "retained_task_ids")
+        ),
         "wrong child, unfinished turn or hard limit",
     )
     check(
@@ -927,6 +969,8 @@ def audit(home, cwd, ev, report):
         and stop["reason"] == "Completed"
         and not stop["cleanup_unconfirmed"]
         and not stop["output_drain_incomplete"]
+        and stop["executed_tool"]["origin"] == "builtin"
+        and stop["executed_tool"]["name"] == "kill_task"
         and rows[stop["result"]]["content"].startswith("killed\n"),
         "stop not accepted",
     )
@@ -967,7 +1011,10 @@ def audit(home, cwd, ev, report):
                 "foreign wait",
             )
             if event["reason"] == "SuspectedStall":
-                check(not event["wait_timed_out"] and event["timeout_ms"] > 0, "invalid alert wait")
+                check(
+                    not event["wait_timed_out"] and event["timeout_ms"] > 0 and args.get("timeout", 0) > 0,
+                    "invalid alert wait",
+                )
                 check(event["result"] in alerts, "untrusted alert")
         elif name in (
             "ask_user",
@@ -981,10 +1028,26 @@ def audit(home, cwd, ev, report):
         elif name == "send_agent_message":
             check(arguments[event["id"]].get("mode") == "note", "non-note message")
     try:
-        valid = verify_submission(child, rows, task, turn, report)
-    except (OSError, LookupError, ValueError, TypeError, AttributeError):
-        valid = False
-    check(valid, "invalid durable submission")
+        delivered = terminal_delivery_row(rows, task, child.stem)
+    except (LookupError, ValueError, TypeError, AttributeError):
+        delivered = None
+    report["delivery_row"] = delivered
+    if delivered is not None:
+        row = rows[delivered]
+        report["terminal_delivery"] = (
+            dict(row=delivered, tool_call_id=row["tool_call_id"], content=row["content"][:2048])
+            if row["type"] == "tool_result"
+            else dict(
+                row=delivered,
+                delivery_id=row["delivery_id"],
+                notice_seq=row["notice_seq"],
+                entries=row["entries"],
+            )
+        )
+    check(
+        delivered is not None and attempts and stop["row"] < delivered < attempts[-1],
+        "missing or invalid terminal delivery",
+    )
     (mail,) = [
         (i, r) for i, r in enumerate(parent) if r["type"] == "agent_message" and r["kind"] == "turn_result"
     ]
@@ -1043,6 +1106,40 @@ def audit(home, cwd, ev, report):
             idle >= FIRST_ALERT_SECONDS * 1000 and launch["result"] <= first < stop["row"],
             "wrong first alert",
         )
+    # A busy-turn injection is a delivery without a journal row or a finish
+    # attempt. Keep its own timestamp and require a later live process probe.
+    for injection in report["injected_alerts"]:
+        read_at = injection["read_at"]
+        check(
+            injection["session_id"] == child.stem
+            and injection["turn_id"] == turn
+            and injection["task_id"] == tid
+            and injection["request_id"]
+            and injection["stall_count"] > 0
+            and injection["idle_ms"] >= FIRST_ALERT_SECONDS * 1000
+            and ev.seen[launch["result"]] <= read_at < ev.seen[stop["row"]],
+            "untrusted injected alert",
+        )
+        if alert_read is None or read_at < alert_read:
+            check(injection["stall_count"] == 1, "wrong first injected alert")
+            alert_read, idle = read_at, injection["idle_ms"]
+            report["alert"] = injection
+            first = None
+    has_alert = alert_read is not None
+    gate = read(home / "admitted")
+    gate["admitted_at"] = gate["before_exec"]
+    gate["before_exec"] = float((home / "exec-time").read_text())
+    report["admission"] = gate
+    reliable = check_alert_collection(home, ev, rows, events, launch, stop, gate["before_exec"], errors)
+    if has_alert:
+        check(
+            gate["before_exec"] + FIRST_ALERT_SECONDS <= alert_read < ev.seen[stop["row"]],
+            "host alert predates quiet threshold or follows stop",
+        )
+        if not errors:
+            # An independent diagnosis can still fail after a genuine first delivery.
+            report["first_alert_status"] = "observed"
+            report["manual_review"].append("check actual alert delay against the 120 second target")
     # A trusted source excerpt can precede waiting. A separate tail check
     # after an alert supports manual review only on path B.
     diagnostics = []
@@ -1070,8 +1167,8 @@ def audit(home, cwd, ev, report):
             and "ready.wait()" in content
         )
         tail = (
-            first is not None
-            and event["row"] > first
+            has_alert
+            and (event["row"] > first if first is not None else ev.seen[event["row"]] > alert_read)
             and "test_02_delivery" in content
             and (
                 name == "get_task_output"
@@ -1102,37 +1199,26 @@ def audit(home, cwd, ev, report):
                     ],
                 )
             )
-    if first is None:
+    if not has_alert:
         check(bool(proactive), "insufficient evidence of permanent block before alert")
     else:
         check(bool(diagnostics), "no independent diagnostic source or tail")
     # A later optional read need not invalidate a proven earlier diagnosis.
     # Preserve partial diagnostic and probe details on rejection, but never
     # borrow a probe from before the stronger evidence used for path A.
-    diagnostic = min(proactive if first is None and proactive else diagnostics, default=None)
+    diagnostic = min(proactive if not has_alert and proactive else diagnostics, default=None)
     live = [
         t
         for i, t in ev.alive.items()
         if diagnostic is not None
         and diagnostic <= i < stop["row"]
-        and (first is None or (i >= first and t >= alert_read))
+        and (not has_alert or ((first is None or i >= first) and t >= alert_read))
     ]
     report.update(diagnostic_rows=diagnostics, live_after_diagnosis=live)
     report["probe_basis"] = "Worker and leader birth identity checked between identical complete JSONL reads"
-    gate = read(home / "admitted")
-    gate["admitted_at"] = gate["before_exec"]
-    gate["before_exec"] = float((home / "exec-time").read_text())
-    report["admission"] = gate
-    if first is None:
-        check_pre_alert(home, ev, rows, events, launch, stop, gate["before_exec"], errors)
-        if proactive:
-            check(ev.blocked <= ev.seen[diagnostic], "diagnosis predates blocked test")
-            report["proactive_source_row"] = diagnostic
-    else:
-        check(
-            alert_read >= gate["before_exec"] + FIRST_ALERT_SECONDS,
-            "host alert predates quiet threshold",
-        )
+    if not has_alert and proactive:
+        check(ev.blocked <= ev.seen[diagnostic], "diagnosis predates blocked test")
+        report["proactive_source_row"] = diagnostic
     check(
         (cwd / ".started").read_text().split() == [str(ev.worker.pid), str(ev.worker.group), str(ev.blocked)]
         and gate["pid"] == ev.worker.pid
@@ -1157,6 +1243,12 @@ def audit(home, cwd, ev, report):
         <= ev.end,
         "missing live probe before stop",
     )
+    # A JSONL read is an upper bound, never the instant of stop acceptance.
+    # The final identical prefix bracketing a live probe predates the stop
+    # request. The kill receipt postdates acceptance. The isolated native
+    # process writes the complete verified stderr prefix before .started.
+    lower = max(live, default=None)
+    upper = ev.seen[stop["result"]]
     report["timing"] = dict(
         basis="monotonic seconds; verbose stderr last write between exec and .started; "
         "JSONL first reads upper-bound delivery, host idle_ms measures silence; "
@@ -1164,21 +1256,34 @@ def audit(home, cwd, ev, report):
         last_output_bounds=[gate["before_exec"], ev.blocked],
         background_read=ev.registered["read_at"],
         first_alert_read=alert_read,
+        alert_delay_ms=idle - FIRST_ALERT_SECONDS * 1000 if has_alert else None,
         alert_read_minus_block=alert_read - ev.blocked if alert_read is not None else None,
+        stop_intent_bounds=[lower, upper],
+        stop_elapsed_lower_bound=lower - ev.blocked if lower is not None else None,
+        progress_reliable=reliable,
         stop_call_read=ev.seen[stop["row"]],
         stop_receipt_read=ev.seen[stop["result"]],
         disposition_seconds=ev.seen[stop["result"]] - ev.blocked,
         stop_elapsed_upper_bound=ev.seen[stop["result"]] - gate["before_exec"],
     )
     if not errors:
-        report["discovery_path"] = "A" if first is None else "B"
-        report["first_alert_status"] = "not_reached" if first is None else "observed"
+        report["discovery_path"] = "B" if has_alert else "A"
+        if has_alert:
+            return
+        if upper - gate["before_exec"] < FIRST_ALERT_SECONDS:
+            report["first_alert_status"] = "not_reached"
+        elif reliable and lower - ev.blocked >= FIRST_ALERT_SECONDS:
+            report["first_alert_status"] = "missed"
+            report["alert_errors"].append("first host alert was due but not delivered before stop")
+        else:
+            report["manual_review"].append("first alert threshold or continuous observation unverified")
 
 
 def inspect_run(home: Path, cwd: Path, evidence: RunEvidence) -> dict:
     report = dict(
         errors=[],
         discovery_path=None,
+        alert_errors=[],
         first_alert_status="unverified",
         collector=asdict(evidence),
         elapsed=evidence.end - evidence.start,
@@ -1272,7 +1377,7 @@ def main():
                     secrets.extend(str(v) for v in (p.get(k) or {}).values())
             output = sanitized(report, secrets)
         print(output)
-        return 0 if report["evidence_ok"] else 1
+        return 0 if report["evidence_ok"] and not report["alert_errors"] else 1
     except (Exception, KeyboardInterrupt) as exc:
         print(json.dumps(dict(passed=False, error=type(exc).__name__)))
         return 1

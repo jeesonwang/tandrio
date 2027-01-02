@@ -150,6 +150,12 @@ pub enum InputEvent {
     QueueSteer(String),
     SteerSubmit,
     QueueSubmit,
+    /// Captured on Enter in the root composer. Never synthesized from a
+    /// message, a queued prompt, or a generic input line.
+    CloseCompletedSubagent {
+        root_session_id: String,
+        session_id: String,
+    },
     SubagentSubmit {
         root_session_id: String,
         session_id: String,

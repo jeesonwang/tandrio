@@ -1117,6 +1117,39 @@ fn peek_tool_call_target(
     ))
 }
 
+// Bind at receipt, including calls held behind another slot. A final batch,
+// wrapper or preflight retry can only reuse the first basis for this request.
+pub(super) fn bind_stop_call<'a>(
+    ctx: &TurnCtx,
+    reads: &'a BatchFileReads,
+    call: &ToolCall,
+    tools: &tools::ToolSnapshot,
+    reviewed: &tools::ReviewedDeclarations,
+) -> Option<(&'a str, String)> {
+    let (branch, request, _) = reads.sample.as_ref()?;
+    let (registered, args) = match call.name.as_str() {
+        "kill_task" => (
+            tools.get("kill_task")?,
+            parse_tool_arguments(&call.arguments).ok()?,
+        ),
+        "tool_call" => {
+            let (_, registered, args) = peek_tool_call_target(call, tools, reviewed)?;
+            (registered, args)
+        }
+        _ => return None,
+    };
+    if registered.origin != ToolOrigin::Builtin
+        || registered.tool.id() != "kill_task"
+        || ctx.tasks_coordinator.lock().unwrap().stall_branch() != *branch
+    {
+        return None;
+    }
+    let args: tools::implementations::kill_task::KillTaskArgs =
+        serde_json::from_value(args).ok()?;
+    ctx.bridge.tasks.bind_stop_call(request, &args.task_id);
+    Some((request, args.task_id))
+}
+
 pub(super) enum DelegationCall {
     Spawn(String),
     Send,
@@ -2237,6 +2270,7 @@ impl StreamToolDispatcher {
     }
 
     pub fn push(&mut self, call: ToolCall) {
+        bind_stop_call(&self.ctx, &self.reads, &call, &self.tools, &self.reviewed);
         let repaired =
             repaired_tool_arguments(&call.arguments).unwrap_or_else(|| call.arguments.clone());
         let call = ToolCall {
@@ -2266,6 +2300,7 @@ impl StreamToolDispatcher {
         let aliases = self.responses_aliases(final_calls);
         let mut ids = HashMap::new();
         for call in final_calls {
+            bind_stop_call(&self.ctx, &self.reads, call, &self.tools, &self.reviewed);
             let early_id = aliases.get(&call.id).unwrap_or(&call.id);
             if self
                 .early_calls
@@ -2358,6 +2393,9 @@ impl StreamToolDispatcher {
         final_calls: Vec<ToolCall>,
         batch: Option<&chat::ToolBatchRecord>,
     ) -> ToolBatchExecution {
+        for call in &final_calls {
+            bind_stop_call(&self.ctx, &self.reads, call, &self.tools, &self.reviewed);
+        }
         if batch.is_some_and(|b| {
             b.mode != chat::ToolBatchMode::Normal
                 || b.entries.len() != final_calls.len()
@@ -2678,6 +2716,9 @@ pub(crate) async fn execute_batch_with_reads(
     let cancel = &parent.child_token();
     let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
     if let Some(batch) = batch {
+        for call in &calls {
+            bind_stop_call(ctx, &reads, call, tools, &reviewed);
+        }
         let (calls, slots) = if true {
             if batch.entries.len() != calls.len()
                 || batch
@@ -5162,6 +5203,9 @@ async fn preflight_one_with_trust(
     batch_pause: Option<(&BatchRejection, usize)>,
     phase_trust: PhaseTrust<'_>,
 ) -> Preflight {
+    if let Some((request, id)) = bind_stop_call(ctx, reads, call, tools, reviewed) {
+        ctx.bridge.tasks.prepare_stop_call(request, &id).await;
+    }
     let published = tokio::select! {
         biased;
         _ = cancel.cancelled() => false,
@@ -7688,18 +7732,43 @@ async fn persist_slots_with_stats(
             (None, Vec::new())
         } else {
             let guard = ctx.chat.lock_task_delivery().await;
+            // A cancelled notice writer can lose its reply after the chat actor
+            // committed the row. Reconcile it before stamping another delivery.
+            let uncertain = ctx
+                .tasks_coordinator
+                .lock()
+                .unwrap()
+                .uncertain_notices(&observations);
+            let mut unresolved = std::collections::HashSet::new();
+            for (delivery_id, ids) in uncertain {
+                match ctx
+                    .chat
+                    .lookup_background_task_notice(&delivery_id, &ids)
+                    .await
+                {
+                    Ok(Some(seq)) => ctx.tasks_coordinator.lock().unwrap().reconcile_retry(
+                        &delivery_id,
+                        &ids,
+                        seq,
+                        &ctx.bridge.tasks,
+                    ),
+                    Ok(None) => {}
+                    Err(_) => unresolved.extend(ids),
+                }
+            }
             let prompt_index = ctx
                 .change_turn
                 .lock()
                 .ok()
                 .and_then(|t| t.parse::<u64>().ok());
-            let proofs = ctx.tasks_coordinator.lock().unwrap().tool_proofs(
+            let mut proofs = ctx.tasks_coordinator.lock().unwrap().tool_deliveries(
                 &ctx.bridge.tasks,
                 &observations,
                 prompt_index,
                 &execution_batch,
                 index,
             );
+            proofs.retain(|receipt| !unresolved.contains(&receipt.task_id));
             (Some(guard), proofs)
         };
         let visible = match persist_with_output_capacity(&ctx.events, cancel, || {
@@ -7781,11 +7850,13 @@ async fn persist_slots_with_stats(
                 ));
             }
         }
-        for proof in proofs {
-            let id = proof.task_id.clone();
-            if ctx.tasks_coordinator.lock().unwrap().record_delivery(proof) {
-                ctx.bridge.tasks.mark_delivered(&id);
+        if !proofs.is_empty() {
+            let mut coordinator = ctx.tasks_coordinator.lock().unwrap();
+            for receipt in proofs {
+                coordinator.record_delivery(receipt, &ctx.bridge.tasks);
             }
+            drop(coordinator);
+            super::tasks::mirror_deliveries(&ctx.bridge.tasks);
         }
         task_observations.extend(observations);
     }
@@ -8172,7 +8243,7 @@ async fn push_tool_result(
     executed_tool: Option<&tools::ExecutedToolMetadata>,
     execution_key: Option<&serde_json::Value>,
     observations: &[tools::TaskObservation],
-    proofs: &[super::tasks::DeliveryProof],
+    proofs: &[super::tasks::TerminalDelivery],
     evidence: Option<&FileReadEvidence>,
     status: ToolResultStatus,
     control: Option<WaitingUserControl>,
@@ -9691,8 +9762,8 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn bg_contract_delivery_proof_reused_and_empty_call_ids() {
-        use crate::session::{DeliveryProof, DeliveryProofKind, DeliveryState};
+    async fn bg_contract_delivery_reused_and_empty_call_ids() {
+        use crate::session::{DeliverySource, DeliveryState, TerminalDelivery};
         let dir = tempfile::tempdir().unwrap();
         let (ctx, chat, _rx) = turn_ctx_with_events(
             dir.path().to_owned(),
@@ -9722,12 +9793,12 @@ pub(super) mod tests {
             let ConversationItem::ToolResult(row) = items.last().unwrap() else {
                 panic!("missing tool result")
             };
-            let proofs: Vec<DeliveryProof> =
+            let proofs: Vec<TerminalDelivery> =
                 serde_json::from_value(row.display.as_ref().unwrap()["task_delivery"].clone())
                     .unwrap();
             assert_eq!(proofs.len(), 1);
             assert_eq!(proofs[0].task_id, id);
-            let DeliveryProofKind::Builtin {
+            let DeliverySource::Builtin {
                 batch_id,
                 result_id,
                 tool_call_id,
@@ -9743,10 +9814,199 @@ pub(super) mod tests {
             assert_eq!(
                 coordinator.get_task(&id).unwrap().delivery,
                 DeliveryState::Delivered {
-                    proof: proofs[0].clone()
+                    receipt: proofs[0].clone()
                 }
             );
             assert!(coordinator.get_task(&running_when_read_id).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_delivery_builtin_replay_requires_matching_owner_and_visible_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, chat, _rx) = turn_ctx_with_events(
+            dir.path().into(),
+            Arc::new(AtomicPermission::allow_all()),
+            empty_policy(),
+        )
+        .await;
+        let tasks = &ctx.bridge.tasks;
+        tasks.set_owner_session_id("session");
+        let id = tasks.register_reserved_full(
+            tasks.reserve_capacity().unwrap(),
+            "exit 7".into(),
+            1,
+            Default::default(),
+            None,
+            Some("launch".into()),
+            None,
+            tools::TaskRegistration::background(false),
+        );
+        chat.push_item(ConversationItem::assistant(
+            "",
+            vec![tool_call(
+                "launch",
+                "bash",
+                r#"{"command":"exit 7","block_until_ms":0}"#,
+            )],
+        ))
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::tool_result(
+            "launch",
+            format!("task_id: {id}"),
+        ))
+        .await
+        .unwrap();
+        tasks.commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None);
+        let cancel = CancellationToken::new();
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &ctx.bridge.snapshot());
+        let call = tool_call(
+            "wait",
+            "get_task_output",
+            &serde_json::json!({"task_id":id}).to_string(),
+        );
+        dispatcher.push(call.clone());
+        let execution = dispatcher.finish_native_batch(vec![call], None).await;
+        assert!(matches!(execution.batch, ToolBatch::Continue));
+        let snapshot = tasks.record_snapshot(&id).unwrap();
+        assert!(snapshot.delivery.is_some());
+        let (history, _) = chat.task_history().await.unwrap();
+        for case in [
+            "matching",
+            "foreign",
+            "stale",
+            "cropped",
+            "false_exit",
+            "other_source",
+        ] {
+            let mut items = history.to_vec();
+            let Some(ConversationItem::ToolResult(row)) = items.last_mut() else {
+                panic!("missing persisted builtin");
+            };
+            let display = row.display.as_mut().unwrap();
+            match case {
+                "foreign" => {
+                    display["task_delivery"][0]["owner_session_id"] = serde_json::json!("other")
+                }
+                "stale" => display["task_delivery"][0]["branch"] = serde_json::json!(1),
+                "cropped" => row.content.clear(),
+                "false_exit" => {
+                    // A contradictory footer at the original byte offset must
+                    // fail even if its display hint was changed to match.
+                    row.content = row.content.replace("exited (7)", "exited (0)");
+                    let line = &mut display["task_observations"][0]["visible_proof"]["line"];
+                    *line = serde_json::json!(line
+                        .as_str()
+                        .unwrap()
+                        .replace("exited (7)", "exited (0)"));
+                }
+                "other_source" => display["executed_tool"]["origin"] = serde_json::json!("mcp"),
+                _ => {}
+            }
+            let store = Arc::new(tools::TaskLogStore::in_memory(Default::default()));
+            store.register_task(&id, Some(snapshot.clone()));
+            let registry = tools::TaskRegistry::new().with_log_store(store);
+            registry.set_owner_session_id("session");
+            let mut recovered = crate::session::SessionTaskCoordinator::new();
+            recovered.restore_from_history(std::slice::from_ref(&snapshot), &items, &registry);
+            let delivered = case == "matching";
+            assert_eq!(
+                recovered.delivered_count(),
+                usize::from(delivered),
+                "{case}"
+            );
+            assert_eq!(
+                registry.undelivered_count(),
+                usize::from(!delivered),
+                "{case}"
+            );
+            assert_eq!(
+                registry.record_snapshot(&id).unwrap().delivery.is_some(),
+                delivered,
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_delivery_lost_notice_reply_precedes_builtin_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, chat, _rx) = turn_ctx_with_events(
+            dir.path().to_owned(),
+            Arc::new(AtomicPermission::allow_all()),
+            empty_policy(),
+        )
+        .await;
+        let registry = &ctx.bridge.tasks;
+        registry.set_owner_session_id("session");
+        let mut ids = Vec::new();
+        for code in [7, 0] {
+            let id = registry.register_reserved(
+                registry.reserve_capacity().unwrap(),
+                format!("exit {code}"),
+                1,
+                Default::default(),
+                None,
+            );
+            let snapshot = registry
+                .commit_terminal(
+                    &id,
+                    tools::TerminationReason::Exited(code),
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap();
+            ctx.tasks_coordinator
+                .lock()
+                .unwrap()
+                .on_task_completed(tools::TaskCompleteEvent {
+                    id: id.clone(),
+                    snapshot,
+                });
+            ids.push(id);
+        }
+        let (draft, reserved) = ctx
+            .tasks_coordinator
+            .lock()
+            .unwrap()
+            .reserve_next_batch(16, 16384)
+            .unwrap();
+        assert_eq!(reserved, ids);
+        let receipt = chat.append_background_task_notice(draft).await.unwrap();
+        ctx.tasks_coordinator
+            .lock()
+            .unwrap()
+            .rollback_reservation(&ids, &receipt.delivery_id);
+        assert_eq!(registry.undelivered_count(), 2);
+        let cancel = CancellationToken::new();
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &ctx.bridge.snapshot());
+        let call = tool_call(
+            "query",
+            "get_task_output",
+            &serde_json::json!({"task_id": ids[0]}).to_string(),
+        );
+        dispatcher.push(call.clone());
+        let execution = dispatcher.finish_native_batch(vec![call], None).await;
+        assert!(matches!(execution.batch, ToolBatch::Continue));
+        let items = chat.items().await.unwrap();
+        let ConversationItem::ToolResult(tool) = items.last().unwrap() else {
+            panic!("missing query result")
+        };
+        assert!(tool.content.contains("exited (7)"));
+        assert_eq!(
+            tool.display.as_ref().unwrap()["task_delivery"],
+            serde_json::json!([])
+        );
+        assert_eq!(ctx.tasks_coordinator.lock().unwrap().delivered_count(), 2);
+        assert_eq!(registry.undelivered_count(), 0);
+        for id in ids {
+            let saved = registry.record_snapshot(&id).unwrap().delivery.unwrap();
+            assert!(
+                matches!(saved.kind, tools::DeliverySource::Notice { delivery_id, notice_seq }
+                if delivery_id == receipt.delivery_id && notice_seq == receipt.notice_seq)
+            );
         }
     }
 
@@ -9873,7 +10133,7 @@ pub(super) mod tests {
         assert!(executed.content.contains(&fake));
         let cropped_status = &executed.task_observations[1];
         assert!(cropped_status.visible_proof.is_none());
-        let proofs = crate::session::SessionTaskCoordinator::new().tool_proofs(
+        let proofs = crate::session::SessionTaskCoordinator::new().tool_deliveries(
             &bridge.tasks,
             &executed.task_observations,
             None,

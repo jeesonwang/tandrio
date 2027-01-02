@@ -6395,7 +6395,7 @@ fn slash_tasks_opens_grouped_tasks_panel_showing_running_draining_and_terminal()
         log_availability: LogAvailability::Available,
         output_bytes: 512,
         tail_preview: "Finished".into(),
-        observed: None,
+        delivery: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -6419,7 +6419,7 @@ fn slash_tasks_opens_grouped_tasks_panel_showing_running_draining_and_terminal()
         log_availability: LogAvailability::Available,
         output_bytes: 1024,
         tail_preview: "running tests...".into(),
-        observed: None,
+        delivery: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -6443,7 +6443,7 @@ fn slash_tasks_opens_grouped_tasks_panel_showing_running_draining_and_terminal()
         log_availability: LogAvailability::Incomplete("draining output".into()),
         output_bytes: 64,
         tail_preview: String::new(),
-        observed: None,
+        delivery: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -6510,7 +6510,7 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
         log_availability: LogAvailability::Available,
         output_bytes: 128 * 1024,
         tail_preview: "watching...".into(),
-        observed: None,
+        delivery: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -6534,7 +6534,7 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
         log_availability: LogAvailability::Available,
         output_bytes: 10,
         tail_preview: "done\n".into(),
-        observed: None,
+        delivery: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -6707,7 +6707,7 @@ fn tui_tasks_overlay_labels_owner_agent_path_and_routes_by_composite_key() {
         log_availability: LogAvailability::Available,
         output_bytes: 10,
         tail_preview: String::new(),
-        observed: None,
+        delivery: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -6731,7 +6731,7 @@ fn tui_tasks_overlay_labels_owner_agent_path_and_routes_by_composite_key() {
         log_availability: LogAvailability::Available,
         output_bytes: 20,
         tail_preview: String::new(),
-        observed: None,
+        delivery: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -6891,7 +6891,7 @@ fn tasks_overlay_handles_wheel_scroll_and_blocks_paste_and_selection() {
         log_availability: tools::LogAvailability::Available,
         output_bytes: 0,
         tail_preview: String::new(),
-        observed: None,
+        delivery: None,
         needs_model_delivery: false,
         origin_branch_active: false,
     };
@@ -7008,7 +7008,7 @@ fn tasks_log_page_scrolls_wrapped_single_long_line_via_synced_wrap_width() {
         log_availability: tools::LogAvailability::Available,
         output_bytes: 0,
         tail_preview: String::new(),
-        observed: None,
+        delivery: None,
         needs_model_delivery: false,
         origin_branch_active: false,
     };
@@ -8120,7 +8120,7 @@ fn tasks_overlay_clicks_row_and_avoids_duplicate_footer_hints() {
         log_availability: LogAvailability::Available,
         output_bytes: 64,
         tail_preview: String::new(),
-        observed: None,
+        delivery: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };

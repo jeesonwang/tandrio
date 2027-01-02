@@ -12365,7 +12365,7 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
         log_availability: tools::LogAvailability::Available,
         output_bytes: 100,
         tail_preview: String::new(),
-        observed: None,
+        delivery: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -12598,7 +12598,7 @@ async fn tasks_overlay_inspects_and_kills_background_task() {
                         log_availability: tools::LogAvailability::Available,
                         output_bytes: 128,
                         tail_preview: "running...".into(),
-                        observed: None,
+                        delivery: None,
                         needs_model_delivery: false,
                         origin_branch_active: true,
                     }]));
@@ -14592,6 +14592,8 @@ async fn fork_rejects_running_background_task() {
     let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
     let cwd = std::fs::canonicalize(cwd_dir.path()).unwrap();
 
+    let started = Arc::new(Notify::new());
+    let (answer, events) = oneshot::channel();
     let h = spawn_fork_session(
         cwd,
         &storage_root,
@@ -14604,7 +14606,10 @@ async fn fork_rejects_running_background_task() {
                     r#"{"command":"sleep 30","description":"bg task","block_until_ms":0}"#,
                 )],
             ),
-            completed_text("bg running"),
+            ScriptedResponse::DeferredEvents {
+                started: started.clone(),
+                events,
+            },
         ],
         false,
     )
@@ -14612,7 +14617,19 @@ async fn fork_rejects_running_background_task() {
     h.input_tx
         .send(InputEvent::Line("start bg".into()))
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let id = h.tasks.running_snapshots()[0].id.clone();
+    let content = serde_json::json!({"answer":"bg running", "retain_task_ids":[id]}).to_string();
+    answer
+        .send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(content, vec![]),
+        }])
+        .unwrap();
     wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "turn 1 done").await;
+    assert!(h.tasks.is_retained(&id));
 
     h.input_tx
         .send(InputEvent::Line("/fork --no-worktree".into()))
@@ -17676,7 +17693,7 @@ async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_respon
             log_availability: tools::LogAvailability::Unavailable,
             output_bytes: 0,
             tail_preview: String::new(),
-            observed: None,
+            delivery: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }]))

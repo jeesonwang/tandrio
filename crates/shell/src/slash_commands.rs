@@ -73,6 +73,27 @@ pub enum ParsedInput {
     Slash(SlashCommand),
 }
 
+/// Only the root terminal composer may turn this syntax into a host action.
+/// Shared slash parsing (including ACP and child views) keeps rejecting it.
+/// Preserve the original ID bytes for the manager's exact lookup.
+pub fn parse_interactive_subagent_close(line: &str) -> Option<Result<&str, &'static str>> {
+    let mut words = line.split_whitespace();
+    if words.next() != Some("/subagents") || words.next() != Some("close") {
+        return None;
+    }
+    Some(match (words.next(), words.next()) {
+        (Some(id), None)
+            if line.starts_with('/')
+                && !line.contains(['\r', '\n'])
+                && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+                && uuid::Uuid::try_parse(id).is_ok() =>
+        {
+            Ok(id)
+        }
+        _ => Err("Usage: /subagents close <session_id>"),
+    })
+}
+
 pub fn parse_input(line: &str) -> ParsedInput {
     let line = line.trim_end();
     if line.is_empty() {
@@ -1135,6 +1156,35 @@ mod tests {
             parse_input("/forked"),
             ParsedInput::Slash(SlashCommand::Unknown(ref raw)) if raw == "/forked"
         ));
+    }
+
+    #[test]
+    fn bg_p1_subagent_close_is_reserved_for_direct_interactive_input() {
+        let id = "01a2ca42-e5ef-7740-b570-45cc9adbb0cc";
+        let line = format!("/subagents close {id}");
+        assert_eq!(parse_interactive_subagent_close(&line), Some(Ok(id)));
+        let ParsedInput::Slash(cmd) = parse_input(&line) else {
+            panic!("a close command must never become a model prompt");
+        };
+        assert!(!is_subagent_allowed_command(&cmd));
+        assert!(matches!(cmd, SlashCommand::InvalidUsage { .. }));
+        for invalid in [
+            "/subagents close",
+            "/subagents close worker",
+            "/subagents close /root/worker",
+            "/subagents close 01a2ca42",
+            &format!("/subagents close {id} extra"),
+            &format!("/subagents close\n{id}"),
+            &format!(" /subagents close {id}"),
+        ] {
+            assert!(matches!(
+                parse_interactive_subagent_close(invalid),
+                Some(Err(_))
+            ));
+        }
+        for other in ["/subagents", "/agents close", "message /subagents close"] {
+            assert!(parse_interactive_subagent_close(other).is_none());
+        }
     }
 
     #[test]

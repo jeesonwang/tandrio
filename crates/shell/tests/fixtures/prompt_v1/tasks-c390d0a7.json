@@ -1,0 +1,80 @@
+[
+  {
+    "name": "bash",
+    "description": "Run a shell command in a stateful session and return its output.\n\nUsage notes:\n- Prefer built-in tools for reading, searching and editing files. Use simple commands with explicit workspace paths and avoid redundant cd or shell wrappers.\n- Runs non-interactively via /bin/bash -c with stdin closed (use non-interactive flags like -y / --no-pager; never launch interactive TUIs or prompts such as `git rebase -i`).\n- Timeout: optional ms up to 300000. The default total limit is 10 hours. A positive timeout shortens it across foreground, background and output drain.\n- Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n- Model-visible foreground output is truncated to 16KB (16384 bytes); when truncated and log storage is available, output is saved (up to 64MB) to a log file whose path is shown in the truncation notice (if available, use read_file with offset/limit).\n- block_until_ms: 0 starts immediately in background without '&'; positive ms waits first then backgrounds if still running. The default wait is 30000 ms (30 seconds). A suspected stall can return the task ID sooner. Completion may wake an eligible idle session. Check terminal status before claiming success. Start long-lived services here by default. Service handoff is unavailable. Do not delegate service retention. If available, check status with get_task_output and inspect the reported output_file with read_file.\n- Concurrency: AST-verified read-only commands without unsafe startup env overrides (such as BASH_ENV/ENV) may run concurrently without mutating persisted shell state; background tasks release the execution lock.",
+    "parameters": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "required": [
+        "command"
+      ],
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "The bash command to run (stdin is closed; use non-interactive flags such as -y or --no-pager).",
+          "type": "string"
+        },
+        "timeout": {
+          "description": "Optional positive timeout in milliseconds (max 300000) shortens the default 10 hour total limit across foreground, background and pipe drain.",
+          "type": "integer",
+          "default": null
+        },
+        "description": {
+          "description": "One sentence explanation as to why this command needs to be run and how it contributes to the goal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "block_until_ms": {
+          "description": "Wait up to this many milliseconds (default 30000) before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id). Do not append '&' to the command.",
+          "type": "integer",
+          "default": 30000
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "get_task_output",
+    "description": "Check background bash tasks (does not wait on subagents). Pass at most 20 ids in task_ids. timeout defaults to 0 (snapshot). A positive timeout (max 300000 ms) waits until all of those bash tasks complete or a stall is suspected. Choose a bounded wait matching the expected runtime. On suspected_stall inspect the output, logs or source before waiting again. Direct child IDs like /root/worker:b-42 are read-only with timeout 0. For output beyond 16KB (16384 bytes), check log_availability and use read_file on output_file if available.",
+    "parameters": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "type": "object",
+      "properties": {
+        "task_ids": {
+          "description": "Bash task IDs to get output from, at most 20. This does not accept subagent ids. Pass one or more; for a single task use a one-element array. With a positive timeout, wait for all tasks to finish or return early on suspected_stall. Other running tasks without an alert report peer_stalled. Omit timeout or pass 0 for a non-blocking snapshot.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "timeout": {
+          "description": "Max wait in milliseconds for those bash tasks, up to 300000. The default is 0. A positive value waits for completion or suspected stall. Omit or pass 0 for a snapshot. This does not wait on subagents.",
+          "type": "integer",
+          "default": null
+        }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "kill_task",
+    "description": "Use only task_id. Closing a healthy transferred service requires current ownership, active host authorization and a fresh request after transfer. For a stall, inspect output and code and stop only a confirmed hang. Never reuse stale alerts. Verify terminal status and cleanup as owner.",
+    "parameters": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "required": [
+        "task_id"
+      ],
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "description": "The task ID to terminate",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+]

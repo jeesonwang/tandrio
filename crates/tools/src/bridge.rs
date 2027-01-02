@@ -39,17 +39,33 @@ struct ForegroundSlot {
 struct ForegroundBashEntry {
     call_id: String,
     pgid: i32,
+    term_sent: bool,
 }
 
 /// Unregister before reaping the leader or handing the process to a background waiter.
 pub(crate) struct ForegroundBashGuard {
     registry: Arc<BashRegistry>,
-    pgid: i32,
+    pgid: Option<i32>,
+}
+
+impl ForegroundBashGuard {
+    // Take the signal result under the same lock as kill(). Once removed,
+    // only the waiter can signal or reap this process group.
+    pub(crate) fn unregister(mut self) -> bool {
+        let pgid = self.pgid.take().expect("live foreground registration");
+        let mut entries = self.registry.entries.lock().expect("bash registry");
+        entries
+            .iter()
+            .position(|entry| entry.pgid == pgid)
+            .is_some_and(|index| entries.remove(index).term_sent)
+    }
 }
 
 impl Drop for ForegroundBashGuard {
     fn drop(&mut self) {
-        self.registry.clear(self.pgid);
+        if let Some(pgid) = self.pgid {
+            self.registry.clear(pgid);
+        }
     }
 }
 
@@ -103,10 +119,14 @@ impl BashRegistry {
         self.entries
             .lock()
             .expect("bash registry")
-            .push(ForegroundBashEntry { call_id, pgid });
+            .push(ForegroundBashEntry {
+                call_id,
+                pgid,
+                term_sent: false,
+            });
         ForegroundBashGuard {
             registry: Arc::clone(self),
-            pgid,
+            pgid: Some(pgid),
         }
     }
 
@@ -116,6 +136,7 @@ impl BashRegistry {
             entries.push(ForegroundBashEntry {
                 call_id: String::new(),
                 pgid,
+                term_sent: false,
             });
         }
     }
@@ -129,11 +150,11 @@ impl BashRegistry {
 
     pub fn kill(&self) {
         {
-            let entries = self.entries.lock().expect("bash registry");
-            for entry in entries.iter() {
+            let mut entries = self.entries.lock().expect("bash registry");
+            for entry in entries.iter_mut().filter(|entry| !entry.term_sent) {
                 // Hold the lock until signaling finishes so the owner cannot reap
                 // the leader (and allow its PGID to be reused) in between.
-                let _ = unsafe { libc::kill(-entry.pgid, libc::SIGTERM) };
+                entry.term_sent = unsafe { libc::kill(-entry.pgid, libc::SIGTERM) } == 0;
             }
         }
         let cancels: Vec<CancellationToken> = self
@@ -182,16 +203,30 @@ pub struct BackgroundTaskPolicy {
     pub can_background_bash: bool,
     pub auto_wake: bool,
     pub finish_policy: FinishPolicy,
-    /// Host integration is present. This never grants permission for a task.
-    pub service_handoff: bool,
 }
 
 impl BackgroundTaskPolicy {
     pub fn wake_guidance(self) -> &'static str {
         if self.auto_wake {
             "Completion may wake an eligible idle session."
+        } else if self.can_background_bash && self.finish_policy != FinishPolicy::HeadlessBlock {
+            "Completion will not wake this session for ordinary tasks. Stall alerts and final results of transferred or retained tasks can wake an eligible owner."
         } else {
             "Completion will not wake this session."
+        }
+    }
+
+    pub(crate) fn finish_guidance(self) -> &'static str {
+        match self.finish_policy {
+            FinishPolicy::InteractiveRoot => {
+                r#"Verify terminal status and exit code before claiming success. After handoff use the bare ID. Answer normally unless the host lists tasks for retention. Then return only {"answer":"...","retain_task_ids":["b-42"]} with every listed ID exactly once and no others. Retained tasks remain pending."#
+            }
+            FinishPolicy::HeadlessBlock => {
+                "Before finishing, wait for all tasks, including transferred ones, and check terminal status and exit code. This root cannot hand off its own tasks or retain them."
+            }
+            FinishPolicy::ChildBlock => {
+                "Wait for your tests to finish and check terminal status and exit code yourself. Diagnose stalls. Never submit early. Verify service readiness separately. Report IDs of processes to keep running. The host can hand them off individually to your direct parent. You own them until each transfer commits. In an isolated workspace, handoff and retention are unavailable. Stop services and verify cleanup there."
+            }
         }
     }
 
@@ -200,22 +235,7 @@ impl BackgroundTaskPolicy {
         if !self.can_background_bash {
             return format!("{wake} Shell commands are foreground only where permitted.");
         }
-        let local = match self.finish_policy {
-            FinishPolicy::InteractiveRoot => "Check terminal status before claiming success. Start long-lived services here by default.",
-            FinishPolicy::HeadlessBlock => "Wait for all local tasks and check terminal status and exit code. Unresolved tasks block normal completion. This root cannot hand off its own tasks.",
-            FinishPolicy::ChildBlock if self.service_handoff => "Wait for ordinary tasks, including failed tests, and check terminal status and exit code. Unresolved tasks block normal completion except for services the host accepts at final submission.",
-            FinishPolicy::ChildBlock => "Run only work with a definite end. Wait for all tasks and check terminal status and exit code. Unresolved tasks block normal completion.",
-        };
-        if !self.service_handoff {
-            return format!(
-                "{wake} {local} Service handoff is unavailable. Do not delegate service retention."
-            );
-        }
-        let role = match self.finish_policy {
-            FinishPolicy::ChildBlock => "For an explicit retention request you may start a background service. Check readiness, verify ordinary tasks first, then report the service ID and leave it running for handoff. You remain responsible until the host commits.",
-            _ => "For an explicit retention request a subagent may start the service and report its ID after verifying tests. Wait for the host receipt before managing it.",
-        };
-        format!("{wake} {local} {role} Only the host can authorize a registered service. A user request or task ID alone grants nothing. Host commit transfers ownership to the direct parent. The receipt only confirms it. The new owner queries and verifies by bare ID. Normal shutdown requires active host authorization and a fresh request after transfer. Never reuse an old stall alert.")
+        format!("{wake} {}", self.finish_guidance())
     }
 }
 
@@ -260,7 +280,6 @@ impl ToolBridge {
                 can_background_bash: true,
                 auto_wake: true,
                 finish_policy: FinishPolicy::InteractiveRoot,
-                service_handoff: false,
             },
         }
     }
@@ -402,7 +421,6 @@ impl ToolBridge {
                         can_background_bash: enabled,
                         auto_wake: policy.auto_wake,
                         finish_policy: policy.finish_policy,
-                        service_handoff: policy.service_handoff,
                         defaults_seeded: AtomicBool::new(false),
                     })),
                     origin: ToolOrigin::Builtin,
@@ -635,7 +653,6 @@ impl ToolBridge {
             can_background_bash: true,
             auto_wake: true,
             finish_policy: FinishPolicy::InteractiveRoot,
-            service_handoff: false,
             defaults_seeded: AtomicBool::new(false),
         });
         b.register(crate::implementations::task_output::TaskOutputTool {

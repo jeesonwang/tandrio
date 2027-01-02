@@ -320,6 +320,9 @@ async fn terminal_cancel_and_background_ownership() {
 
     script.reset_counts();
     script.exited.lock().expect("exited").clear();
+    // The client terminal backend is shared, but the child has its own registry.
+    let tasks = Arc::new(TaskRegistry::new());
+    tasks.set_owner_session_id("subagent");
     let kill_tool = BashTool::new(
         Arc::new(BashRegistry::new()),
         Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
@@ -347,10 +350,15 @@ async fn terminal_cancel_and_background_ownership() {
     let kill_id = task_id_from(&kill_started.prompt_text);
     let kill_tasks = Arc::clone(&tasks);
     let kill_id_run = kill_id.clone();
+    let mut stop_ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
+        .with_execution(execution("subagent"));
+    stop_ctx.sampling_request_id = Some("close-service".into());
+    tasks.bind_stop_request("close-service", &stop_ctx.stall_view);
+    tasks.bind_stop_call("close-service", &kill_id);
     let kill_task = tokio::spawn(async move {
         KillTaskTool { tasks: kill_tasks }
             .run(
-                &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
+                &stop_ctx,
                 KillTaskArgs {
                     task_id: kill_id_run,
                 },
@@ -476,6 +484,7 @@ async fn bg_contract_client_terminal_probes_before_alert_and_stop() {
             .with_execution(execution("progress"));
         ctx.sampling_request_id = Some("A".into());
         ctx.stall_view = Arc::new([(id.clone(), evidence)].into());
+        tasks.bind_stop_request("A", &ctx.stall_view);
         let args = serde_json::from_value(serde_json::json!({"task_id":id})).unwrap();
         tokio::spawn(async move { tool.run(&ctx, args).await })
     };

@@ -102,13 +102,6 @@ impl PermissionHandle for ScriptedPermission {
     }
 }
 
-fn completed_text(text: &str) -> ScriptedResponse {
-    ScriptedResponse::Events(vec![SamplingEvent::Completed {
-        request_id: String::new(),
-        response: ConversationResponse::assistant(text, vec![]),
-    }])
-}
-
 fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
@@ -522,9 +515,14 @@ async fn idle_shutdown_kills_and_reaps_background_tasks() {
         "block_until_ms": 0
     })
     .to_string();
+    let (answer, events) = oneshot::channel();
+    let started = Arc::new(Notify::new());
     let (sampler, _probe) = scripted_handle(vec![
         completed_with_calls("", vec![tool_call("c1", "bash", &args)]),
-        completed_text("done"),
+        ScriptedResponse::DeferredEvents {
+            started: started.clone(),
+            events,
+        },
     ]);
     let spawned = spawn_session_with(sampler, Arc::new(AtomicPermission::allow_all())).await;
     let mut ev = spawned.handle.subscribe().unwrap();
@@ -551,11 +549,25 @@ async fn idle_shutdown_kills_and_reaps_background_tasks() {
     .await
     .expect("pid file");
 
-    timeout(Duration::from_secs(2), prx)
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    let tasks = spawned.handle.tasks().unwrap();
+    let id = tasks.running_snapshots()[0].id.clone();
+    let reply = serde_json::json!({"answer":"done","retain_task_ids":[id]}).to_string();
+    answer
+        .send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(reply, vec![]),
+        }])
+        .unwrap();
+    let outcome = timeout(Duration::from_secs(2), prx)
         .await
         .expect("turn should finish after background bash returns")
         .unwrap();
 
+    assert!(matches!(outcome,TurnOutcome::Completed{final_text} if final_text=="done"));
+    assert!(tasks.is_retained(&id));
     let pid: i32 = std::fs::read_to_string(&pid_path)
         .unwrap()
         .trim()
@@ -574,6 +586,10 @@ async fn idle_shutdown_kills_and_reaps_background_tasks() {
     .await
     .expect("actor join");
 
+    assert_eq!(
+        tasks.record_snapshot(&id).unwrap().confirmed_termination(),
+        Some(&tools::TerminationReason::SessionClosed)
+    );
     let rc = unsafe { libc::kill(pid, 0) };
     assert_eq!(rc, -1);
     assert_eq!(

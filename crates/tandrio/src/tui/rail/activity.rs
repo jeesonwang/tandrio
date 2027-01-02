@@ -357,7 +357,7 @@ mod tests {
             log_availability: LogAvailability::Unavailable,
             output_bytes: 0,
             tail_preview: String::new(),
-            observed: None,
+            delivery: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }

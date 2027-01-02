@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acp",
  "agent",
@@ -43,7 +43,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "jsonschema",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "chat"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chat",
  "chrono",
@@ -2033,7 +2033,7 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2487,7 +2487,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -2986,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "sampler"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3213,7 +3213,7 @@ dependencies = [
 
 [[package]]
 name = "shell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent",
  "async-trait",
@@ -3293,7 +3293,7 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "skills"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -3473,7 +3473,7 @@ dependencies = [
 
 [[package]]
 name = "tandrio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acp",
  "agent",
@@ -3778,7 +3778,7 @@ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "core-foundation",

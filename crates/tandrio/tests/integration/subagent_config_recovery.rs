@@ -2803,7 +2803,9 @@ fork_turns = "all"
             if let Some(legacy) = legacy_fork.filter(|_| case_name == "live_all_full") {
                 assert!(reqs[0].items.iter().any(|item| {
                     matches!(item, ConversationItem::SystemReminder(r)
-                        if r.content.contains("Service handoff is unavailable")
+                        if r.content.contains("Never submit early")
+                            && r.content.contains("hand them off individually")
+                            && !r.content.contains("retain_task_ids")
                             && r.content.contains("overrides inherited background and service instructions")
                             && !r.content.contains("Only interactive roots")
                             && r.content.contains("Parent task IDs"))
@@ -2837,7 +2839,6 @@ fork_turns = "all"
                     bash,
                     tools::ToolBridge::mvp()
                         .with_background_policy(tools::BackgroundTaskPolicy {
-                            service_handoff: false,
                             can_background_bash: true,
                             auto_wake: false,
                             finish_policy: tools::FinishPolicy::ChildBlock

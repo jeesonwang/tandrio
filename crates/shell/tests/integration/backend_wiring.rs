@@ -904,7 +904,6 @@ fn child_config(cwd: PathBuf) -> ChildSessionConfig {
         role,
         effective_tool_scope: ToolScope::All,
         can_background_bash: true,
-        service_handoff: false,
         initial_items: None,
         fork_surface: None,
         reload_spec,

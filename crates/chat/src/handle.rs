@@ -52,7 +52,7 @@ impl RouteUsageAdmission {
 pub use crate::commands::ChatRequest;
 
 pub struct ChatRewindGuard {
-    observations: crate::usage::ObservationBook,
+    task_branch: crate::usage::TaskBranch,
     cmd_tx: mpsc::UnboundedSender<ChatCommand>,
     /// Keeps the history lease until rewind abort/commit finishes.
     #[allow(dead_code)]
@@ -65,8 +65,8 @@ pub struct ChatRewindGuard {
 }
 
 impl ChatRewindGuard {
-    pub fn observations(&self) -> &crate::usage::ObservationBook {
-        &self.observations
+    pub fn task_branch(&self) -> &crate::usage::TaskBranch {
+        &self.task_branch
     }
     pub fn conversation_tmp(&self) -> &Path {
         &self.conversation_tmp
@@ -137,8 +137,6 @@ impl Drop for ChatRewindGuard {
 #[derive(Clone)]
 pub struct ChatStateHandle {
     streamed_tool_ids: Option<crate::StreamedToolIds>,
-    #[cfg(any(test, feature = "test-support"))]
-    observation_gate: Arc<Mutex<Option<oneshot::Receiver<bool>>>>,
     task_delivery: Arc<tokio::sync::Mutex<()>>,
     cmd_tx: mpsc::UnboundedSender<ChatCommand>,
     path: PathBuf,
@@ -903,8 +901,6 @@ impl ChatStateHandle {
             }
         };
         Ok(Self {
-            #[cfg(any(test, feature = "test-support"))]
-            observation_gate: Arc::default(),
             streamed_tool_ids: None,
             task_delivery: Arc::default(),
             cmd_tx,
@@ -1434,7 +1430,7 @@ impl ChatStateHandle {
 
     pub async fn task_history(
         &self,
-    ) -> ChatResult<(crate::HistorySnapshot, crate::usage::ObservationBook)> {
+    ) -> ChatResult<(crate::HistorySnapshot, crate::usage::TaskBranch)> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::TaskHistory { reply })
@@ -1536,48 +1532,6 @@ impl ChatStateHandle {
             })
             .map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn gate_next_observation(&self) -> oneshot::Sender<bool> {
-        let (release, gate) = oneshot::channel();
-        *self.observation_gate.lock().unwrap() = Some(gate);
-        release
-    }
-
-    // Enqueue synchronously. Even a ready response must not overtake this command.
-    pub fn record_observation(
-        &self,
-        batch: tools::ObservationBatch,
-    ) -> impl std::future::Future<Output = ChatResult<tools::SubmissionAnchor>> + 'static {
-        self.observation_command(batch, false)
-    }
-
-    pub fn lookup_observation(
-        &self,
-        batch: tools::ObservationBatch,
-    ) -> impl std::future::Future<Output = ChatResult<tools::SubmissionAnchor>> + 'static {
-        self.observation_command(batch, true)
-    }
-
-    fn observation_command(
-        &self,
-        batch: tools::ObservationBatch,
-        lookup_only: bool,
-    ) -> impl std::future::Future<Output = ChatResult<tools::SubmissionAnchor>> + 'static {
-        let (reply, rx) = oneshot::channel();
-        let _ = self.cmd_tx.send(ChatCommand::RecordObservation {
-            batch,
-            lookup_only,
-            reply,
-            #[cfg(any(test, feature = "test-support"))]
-            gate: if lookup_only {
-                None
-            } else {
-                self.observation_gate.lock().unwrap().take()
-            },
-        });
-        async move { rx.await.map_err(|_| ChatError::ActorClosed)? }
     }
 
     /// Serialize competing terminal tool and notice writes through receipt settlement.
@@ -1941,7 +1895,7 @@ impl ChatStateHandle {
             .map_err(|_| ChatError::ActorClosed)?;
         let info = rx.await.map_err(|_| ChatError::ActorClosed)??;
         Ok(ChatRewindGuard {
-            observations: info.observations,
+            task_branch: info.task_branch,
             cmd_tx: self.cmd_tx.clone(),
             supervisor: self.supervisor.clone(),
             txn_id,

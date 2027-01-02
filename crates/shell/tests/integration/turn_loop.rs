@@ -10388,31 +10388,22 @@ async fn model_busy_defers_wake_and_real_user_prompt_preempts_with_batch_injecti
     let gate = Arc::new(tokio::sync::Notify::new());
     let release_gate = Arc::new(tokio::sync::Notify::new());
 
-    let (h, _probe, _cwd) = spawn_session(vec![
+    let (h, probe, _cwd) = spawn_session(vec![
         ScriptedResponse::Gated {
             started: gate.clone(),
             release: release_gate.clone(),
             events: vec![completed_event("Turn 1 gated")],
         },
-        ScriptedResponse::Events(vec![completed_event("Turn 2 preemption")]),
+        completed_text("Turn 1 verified"),
+        completed_text("Turn 2 preemption"),
     ])
     .await;
 
-    let mut _ev = h.subscribe().unwrap();
-
-    // Start prompt 1 which pauses on gate
-    let (tx1, rx1) = oneshot::channel();
-    h.send(SessionCommand::Prompt {
-        prompt_id: "p1".into(),
-        text: "first prompt".into(),
-        route: FollowUpRoute::Queue,
-        respond_to: tx1,
-        image_spans: Vec::new(),
-        accepted_to: None,
-        client_submission: None,
-    });
-
-    gate.notified().await;
+    let mut ev = h.subscribe().unwrap();
+    let rx1 = send_prompt(&h, "p1", "first prompt", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(5), gate.notified())
+        .await
+        .expect("first sample must start");
 
     // While model is busy with prompt 1, complete 2 tasks
     let tasks = h.tasks().unwrap();
@@ -10426,58 +10417,91 @@ async fn model_busy_defers_wake_and_real_user_prompt_preempts_with_batch_injecti
         Arc::new(Mutex::new("out 2".to_string())),
         tools::TaskStatus::Running,
     );
-    tasks.commit_terminal(
-        &id1,
-        tools::TerminationReason::Exited(0),
-        false,
-        false,
-        None,
-    );
-    tasks.commit_terminal(
-        &id2,
-        tools::TerminationReason::Exited(0),
-        false,
-        false,
-        None,
-    );
+    for id in [&id1, &id2] {
+        tasks
+            .commit_terminal(id, tools::TerminationReason::Exited(0), false, false, None)
+            .unwrap();
+    }
 
-    // Enqueue real user prompt 2
-    let (tx2, rx2) = oneshot::channel();
-    h.send(SessionCommand::Prompt {
-        prompt_id: "p2".into(),
-        text: "second prompt".into(),
-        route: FollowUpRoute::Queue,
-        respond_to: tx2,
-        image_spans: Vec::new(),
-        accepted_to: None,
-        client_submission: None,
-    });
+    let rx2 = send_prompt(&h, "p2", "second prompt", FollowUpRoute::Queue);
+    wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref().is_some_and(|key| key.prompt_id == "p1")
+            && queued.len() == 1
+            && queued[0].prompt_id == "p2"
+            && !queued[0].inject
+    })
+    .await;
 
-    // Release gate for prompt 1
+    // Both exits invalidate the first draft. Deliver one batch and retry
+    // in p1 before serving the queued user, without a synthetic turn.
     release_gate.notify_one();
-    let outcome1 = rx1.await.unwrap();
+    let (first, second) = timeout(Duration::from_secs(8), async { tokio::join!(rx1, rx2) })
+        .await
+        .expect("original and queued prompts must both settle");
     assert_eq!(
-        outcome1,
+        first.unwrap(),
         TurnOutcome::Completed {
-            final_text: "Turn 1 gated".into()
+            final_text: "Turn 1 verified".into()
         }
     );
 
-    // Prompt 2 should finish
-    let outcome2 = rx2.await.unwrap();
     assert_eq!(
-        outcome2,
+        second.unwrap(),
         TurnOutcome::Completed {
             final_text: "Turn 2 preemption".into()
         }
     );
 
-    // In chat history: Notice must be present BEFORE/AT user prompt 2 sampling
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(find_user(&requests[1].items, "second prompt").is_none());
+    assert!(find_user(&requests[2].items, "second prompt").is_some());
+    while let Ok(event) = ev.try_recv() {
+        assert!(!matches!(event, SessionEvent::BackgroundWakeStarted { .. }));
+    }
+
     let items = h.items().await.unwrap();
-    let notice_idx = items
+    let mut notices = items
         .iter()
-        .position(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            ConversationItem::BackgroundTaskNotice(notice) => Some((index, notice)),
+            _ => None,
+        });
+    let (notice_idx, notice) = notices
+        .next()
         .expect("BackgroundTaskNotice must be persisted");
+    assert!(
+        notices.next().is_none(),
+        "a batch must be delivered only once"
+    );
+    assert_eq!(notice.entries.len(), 2);
+    assert!(requests[1]
+        .items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::BackgroundTaskNotice(row) if row == notice)));
+    let owner = tasks.owner_session_id().expect("session owns both tasks");
+    let first_prompt = find_user(&items, "first prompt")
+        .unwrap()
+        .prompt_index
+        .unwrap();
+    for id in [&id1, &id2] {
+        assert!(notice
+            .entries
+            .iter()
+            .any(|entry| entry.task_id == *id && entry.exit_code == Some(0)));
+        let receipt = tasks.record_snapshot(id).unwrap().delivery.unwrap();
+        assert_eq!(receipt.owner_session_id.as_ref(), Some(&owner));
+        assert_eq!(receipt.task_id, *id);
+        assert_eq!(receipt.prompt_index, Some(first_prompt));
+        assert_eq!(
+            receipt.kind,
+            tools::DeliverySource::Notice {
+                delivery_id: notice.delivery_id.clone(),
+                notice_seq: notice.notice_seq,
+            }
+        );
+    }
     let user2_idx = items
         .iter()
         .position(|i| match i {

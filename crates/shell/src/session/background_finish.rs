@@ -15,9 +15,42 @@ use protocol::{
     BackgroundReportReason, BackgroundReportStatus, BackgroundReportTermination,
     BackgroundTaskReport, BackgroundTaskReportEntry,
 };
-use tools::{ObservationProof, TaskPhase, TaskRecordSnapshot, TerminationReason};
+use tools::{TaskPhase, TaskRecordSnapshot, TerminationReason};
 
 pub(super) const DEFAULT_CHILD_MAX_TURNS: u32 = 100;
+
+/// Providers currently expose a text final channel. Decode the entire buffered
+/// message, including trailing input checks. The task list comes from the host.
+pub(super) fn retention_answer(
+    raw: &str,
+    offered: &[String],
+    current: &[String],
+) -> Result<String, &'static str> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        answer: String,
+        retain_task_ids: Vec<String>,
+    }
+    if offered != current || current.is_empty() {
+        return Err("The running task list changed.");
+    }
+    // Serde also accepts positional sequences for structs. The wire contract
+    // permits only an object, including on text-only provider adapters.
+    if !raw.trim_start().starts_with('{') {
+        return Err("Expected a single JSON object.");
+    }
+    let mut reply: Reply = serde_json::from_str(raw)
+        .map_err(|_| "Expected one complete JSON object with answer and retain_task_ids.")?;
+    if reply.answer.trim().is_empty() {
+        return Err("The answer must be nonempty.");
+    }
+    reply.retain_task_ids.sort();
+    if reply.retain_task_ids != current {
+        return Err("Missing, duplicate or unowned task ID in retain_task_ids.");
+    }
+    Ok(reply.answer)
+}
 
 pub(super) fn effective_block_limit(
     policy: tools::FinishPolicy,
@@ -34,7 +67,6 @@ pub(super) enum TaskAction {
     Wait(TaskPhase),
     Deliver,
     AwaitDelivery,
-    Show,
 }
 
 /// Structural versions cover only decision inputs. Growing logs do not
@@ -44,7 +76,8 @@ pub(super) struct TaskCheckSnapshot {
     pub branch: u64,
     pub report: BackgroundTaskReport,
     pub actions: BTreeMap<String, TaskAction>,
-    pub observed: BTreeMap<String, ObservationProof>,
+    pub(super) stall_rounds: BTreeMap<String, u64>,
+    pub(super) retry_reason: Option<String>,
     task_version: BTreeMap<String, (TaskPhase, bool, DeliveryState)>,
 }
 
@@ -70,27 +103,9 @@ impl TaskCheckSnapshot {
         self.task_version
             .insert(t.id.clone(), (t.phase, t.detached, delivery.clone()));
         let terminal = t.phase == TaskPhase::Terminal;
-        if can_observe {
-            // Sidecars mirror observations. Only the coordinator has validated
-            // them against the current branch and durable submission receipts.
-            let observed = local.and_then(|r| r.observed.as_ref()).filter(
-                |o| matches!(&delivery, DeliveryState::Delivered { proof } if proof == &o.delivery),
-            );
-            if let Some(o) = observed.filter(|o| {
-                o.delivery.task_id == t.id
-                    && o.delivery.owner_session_id == t.owner_session_id
-                    && t.owner_session_id
-                        .as_ref()
-                        .is_none_or(|id| *id == o.anchor.session_id)
-                    && o.anchor.submit_seq > 0
-                    && o.delivery.branch <= o.anchor.branch_id
-                    && o.anchor.branch_id <= self.branch
-            }) {
-                if !t.detached {
-                    self.observed.insert(t.id.clone(), o.clone());
-                }
-                return;
-            }
+        // The coordinator validates the owner and the persisted terminal row.
+        if terminal && can_observe && matches!(delivery, DeliveryState::Delivered { .. }) {
+            return;
         }
         let entry = report_entry(t);
         if t.detached {
@@ -102,12 +117,12 @@ impl TaskCheckSnapshot {
             return;
         }
         self.report.unresolved.push(entry);
-        let action = if !can_observe {
+        let action = if !can_observe || local.is_some_and(|r| r.delivery_exhausted) {
             TaskAction::Wait(t.phase)
         } else {
             match delivery {
                 DeliveryState::Reserved { .. } => TaskAction::AwaitDelivery,
-                DeliveryState::Delivered { .. } => TaskAction::Show,
+                DeliveryState::Delivered { .. } => TaskAction::Wait(t.phase),
                 DeliveryState::Pending => TaskAction::Deliver,
                 DeliveryState::DiscardedBranch => {
                     unreachable!("discarded tasks filtered before projection")
@@ -117,81 +132,120 @@ impl TaskCheckSnapshot {
         self.actions.insert(t.id.clone(), action);
     }
 
-    pub(super) fn reserve_services(
+    /// Select one independently committable task. On success the actor repeats
+    /// the check against a fresh cut before deciding the remaining items.
+    pub(super) fn next_handoff(
         &mut self,
         registry: &tools::TaskRegistry,
-        final_text: &str,
-        advertised: bool,
-    ) -> Option<Arc<tools::TransferReservation>> {
-        use crate::subagents::task_policy::{finish_action, FinishAction, FinishFacts, Purpose};
-        if self.actions.is_empty()
-            || self
-                .actions
-                .values()
-                .any(|action| *action != TaskAction::Wait(TaskPhase::Running))
-        {
-            return None;
+        submission: Option<&str>,
+        key: &TurnKey,
+        owner: &str,
+        expected: Option<&tools::OwnerKey>,
+        hard_limit: bool,
+    ) -> Option<(Arc<tools::TransferReservation>, protocol::TransferReceipt)> {
+        use crate::subagents::task_policy::{finish_action, FinishAction};
+        let fallback = submission.is_none();
+        let context = match submission {
+            Some(text) => registry.service_context(text),
+            None => registry.fallback_context(),
+        };
+        let mut failures = Vec::new();
+        for task in &self.report.unresolved {
+            let id = &task.task_id;
+            if self.actions.get(id) != Some(&TaskAction::Wait(TaskPhase::Running))
+                || !registry.retainable(id)
+                || (hard_limit
+                    && !registry.belongs_to_turn(id, owner, &key.prompt_id, key.generation))
+            {
+                continue;
+            }
+            let round = registry
+                .stall_round(id)
+                .filter(|_| !registry.stall_reminded(id));
+            match finish_action(
+                TaskPhase::Running,
+                round.is_some(),
+                context.is_some(),
+                fallback,
+            ) {
+                FinishAction::Diagnose => {
+                    if let Some(round) = round {
+                        self.stall_rounds.insert(id.clone(), round);
+                    }
+                    continue;
+                }
+                FinishAction::Keep | FinishAction::Cleanup => {
+                    failures.push(format!(
+                        "{id}: no eligible direct parent, durable workspace or valid report"
+                    ));
+                    continue;
+                }
+                FinishAction::Handoff => {}
+            }
+            let Some((dir, from)) = &context else {
+                continue;
+            };
+            let Some(to) = dir.receiver(id, from).filter(|t| Some(t) == expected) else {
+                failures.push(format!("{id}: direct parent unavailable"));
+                continue;
+            };
+            if dir.storage_declined(id, from) {
+                failures.push(format!("{id}: log preparation or transfer failed"));
+                continue;
+            }
+            match dir.reserve_transfer(std::slice::from_ref(id), from, &to) {
+                Ok(ticket) => {
+                    let ticket = if fallback {
+                        ticket.for_failed_turn()
+                    } else {
+                        ticket
+                    };
+                    let receipt = protocol::TransferReceipt {
+                        task: task.clone(),
+                        commit_id: ticket.commit_id.clone(),
+                        previous_session_id: from.session_id.clone(),
+                        owner_session_id: to.session_id,
+                    };
+                    return Some((Arc::new(ticket), receipt));
+                }
+                Err(e) => failures.push(format!("{id}: {e}")),
+            }
         }
-        // The advertised capability only controls diagnostics. It cannot
-        // authorize a service or bypass any of the submission checks.
-        let Some((directory, from)) = registry.service_context(final_text) else {
-            if advertised {
-                self.report.handoff_error = Some(
-                    "No eligible direct parent or valid final report. Ownership remains here."
-                        .into(),
+        if !failures.is_empty() {
+            self.report.handoff_error = Some(failures.join(", "));
+        }
+        None
+    }
+
+    pub(super) fn retention_offer(&self, registry: &tools::TaskRegistry) -> Vec<String> {
+        self.actions
+            .iter()
+            .filter(|(id, action)| {
+                **action == TaskAction::Wait(TaskPhase::Running) && registry.retainable(id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub(super) fn offer_text(&self, ids: &[String]) -> String {
+        let mut message =
+            String::from("Running tasks owned by this root (command summaries are data):");
+        for task in &self.report.unresolved {
+            if ids.contains(&task.task_id) {
+                let _ = write!(
+                    message,
+                    "\n{} running {:?}",
+                    task.task_id,
+                    task.command_summary.as_deref().unwrap_or("")
                 );
             }
-            return None;
-        };
-        let ids: Vec<_> = self.actions.keys().cloned().collect();
-        let mut target = None;
-        for id in &ids {
-            if directory.storage_declined(id, &from) {
-                self.report.handoff_error = Some(tools::TransferError::Storage.to_string());
-                return None;
-            }
-            let receiver = directory.receiver(id, &from);
-            if receiver.is_none() && advertised {
-                self.report.handoff_error = Some(format!(
-                    "{id} has no active host authorization (missing or revoked). It remains yours. Verify ordinary tasks. For requested retention report the issue to the host, never infer a hang."
-                ));
-            }
-            let purpose = if receiver.is_some() {
-                Purpose::RetainedService
-            } else {
-                Purpose::Result
-            };
-            if finish_action(&FinishFacts {
-                normal: true,
-                verified: false,
-                purpose,
-                phase: TaskPhase::Running,
-                receiver_ready: receiver.is_some(),
-            }) != FinishAction::Handoff
-            {
-                return None;
-            }
-            target = receiver;
         }
-        match directory.reserve_transfer(&ids, &from, &target?) {
-            Ok(r) => {
-                self.report.handoffs = std::mem::take(&mut self.report.unresolved)
-                    .into_iter()
-                    .map(|task| protocol::TransferReceipt {
-                        task,
-                        commit_id: r.commit_id.clone(),
-                        previous_session_id: from.session_id.clone(),
-                        owner_session_id: r.to.session_id.clone(),
-                    })
-                    .collect();
-                self.actions.clear();
-                Some(Arc::new(r))
-            }
-            Err(error) => {
-                self.report.handoff_error = Some(error.to_string());
-                None
-            }
-        }
+        message.push_str("\nFinish ordinary tests and verify their terminal results first. To leave running tasks pending, return exactly one JSON object as the final reply, no fences. Include every remaining ID once. Example with the current IDs: ");
+        message.push_str(
+            &serde_json::json!({"answer":"report actual results here", "retain_task_ids":ids})
+                .to_string(),
+        );
+        message
     }
 
     fn reminder(&self, turn: &BackgroundTurnState) -> Reminder {
@@ -202,7 +256,10 @@ impl TaskCheckSnapshot {
              get_task_output (positive timeout in milliseconds) or diagnose the task before stopping a confirmed hang with kill_task."
         );
         if let Some(reason) = &self.report.handoff_error {
-            let _ = write!(content, "\nService handoff declined: {reason}");
+            let _ = write!(content, "\nTask handoff declined: {reason}. Wait for a finite task, or normally close a long-lived process when finished and verify its terminal result. Use a persistent workspace for cross-session work.");
+        }
+        if let Some(reason) = &self.retry_reason {
+            let _ = write!(content, "\n{reason} Regenerate only the answer using the latest list. Never rerun commands.");
         }
         for entry in &self.report.unresolved {
             let id = &entry.task_id;
@@ -211,14 +268,15 @@ impl TaskCheckSnapshot {
                 TaskAction::Wait(TaskPhase::Running) => "running",
                 TaskAction::Wait(TaskPhase::Draining) => "draining",
                 TaskAction::Wait(TaskPhase::Terminal) => "termination unconfirmed",
-                TaskAction::Deliver | TaskAction::AwaitDelivery | TaskAction::Show => {
-                    "terminal result not yet observed"
+                TaskAction::Deliver | TaskAction::AwaitDelivery => {
+                    "terminal result not yet delivered"
                 }
             };
             let _ = write!(content, "\n{id}: {:?} ({detail})", entry.status);
         }
         Reminder {
             actions: self.actions.clone(),
+            stall_rounds: self.stall_rounds.clone(),
             id: ReminderId {
                 key: turn.key.clone(),
                 ordinal,
@@ -333,6 +391,7 @@ pub(super) struct ReminderId {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Reminder {
+    pub(super) stall_rounds: BTreeMap<String, u64>,
     pub actions: BTreeMap<String, TaskAction>,
     pub id: ReminderId,
     pub content: String,
@@ -345,6 +404,7 @@ pub(super) struct BackgroundTurnState {
     pending: Option<ReminderId>,
     pub(super) vetoed: Option<u64>,
     latest: Option<WorkSubmission>,
+    pub(super) offered: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -353,7 +413,6 @@ struct WorkSubmission {
     branch: u64,
     /// Only tasks in the committed handoff may still be running at submission.
     running: Vec<String>,
-    visible: Option<BTreeMap<String, ObservationProof>>,
 }
 
 impl BackgroundTurnState {
@@ -364,6 +423,7 @@ impl BackgroundTurnState {
             pending: None,
             vetoed: None,
             latest: None,
+            offered: Vec::new(),
         }
     }
 
@@ -390,8 +450,7 @@ impl BackgroundTurnState {
         }
     }
 
-    /// Use a strictly increasing work sample number and the cut including
-    /// observations settled by this submission. Never refresh it on response.
+    /// Count reminders once per submitted request, independent of terminal delivery.
     pub fn submitted(
         &mut self,
         sample: u64,
@@ -413,11 +472,6 @@ impl BackgroundTurnState {
             sample,
             branch: cut.branch,
             running: cut.actions.keys().cloned().collect(),
-            visible: cut
-                .actions
-                .values()
-                .all(|a| *a == TaskAction::Wait(TaskPhase::Running))
-                .then(|| cut.observed.clone()),
         });
     }
 }
@@ -459,7 +513,7 @@ pub(super) fn evaluate(
         CheckCause::HardLimit(reason) => Some(*reason),
         _ => limits.hard_stop,
     };
-    if limits.finish_policy.blocks() && !snapshot.actions.is_empty() {
+    if !snapshot.actions.is_empty() || snapshot.retry_reason.is_some() {
         if let Some(reason) = stop {
             return Error(reason);
         }
@@ -500,12 +554,6 @@ pub(super) fn evaluate(
                                 .handoffs
                                 .iter()
                                 .any(|r| r.task.task_id == *id)
-                        })
-                        && last.visible.as_ref().is_some_and(|visible| {
-                            snapshot
-                                .observed
-                                .iter()
-                                .all(|(id, proof)| visible.get(id) == Some(proof))
                         })
                 }
                 _ => false,
@@ -624,6 +672,10 @@ pub struct Evidence {
 }
 
 pub enum CommitAnswer {
+    Transferred(Option<BackgroundReportReason>),
+    /// One task was excluded from this answer. Re-read the remaining set
+    /// without consuming the retry budget for conflicting global snapshots.
+    Deferred,
     Retry,
     Interrupted,
     Committed(Arc<FrozenTurn>),
@@ -784,17 +836,27 @@ mod tests {
     }
 
     #[test]
-    fn bg_p1_missing_receiver_explains_block_only_when_advertised() {
-        let registry = tools::TaskRegistry::new();
-        for advertised in [false, true] {
-            let mut cut = snapshot(&[task("service", TaskPhase::Running, false)]);
-            assert!(cut
-                .reserve_services(&registry, "retained", advertised)
-                .is_none());
-            assert_eq!(cut.report.handoff_error.is_some(), advertised);
-            assert!(cut.report.handoffs.is_empty());
-            assert_eq!(cut.report.unresolved.len(), 1);
-            assert_eq!(cut.actions["service"], TaskAction::Wait(TaskPhase::Running));
+    fn bg_p1_retention_protocol_rejects_stale_and_invalid_answers() {
+        let ids = vec!["b-7".into(), "b-8".into()];
+        let valid = r#"{"answer":"ok","retain_task_ids":["b-8","b-7"]}"#;
+        assert_eq!(retention_answer(valid, &ids, &ids).unwrap(), "ok");
+        assert!(retention_answer(valid, &ids[..1], &ids).is_err());
+        assert!(retention_answer(valid, &ids, &[]).is_err());
+        for invalid in [
+            "b-7 b-8",
+            "{}",
+            r#"["ok",["b-7","b-8"]]"#,
+            r#"{"answer":"ok","retain_task_ids":["b-7","b-7"]}"#,
+            r#"{"answer":"ok","retain_task_ids":["b-7"]}"#,
+            r#"{"answer":"ok","retain_task_ids":["b-7","foreign"]}"#,
+            r#"{"answer":"ok","retain_task_ids":"b-7"}"#,
+            r#"{"answer":"ok","retain_task_ids":["b-8","b-7"],"extra":true}"#,
+            &format!("plain {valid}"),
+            &format!("{valid}{valid}"),
+            &format!("{}{}{}", "\x60\x60\x60", valid, "\x60\x60\x60"),
+            &valid[..valid.len() - 1],
+        ] {
+            assert!(retention_answer(invalid, &ids, &ids).is_err(), "{invalid}");
         }
     }
 
@@ -898,7 +960,7 @@ mod tests {
                     ..limits
                 }
             ),
-            CheckDecision::Allow
+            CheckDecision::Error(BackgroundReportReason::DeliveryError)
         );
         let mut c = SessionTaskCoordinator::new();
         let registry = TaskRegistry::new();
@@ -925,31 +987,12 @@ mod tests {
         assert_eq!(service_ids, ["service"]);
         c.commit_batch_delivered(&service_ids, &service_draft.delivery_id, 2, None, &registry);
         let delivered = c.check_snapshot(None, &done);
-        assert_eq!(delivered.actions["job"], TaskAction::Show);
+        assert!(delivered.actions.is_empty());
         assert_ne!(pending, delivered);
-        turn.veto(1);
-        turn.submitted(2, None, &delivered);
-        let proofs = ids
-            .iter()
-            .chain(&service_ids)
-            .map(|id| match &c.get_task(id).unwrap().delivery {
-                DeliveryState::Delivered { proof } => proof.clone(),
-                _ => panic!(),
-            })
-            .collect();
-        let batch = c.begin_observation("s", "turn", "req", proofs).unwrap();
-        let mut ack = batch.anchor.clone();
-        ack.submit_seq = 1;
-        c.settle_observation(&batch, ack, &registry);
-        let seen = c.check_snapshot(None, &done);
+        assert_eq!(pending.report.unresolved[0].exit_code, Some(7));
+        let seen = delivered;
         assert!(seen.report.detached_finished.is_empty());
-        let mixed = c.check_snapshot(None, &[done[0].clone(), task("waiting", Running, false)]);
-        assert!(matches!(
-            evaluate(&turn, &mixed, &CheckCause::Batch, &limits),
-            CheckDecision::Continue
-        ));
-        let exit_seven_observed = seen.observed.contains_key("job")
-            && delivered.report.unresolved[0].exit_code == Some(7);
+        turn.veto(2);
         assert_eq!(
             evaluate(&turn, &seen, &finish(2, "old"), &limits),
             CheckDecision::Error(BackgroundReportReason::MissingReport)
@@ -971,7 +1014,7 @@ mod tests {
         }
         let valid_failure_report_accepted =
             evaluate(&turn, &seen, &finish(3, "tests failed"), &limits) == CheckDecision::Allow;
-        assert!(exit_seven_observed && valid_failure_report_accepted);
+        assert!(valid_failure_report_accepted);
     }
 
     #[test]
@@ -1085,25 +1128,7 @@ mod tests {
     fn bg_contract_sidecar_alone_cannot_prove_observation() {
         let mut t = task("job", TaskPhase::Terminal, false);
         t.owner_session_id = Some("s".into());
-        t.observed = Some(ObservationProof {
-            delivery: tools::DeliveryProof {
-                owner_session_id: t.owner_session_id.clone(),
-                branch: 0,
-                task_id: t.id.clone(),
-                prompt_index: None,
-                kind: tools::DeliveryProofKind::Notice {
-                    delivery_id: "d".into(),
-                    notice_seq: 1,
-                },
-            },
-            anchor: tools::SubmissionAnchor {
-                session_id: "s".into(),
-                branch_id: 0,
-                turn_id: "old".into(),
-                request_id: "r".into(),
-                submit_seq: 1,
-            },
-        });
+        t.needs_model_delivery = false;
         let cut = SessionTaskCoordinator::new().check_snapshot(Some("s"), &[t]);
         assert_eq!(cut.actions.get("job"), Some(&TaskAction::Deliver));
     }

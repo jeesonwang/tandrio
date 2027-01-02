@@ -644,8 +644,13 @@ impl TaskLogStore {
             let Some(entry) = src.tasks.get(id) else {
                 return Err(TransferError::Storage);
             };
-            if entry.total_stream_bytes != *version || entry.terminal {
+            if entry.terminal {
                 return Err(TransferError::Changed);
+            }
+            if entry.total_stream_bytes != *version {
+                // The source writer has uncommitted bytes for this item. The
+                // other tasks in the same submission have independent logs.
+                return Err(TransferError::LogAdvanced);
             }
             if dst.tasks.contains_key(id) || entry.total_log_bytes > target.config.task_limit_bytes
             {
@@ -1465,7 +1470,7 @@ impl TaskLogStore {
                             log_availability: entry.log_availability.clone(),
                             output_bytes: entry.total_log_bytes,
                             tail_preview: String::new(),
-                            observed: None,
+                            delivery: None,
                             needs_model_delivery: false,
                             origin_branch_active: true,
                         }
@@ -1605,10 +1610,10 @@ impl TaskLogStore {
         false
     }
 
-    pub(crate) fn settle_observation(
+    pub(crate) fn settle_delivery(
         &self,
         id: &str,
-        proof: Option<crate::ObservationProof>,
+        receipt: Option<crate::TerminalDelivery>,
         waiters: Option<Arc<std::sync::atomic::AtomicUsize>>,
     ) {
         let mut ledger = self.ledger.lock().unwrap();
@@ -1618,7 +1623,7 @@ impl TaskLogStore {
             task.waiters = waiters;
             if let Some(snapshot) = &mut task.snapshot {
                 snapshot.needs_model_delivery = false;
-                snapshot.observed = proof;
+                snapshot.delivery = receipt;
             }
             self.prune_history(&mut ledger);
         }
@@ -1637,7 +1642,7 @@ impl TaskLogStore {
         if let Some(snapshot) = &mut task.snapshot {
             snapshot.needs_model_delivery = pending;
             if pending {
-                snapshot.observed = None;
+                snapshot.delivery = None;
             }
         }
         self.prune_history(&mut ledger);
@@ -2795,7 +2800,7 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 0,
                 tail_preview: String::new(),
-                observed: None,
+                delivery: None,
                 needs_model_delivery: true,
                 origin_branch_active: true,
             }),

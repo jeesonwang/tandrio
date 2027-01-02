@@ -1,3 +1,15 @@
+# Upgrading to 0.2.0
+
+## Breaking changes to background tasks
+
+Upgrade all workspace crates together. The CLI and embedded sessions now apply the same lifecycle rules. Remove `SessionWiring::with_service_handoff` from the host startup chain. Remove calls to `authorize_retained_service`, `revoke_retained_service`, `authorize_supervised_stop` and `revoke_supervised_stop` on `SessionHandle` and `AgentTreeManager`. The corresponding `TaskDirectory` service and supervision methods have also been removed. There is no compatibility switch. A 0.1.x embedding must keep using its matching 0.1.x libraries until migrated.
+
+A child should finish its assigned work first. At a normal turn boundary each eligible running task may pass to its direct parent. The first attempt to leave an unresolved stall gives the child one more chance to investigate. A parent can manage a transferred command by its original bare ID from a new request. An interrupt from a model cannot force another owner's active process to stop. Use the trusted host cancellation path to cancel a specific child, verifying its session and turn. A child failure can still transfer eligible tasks. Closing the root stops the whole tree.
+
+For an interactive root with running tasks, the final model reply must be one object such as `{"answer":"The server is still running.","retain_task_ids":["b-42"]}`. Use exactly the IDs in the current host list. Only the answer is displayed. The IDs in `BackgroundTaskReport.retained_task_ids` remain unresolved. Headless sessions must finish their tasks before exiting. Bash and task tools require no new parameters.
+
+Use the owner-visible terminal result and `TaskRecordSnapshot.delivery` in place of the former sampling observation book, `DeliveryProof` and `SubmissionAnchor`. Check the termination reason, output drain and cleanup separately. Historical receipts describe past transfers only. Missing retention lists default to empty. Restoring a session does not restore a grant, attach to a PID or replay a command.
+
 # Upgrading from the pre-rename build
 
 The application is now Tandrio; the command and Cargo package are `tandrio`.

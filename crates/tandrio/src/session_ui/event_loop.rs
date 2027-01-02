@@ -2442,10 +2442,18 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                     publish_running_tasks(view, &rt.handle, &mut rail_tasks);
                     let routed = ev.route(&rt, view);
                     rt.sync_resume_overlay_open(view);
-                    if let Some(input) = routed {
-                        if let Some(code) = term_signals.dispatch(&mut rt, input, view).await {
-                            break 'session code;
+                    match routed {
+                        // Only direct terminal input can exercise this host operation.
+                        // Do not place it in the route-switch FIFO or a model turn.
+                        Some(InputEvent::CloseCompletedSubagent { root_session_id, session_id }) => {
+                            rt.close_completed_subagent(&root_session_id, &session_id, view).await;
                         }
+                        Some(input) => {
+                            if let Some(code) = term_signals.dispatch(&mut rt, input, view).await {
+                                break 'session code;
+                            }
+                        }
+                        None => {}
                     }
                 }
                 None => {
@@ -2694,6 +2702,45 @@ mod route_input_tests {
         assert!(finish_route_switch(rt, RouteUpdate::Receipt(result), view)
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn bg_p1_subagent_close_rejects_generic_input_and_route_replay() {
+        let (mut rt, mut view, mut commands, _reply) = pending_switch().await;
+        let root_session_id = rt.handle.session_id();
+        let session_id = uuid::Uuid::now_v7().to_string();
+        let text = format!("/subagents close {session_id}");
+        view.bind_permission_session(&root_session_id, None);
+        rt.dispatch_input(
+            InputEvent::CloseCompletedSubagent {
+                root_session_id: root_session_id.clone(),
+                session_id: session_id.clone(),
+            },
+            &mut view,
+        )
+        .await;
+        assert!(rt.route_input_queue.is_empty());
+        rt.route_receipt = None;
+        for line in [
+            text.as_str(),
+            "/subagents close",
+            "/subagents close /root/worker",
+        ] {
+            rt.dispatch_input(InputEvent::Line(line.to_owned()), &mut view)
+                .await;
+        }
+        for event in [InputEvent::QueueSubmit, InputEvent::SteerSubmit] {
+            view.set_input(&text);
+            rt.dispatch_input(event, &mut view).await;
+        }
+        rt.close_completed_subagent("stale-root", &session_id, &mut view)
+            .await;
+        assert!(rt.route_input_queue.is_empty());
+        assert!(!rt.queue.has_unconfirmed());
+        assert!(
+            commands.try_recv().is_err(),
+            "close reached the prompt queue"
+        );
     }
 
     #[tokio::test]

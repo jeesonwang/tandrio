@@ -29,7 +29,6 @@ fn fg_tool() -> BashTool {
         can_background_bash: true,
         auto_wake: true,
         finish_policy: tools::FinishPolicy::InteractiveRoot,
-        service_handoff: false,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     }
 }
@@ -70,7 +69,6 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
         can_background_bash: true,
         auto_wake: true,
         finish_policy: tools::FinishPolicy::InteractiveRoot,
-        service_handoff: false,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     tool.run(
@@ -118,7 +116,6 @@ async fn cancel_kills_process_group() {
         can_background_bash: true,
         auto_wake: true,
         finish_policy: tools::FinishPolicy::InteractiveRoot,
-        service_handoff: false,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     });
     let bridge = Arc::new(bridge);
@@ -297,7 +294,6 @@ async fn second_call_sees_cd_and_exported_var() {
         can_background_bash: true,
         auto_wake: true,
         finish_policy: tools::FinishPolicy::InteractiveRoot,
-        service_handoff: false,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
@@ -851,13 +847,42 @@ async fn get_task_output_does_not_replay_already_streamed_chunks() {
     bridge.kill_all_background().await;
 }
 
+fn owned_bridge(cwd: &Path) -> (ToolBridge, ToolContext) {
+    let bridge = live_bridge(cwd);
+    let mut context = ctx(cwd);
+    context.execution_owner.session_id = "test-owner".into();
+    bridge.bind_owner_session_id(context.execution_owner.session_id.clone());
+    (bridge, context)
+}
+
+// These tests bypass the shell dispatcher. Mirror its separate request and
+// call boundaries so the first progress snapshot precedes tool execution.
+pub(super) async fn fresh_stop(
+    mut context: ToolContext,
+    tasks: &TaskRegistry,
+    id: &str,
+) -> ToolContext {
+    let owner = &context.execution_owner.session_id;
+    assert!(!owner.is_empty());
+    assert_eq!(tasks.owner_session_id().as_ref(), Some(owner));
+    if let Some(record) = tasks.record_snapshot(id) {
+        assert_eq!(record.owner_session_id.as_ref(), Some(owner));
+    }
+    assert!(context.sampling_request_id.is_none() && context.stall_view.is_empty());
+    let request = uuid::Uuid::now_v7().to_string();
+    tasks.bind_stop_request(&request, &context.stall_view);
+    tasks.prepare_stop_call(&request, id).await;
+    context.sampling_request_id = Some(request);
+    context
+}
+
 #[tokio::test]
 async fn kill_task_unknown() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = live_bridge(dir.path());
+    let (bridge, context) = owned_bridge(dir.path());
     let out = bridge
         .call(
-            ctx(dir.path()),
+            fresh_stop(context, &bridge.tasks, "b-nope").await,
             "kill_task",
             serde_json::json!({"task_id": "b-nope"}),
             "k-nope",
@@ -877,10 +902,10 @@ async fn kill_task_unknown() {
 #[tokio::test]
 async fn kill_task_terminates_running_background_process() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = live_bridge(dir.path());
+    let (bridge, context) = owned_bridge(dir.path());
     let started = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "bash",
             serde_json::json!({
                 "command": "printf '%s\\n' \"$$\" > bg.pid; sleep 30",
@@ -905,7 +930,7 @@ async fn kill_task_terminates_running_background_process() {
 
     let killed = bridge
         .call(
-            ctx(dir.path()),
+            fresh_stop(context.clone(), &bridge.tasks, &id).await,
             "kill_task",
             serde_json::json!({"task_id": id}),
             "k",
@@ -927,7 +952,7 @@ async fn kill_task_terminates_running_background_process() {
 
     let snap = bridge
         .call(
-            ctx(dir.path()),
+            context,
             "get_task_output",
             serde_json::json!({"task_id": id, "timeout": 0}),
             "w",
@@ -944,10 +969,10 @@ async fn kill_task_terminates_running_background_process() {
 #[tokio::test]
 async fn kill_task_already_exited() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = live_bridge(dir.path());
+    let (bridge, context) = owned_bridge(dir.path());
     let started = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "bash",
             serde_json::json!({"command": "true", "block_until_ms": 0}),
             "c-done",
@@ -956,7 +981,7 @@ async fn kill_task_already_exited() {
     let id = task_id(&started.prompt_text);
     let done = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "get_task_output",
             serde_json::json!({"task_id": id, "timeout": 2_000}),
             "w-done",
@@ -966,7 +991,7 @@ async fn kill_task_already_exited() {
 
     let out = bridge
         .call(
-            ctx(dir.path()),
+            fresh_stop(context, &bridge.tasks, &id).await,
             "kill_task",
             serde_json::json!({"task_id": id}),
             "k-done",
@@ -984,10 +1009,10 @@ async fn kill_task_already_exited() {
 #[tokio::test]
 async fn kill_task_leaves_other_background_tasks_running() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = live_bridge(dir.path());
+    let (bridge, context) = owned_bridge(dir.path());
     let first = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "bash",
             serde_json::json!({
                 "command": "printf '%s\\n' \"$$\" > first.pid; sleep 30",
@@ -998,7 +1023,7 @@ async fn kill_task_leaves_other_background_tasks_running() {
         .await;
     let second = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "bash",
             serde_json::json!({
                 "command": "printf '%s\\n' \"$$\" > second.pid; sleep 30",
@@ -1024,7 +1049,7 @@ async fn kill_task_leaves_other_background_tasks_running() {
 
     let killed = bridge
         .call(
-            ctx(dir.path()),
+            fresh_stop(context.clone(), &bridge.tasks, &first_id).await,
             "kill_task",
             serde_json::json!({"task_id": first_id}),
             "k-first",
@@ -1035,7 +1060,7 @@ async fn kill_task_leaves_other_background_tasks_running() {
     assert_eq!(unsafe { libc::kill(second_pid, 0) }, 0);
     let snap = bridge
         .call(
-            ctx(dir.path()),
+            context,
             "get_task_output",
             serde_json::json!({"task_id": second_id, "timeout": 0}),
             "w-second",
@@ -1048,10 +1073,11 @@ async fn kill_task_leaves_other_background_tasks_running() {
 #[tokio::test]
 async fn kill_task_unblocks_waiting_get_task_output() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = std::sync::Arc::new(live_bridge(dir.path()));
+    let (bridge, context) = owned_bridge(dir.path());
+    let bridge = Arc::new(bridge);
     let started = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "bash",
             serde_json::json!({"command": "sleep 30", "block_until_ms": 0}),
             "c-wait",
@@ -1060,12 +1086,12 @@ async fn kill_task_unblocks_waiting_get_task_output() {
     let id = task_id(&started.prompt_text);
     let waiting = {
         let bridge = std::sync::Arc::clone(&bridge);
-        let cwd = dir.path().to_path_buf();
+        let context = context.clone();
         let id = id.clone();
         tokio::spawn(async move {
             bridge
                 .call(
-                    ToolContext::new(cwd, CancellationToken::new()),
+                    context,
                     "get_task_output",
                     serde_json::json!({"task_id": id, "timeout": 30_000}),
                     "w-block",
@@ -1077,7 +1103,7 @@ async fn kill_task_unblocks_waiting_get_task_output() {
     let start = Instant::now();
     let killed = bridge
         .call(
-            ctx(dir.path()),
+            fresh_stop(context, &bridge.tasks, &id).await,
             "kill_task",
             serde_json::json!({"task_id": id}),
             "k-wait",
@@ -1101,10 +1127,11 @@ async fn kill_task_unblocks_waiting_get_task_output() {
 #[tokio::test]
 async fn kill_task_wait_unblocks_only_after_sigkill_when_term_ignored() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = std::sync::Arc::new(live_bridge(dir.path()));
+    let (bridge, context) = owned_bridge(dir.path());
+    let bridge = Arc::new(bridge);
     let started = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "bash",
             serde_json::json!({
                 "command": "trap '' TERM; printf '%s\\n' \"$$\" > bg.pid; while true; do sleep 1; done",
@@ -1129,12 +1156,12 @@ async fn kill_task_wait_unblocks_only_after_sigkill_when_term_ignored() {
 
     let waiting = {
         let bridge = std::sync::Arc::clone(&bridge);
-        let cwd = dir.path().to_path_buf();
+        let context = context.clone();
         let id = id.clone();
         tokio::spawn(async move {
             bridge
                 .call(
-                    ToolContext::new(cwd, CancellationToken::new()),
+                    context,
                     "get_task_output",
                     serde_json::json!({"task_id": id, "timeout": 30_000}),
                     "w-trap",
@@ -1146,12 +1173,11 @@ async fn kill_task_wait_unblocks_only_after_sigkill_when_term_ignored() {
     let start = Instant::now();
     let kill = {
         let bridge = std::sync::Arc::clone(&bridge);
-        let cwd = dir.path().to_path_buf();
         let id = id.clone();
         tokio::spawn(async move {
             bridge
                 .call(
-                    ToolContext::new(cwd, CancellationToken::new()),
+                    fresh_stop(context, &bridge.tasks, &id).await,
                     "kill_task",
                     serde_json::json!({"task_id": id}),
                     "k-trap",
@@ -1339,10 +1365,10 @@ mod task_display {
 
     async fn kill_display_status(id: &str) -> ToolDisplayStatus {
         let dir = tempfile::tempdir().unwrap();
-        let bridge = live_bridge(dir.path());
+        let (bridge, context) = owned_bridge(dir.path());
         let out = bridge
             .call(
-                ctx(dir.path()),
+                fresh_stop(context, &bridge.tasks, id).await,
                 "kill_task",
                 serde_json::json!({"task_id": id}),
                 "k-task-display",
@@ -1401,33 +1427,41 @@ mod task_display {
     #[tokio::test]
     async fn kill_task_display_maps_killed_and_already_exited() {
         let dir = tempfile::tempdir().unwrap();
-        let bridge = live_bridge(dir.path());
+        let (bridge, context) = owned_bridge(dir.path());
         let started = bridge
             .call(
-                ctx(dir.path()),
+                context.clone(),
                 "bash",
                 serde_json::json!({"command": "sleep 30", "block_until_ms": 0}),
                 "c-kill-display",
             )
             .await;
         let id = display_task_id(&started);
+        let stop = fresh_stop(context.clone(), &bridge.tasks, &id).await;
+        let first_request = stop.sampling_request_id.clone();
         let killed = bridge
             .call(
-                ctx(dir.path()),
+                stop,
                 "kill_task",
                 serde_json::json!({"task_id": id}),
                 "k-kill-display",
             )
             .await;
+        assert!(killed.ok, "{}", killed.prompt_text);
         let ToolDisplayData::Task(display) = killed.display.expect("task display") else {
             panic!("expected task display");
         };
+        assert_eq!(display.tasks[0].id, id);
         assert_eq!(display.tasks[0].status, ToolDisplayStatus::Killed);
         assert!(killed.prompt_text.starts_with("killed\n"));
+        assert_eq!(
+            bridge.tasks.record_snapshot(&id).unwrap().termination,
+            Some(tools::TerminationReason::ModelStopped)
+        );
 
         let started = bridge
             .call(
-                ctx(dir.path()),
+                context.clone(),
                 "bash",
                 serde_json::json!({"command": "true", "block_until_ms": 0}),
                 "c-exited-display",
@@ -1436,26 +1470,34 @@ mod task_display {
         let id = display_task_id(&started);
         let done = bridge
             .call(
-                ctx(dir.path()),
+                context.clone(),
                 "get_task_output",
                 serde_json::json!({"task_id": id, "timeout": 2_000}),
                 "w-exited-display",
             )
             .await;
         assert!(done.prompt_text.contains("exit: 0"), "{}", done.prompt_text);
+        let stop = fresh_stop(context, &bridge.tasks, &id).await;
+        assert_ne!(stop.sampling_request_id, first_request);
         let already = bridge
             .call(
-                ctx(dir.path()),
+                stop,
                 "kill_task",
                 serde_json::json!({"task_id": id}),
                 "k-exited-display",
             )
             .await;
+        assert!(already.ok, "{}", already.prompt_text);
         let ToolDisplayData::Task(display) = already.display.expect("task display") else {
             panic!("expected task display");
         };
+        assert_eq!(display.tasks[0].id, id);
         assert_eq!(display.tasks[0].status, ToolDisplayStatus::AlreadyExited);
         assert!(already.prompt_text.starts_with("already_exited\n"));
+        assert_eq!(
+            bridge.tasks.record_snapshot(&id).unwrap().termination,
+            Some(tools::TerminationReason::Exited(0))
+        );
     }
 }
 
@@ -1668,7 +1710,6 @@ async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foregro
         can_background_bash: true,
         auto_wake: true,
         finish_policy: tools::FinishPolicy::InteractiveRoot,
-        service_handoff: false,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
 
@@ -1791,7 +1832,6 @@ async fn get_task_output_reports_output_file_and_read_file_recovers_full_output(
         can_background_bash: true,
         auto_wake: true,
         finish_policy: tools::FinishPolicy::InteractiveRoot,
-        service_handoff: false,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     });
     bridge.register(tools::implementations::task_output::TaskOutputTool {
@@ -2839,7 +2879,6 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
         can_background_bash: true,
         auto_wake: true,
         finish_policy: tools::FinishPolicy::InteractiveRoot,
-        service_handoff: false,
         defaults_seeded: AtomicBool::new(false),
     });
     bridge.register(tools::implementations::task_output::TaskOutputTool {
@@ -3097,7 +3136,6 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
         can_background_bash: true,
         auto_wake: true,
         finish_policy: tools::FinishPolicy::InteractiveRoot,
-        service_handoff: false,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     let read_tool = tools::implementations::read_file::ReadFileTool;
@@ -3124,7 +3162,6 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
         can_background_bash: false,
         auto_wake: true,
         finish_policy: tools::FinishPolicy::InteractiveRoot,
-        service_handoff: false,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     }
     .dynamic_description();
@@ -3694,8 +3731,10 @@ async fn bg_contract_wait_evidence_mixed() {
     };
     use tools::{TaskStatus, TerminationReason as Term, WaitReason};
     let dir = tempfile::tempdir().unwrap();
-    let context = ctx(dir.path()).with_call_id("query");
+    let mut context = ctx(dir.path()).with_call_id("query");
+    context.execution_owner.session_id = "query-owner".into();
     let tasks = Arc::new(TaskRegistry::new());
+    tasks.set_owner_session_id(context.execution_owner.session_id.clone());
     let bash = BashTool::new(
         Arc::new(BashRegistry::new()),
         Arc::new(std::sync::Mutex::new(tools::ShellState::new(
@@ -3722,7 +3761,8 @@ async fn bg_contract_wait_evidence_mixed() {
     let kill = KillTaskTool {
         tasks: tasks.clone(),
     };
-    let stopped = kill.run(&context, KillTaskArgs { task_id: id }).await;
+    let stop = fresh_stop(context.clone().with_call_id("stop"), &tasks, &id).await;
+    let stopped = kill.run(&stop, KillTaskArgs { task_id: id }).await;
     assert_eq!(
         stopped.task_observations[0].terminal,
         Some(Term::ModelStopped)

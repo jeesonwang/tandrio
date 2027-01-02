@@ -833,7 +833,9 @@ pub struct SendAgentMessageArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InterruptAgentArgs {
-    #[schemars(description = "Another agent's relative or canonical path, excluding '/root'.")]
+    #[schemars(
+        description = "Your direct child's relative or canonical path, excluding yourself and '/root'."
+    )]
     pub target: String,
 }
 
@@ -921,6 +923,13 @@ impl SendAgentMessageTool {
 }
 
 impl InterruptAgentTool {
+    /// Shared by the tool declaration and the agent coordination prompt.
+    pub const DESCRIPTION: &str = "Only a direct parent may interrupt a child's turn. \
+         This call fails if the child has active commands. \
+         It cannot stop the child's tasks or transfer ownership. \
+         It drops pending `queue` and `steer` messages, keeps notes and state, \
+         and returns `previous_status` and `dropped_followups`.";
+
     pub fn new(control: Arc<dyn AgentControl>) -> Self {
         Self { control }
     }
@@ -1211,7 +1220,7 @@ impl Tool for InterruptAgentTool {
     }
 
     fn description(&self) -> &'static str {
-        "Cancel another agent's current turn, if any, and drop its pending queue and steer messages. Notes are kept. An agent with active commands cannot be interrupted. The agent stays loaded. Returns previous_status and dropped_followups."
+        Self::DESCRIPTION
     }
 
     fn should_defer(&self) -> bool {

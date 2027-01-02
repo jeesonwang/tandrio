@@ -1426,7 +1426,7 @@ struct TurnStalls {
 struct StallProjection {
     candidates: Vec<super::tasks::StallCandidate>,
     host_row: Option<String>,
-    // Only alerts added to this particular reminder, never earlier deliveries.
+    // Only alerts added to this projection, never earlier deliveries.
     alerts: std::collections::BTreeMap<String, (u64, u32)>,
 }
 
@@ -1481,35 +1481,36 @@ impl TurnStalls {
         let mut content = reminder.map(|r| r.content.clone()).unwrap_or_default();
         let mut host = Vec::new();
         let mut alerts = std::collections::BTreeMap::new();
-        if let Some(r) = reminder {
-            for (id, action) in &r.actions {
-                if *action != TaskAction::Wait(tools::TaskPhase::Running) {
-                    continue;
-                }
-                let Some((e, p, true)) = registry.stall(id) else {
-                    continue;
-                };
-                if e.owner_session_id != owner || visible.contains_key(id) {
-                    continue;
-                }
-                let diagnostic = if let Some(path) = registry.log_path(id).filter(|p| p.is_file()) {
-                    format!("output_file: {}", path.display())
-                } else {
-                    let output = registry.snapshot(id).map(|s| s.output).unwrap_or_default();
-                    let mut start = output.len().saturating_sub(512);
-                    while !output.is_char_boundary(start) {
-                        start += 1;
-                    }
-                    format!("output_tail: {:?}", &output[start..])
-                };
-                content.push_str(&format!(
-                    "\n{id}: suspected_stall, idle_ms: {}, stall_count: {}, {diagnostic}",
-                    p.idle_ms, p.stall_count
-                ));
-                alerts.insert(id.clone(), (p.idle_ms, p.stall_count));
-                visible.insert(id.clone(), e.clone());
-                host.push(e);
+        // The registry is the inbox for both a busy turn and an idle wake.
+        // A poll, a queued wake and a discarded projection leave it untouched.
+        for task in registry.running_snapshots() {
+            let id = task.id;
+            let Some((e, p, true)) = registry.stall(&id) else {
+                continue;
+            };
+            if e.owner_session_id != owner || visible.contains_key(&id) {
+                continue;
             }
+            let diagnostic = if let Some(path) = registry.log_path(&id).filter(|p| p.is_file()) {
+                format!("output_file: {}", path.display())
+            } else {
+                let output = registry.snapshot(&id).map(|s| s.output).unwrap_or_default();
+                let mut start = output.len().saturating_sub(512);
+                while !output.is_char_boundary(start) {
+                    start += 1;
+                }
+                format!("output_tail: {:?}", &output[start..])
+            };
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            content.push_str(&format!(
+                "{id}: suspected_stall, idle_ms: {}, stall_count: {}, {diagnostic}",
+                p.idle_ms, p.stall_count
+            ));
+            alerts.insert(id.clone(), (p.idle_ms, p.stall_count));
+            visible.insert(id, e.clone());
+            host.push(e);
         }
         for (id, e) in &self.delivered {
             if !visible.contains_key(id) {
@@ -1560,6 +1561,7 @@ struct BackgroundWorker {
     turn: BackgroundTurnState,
     sample: u64,
     reminder: Option<Reminder>,
+    streamed_draft: bool,
 }
 
 struct Boundary {
@@ -1662,7 +1664,19 @@ impl BackgroundWorker {
             let (input, reminder, cut) = match ctx.check_background_turn(request, cancel).await {
                 BackgroundAnswer::ContinueInput(input) => (input, None, None),
                 BackgroundAnswer::ContinueWithEvidence(e) => {
-                    if ctx.finish_policy.blocks() {
+                    // A transfer can commit after the last delta or Completed
+                    // event. Mark the draft at the actor veto in that case.
+                    if !boundary.batch
+                        && e.reminder.is_some()
+                        && std::mem::take(&mut self.streamed_draft)
+                    {
+                        let _ = ctx.events.send(SessionEvent::Notice {
+                            text:
+                                "Draft not submitted. Background tasks changed during this reply."
+                                    .into(),
+                        });
+                    }
+                    {
                         if let Some(id) = e.cut.pending_cleanup() {
                             // Recheck after publication or deadline, without
                             // sampling, reserving a reminder or holding actor locks.
@@ -1696,10 +1710,30 @@ impl BackgroundWorker {
                     .commit_background_turn(ticket, cancel)
                     .await
                 {
+                    CommitAnswer::Transferred(reason) => {
+                        if let Some(reason) = reason {
+                            boundary.hard_stop = Some(reason);
+                            if matches!(
+                                boundary.candidate,
+                                TurnOutcome::Completed { .. } | TurnOutcome::Empty
+                            ) {
+                                boundary.candidate = TurnOutcome::Error {
+                                    message: format!("Background turn stopped: {reason:?}"),
+                                };
+                            }
+                        }
+                        conflicts = 0;
+                        continue;
+                    }
+                    CommitAnswer::Deferred => continue,
                     CommitAnswer::Retry => {
                         if let Err(error) = retry_boundary(&mut conflicts, cancel).await {
                             return Err(match boundary.candidate {
-                                prior @ TurnOutcome::Error { .. } if !cancel.is_cancelled() => {
+                                prior @ (TurnOutcome::Error { .. }
+                                | TurnOutcome::MaxTurnsReached { .. }
+                                | TurnOutcome::StationarityEnded)
+                                    if !cancel.is_cancelled() =>
+                                {
                                     prior
                                 }
                                 _ => error,
@@ -2006,12 +2040,16 @@ async fn process_conversation_turn(
         last_after: 0,
     };
     let images_omitted_emitted = AtomicBool::new(false);
-    let checking = ctx.finish_policy.blocks();
+    let interactive = ctx.finish_policy == tools::FinishPolicy::InteractiveRoot;
+    // Even a root with no tasks at sampling time can receive a transfer while
+    // streaming. Its final answer must pass the same atomic admission check.
+    let mut checking = ctx.finish_policy.blocks() || ctx.bridge.tasks.owner_session_id().is_some();
     let mut stalls = TurnStalls::default();
     let mut background = BackgroundWorker {
         turn: BackgroundTurnState::new(target.clone()),
         sample: 0,
         reminder: None,
+        streamed_draft: false,
     };
     let mut boundary = Boundary::continuing();
     'work: loop {
@@ -2061,7 +2099,18 @@ async fn process_conversation_turn(
             }};
         }
         let stationary = identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold();
-        let injection = if checking {
+        // Root turns without any background work keep the ordinary streaming path.
+        if interactive && !checking && !worker_cut(&ctx).actions.is_empty() {
+            checking = true;
+        }
+        // A queued user correction can break a no-op loop. Preserve the
+        // interactive injection order when this batch owns no obligations.
+        // The eventual final answer still goes through atomic admission.
+        let ordinary_batch = interactive
+            && boundary.batch
+            && boundary.hard_stop.is_none()
+            && worker_cut(&ctx).actions.is_empty();
+        let injection = if checking && !ordinary_batch {
             if stationary && boundary.hard_stop.is_none() {
                 boundary.candidate = TurnOutcome::StationarityEnded;
                 boundary.hard_stop = Some(Stop::Stationarity);
@@ -2108,7 +2157,9 @@ async fn process_conversation_turn(
             Ok(_) => {}
             Err(outcome) => return outcome,
         }
-        if !checking && identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold() {
+        if (!checking || ordinary_batch)
+            && identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold()
+        {
             return TurnOutcome::StationarityEnded;
         }
         if identical_tool_calls.take_nudge() {
@@ -2173,6 +2224,20 @@ async fn process_conversation_turn(
             &req.items,
             background.reminder.as_ref(),
         );
+        background.turn.offered.clear();
+        if interactive {
+            let selection = worker_cut(&ctx);
+            let ids = selection.retention_offer(&ctx.bridge.tasks);
+            if !ids.is_empty() {
+                checking = true;
+                let row = host_row.get_or_insert_with(String::new);
+                if !row.is_empty() {
+                    row.push('\n');
+                }
+                row.push_str(&selection.offer_text(&ids));
+                background.turn.offered = ids;
+            }
+        }
         let mut host_index = req.items.len();
         if !stalls.withdrawn.is_empty() {
             let mut rows = req.items.clone();
@@ -2182,10 +2247,24 @@ async fn process_conversation_turn(
             }
         }
         if let Some(content) = &host_row {
+            // Retention instructions can extend this system row after
+            // projection. Bind the alert to the exact outgoing text, so a
+            // combined row still carries the original trusted stop basis.
+            if !background.turn.offered.is_empty() && candidates.iter().any(|c| c.is_host()) {
+                let text: Arc<str> = content.as_str().into();
+                for candidate in candidates.iter_mut().filter(|c| c.is_host()) {
+                    *candidate = super::tasks::StallCandidate::host(
+                        candidate.evidence.clone(),
+                        host_index,
+                        text.clone(),
+                        background.reminder.as_ref().map(|r| r.id.clone()),
+                    );
+                }
+            }
             let mut rows = req.items.clone();
             rows.push(ConversationItem::system_reminder(content.clone()));
             if req.replace_projected_items(rows).is_err() {
-                if background.reminder.is_some() {
+                if background.reminder.is_some() || !background.turn.offered.is_empty() {
                     request_failure!(ChatError::ContentBudgetExceeded);
                 }
                 // An optional status summary must not block sampling. Remove
@@ -2194,15 +2273,21 @@ async fn process_conversation_turn(
                 host_row = None;
             }
         }
+        // Keep the live receiver list separate from the exact system row
+        // carrying stall evidence and the root retention offer.
+        let handoffs = super::actor::handoff_notice::owner_list(&ctx);
+        if let Some(content) = &handoffs {
+            let mut rows = req.items.clone();
+            rows.push(ConversationItem::system_reminder(content.clone()));
+            if req.replace_projected_items(rows).is_err() {
+                request_failure!(ChatError::ContentBudgetExceeded);
+            }
+        }
         let mut attachment_row = match append_attachments(&mut req) {
             Ok(row) => row,
             Err(_) => request_failure!(ChatError::ContentBudgetExceeded),
         };
-        let evidence = ctx
-            .tasks_coordinator
-            .lock()
-            .unwrap()
-            .prepare_task_evidence(&ctx.bridge.tasks);
+        let detached = ctx.tasks_coordinator.lock().unwrap().detached_deliveries();
         let mut live_rows = chat_request.live_rows;
         let mut search_rows = chat_request.observed_tool_search_rows;
         let (mut req, images_omitted) = filter_request_images!(req);
@@ -2210,7 +2295,8 @@ async fn process_conversation_turn(
             Ok(rows) => rows,
             Err(error) => request_failure!(error),
         };
-        let mut restored_reports = host_row.is_some() || !stalls.withdrawn.is_empty();
+        let mut restored_reports =
+            host_row.is_some() || handoffs.is_some() || !stalls.withdrawn.is_empty();
         if !protected.is_empty() {
             let mut rows = req.items.clone();
             for report in &protected {
@@ -2233,7 +2319,7 @@ async fn process_conversation_turn(
             }
         }
         let has_evidence =
-            !evidence.is_empty() || !protected.is_empty() || background.reminder.is_some();
+            !detached.is_empty() || !protected.is_empty() || background.reminder.is_some();
         if has_evidence {
             let valid = !restored_reports
                 && turn_usage_matches(
@@ -2243,7 +2329,7 @@ async fn process_conversation_turn(
                     attachment_row.is_some(),
                 );
             let layout =
-                match super::tasks::layout_task_evidence(&mut req, &evidence, |candidate| {
+                match super::tasks::layout_task_evidence(&mut req, &detached, |candidate| {
                     binding.window().is_none_or(|w| {
                         super::context::occupancy(
                             &chat_request.ledger,
@@ -2533,6 +2619,14 @@ async fn process_conversation_turn(
             .clone()
             .unwrap_or_else(|| target.prompt_id.clone());
         let outgoing = outgoing.with_trace_context(trace);
+        if !background.turn.offered.is_empty()
+            && !matches!(outgoing.items.get(host_index),Some(ConversationItem::SystemReminder(r)) if Some(&r.content)==host_row.as_ref())
+        {
+            return TurnOutcome::Error {
+                message: "Retention protocol unavailable: cannot deliver the current task list."
+                    .into(),
+            };
+        }
         if let Some(reminder) = &background.reminder {
             if !background.turn.reserved(&reminder.id)
                 || !matches!(outgoing.items.get(host_index),Some(ConversationItem::SystemReminder(r)) if Some(&r.content)==host_row.as_ref())
@@ -2540,7 +2634,6 @@ async fn process_conversation_turn(
                 request_failure!(ChatError::PreconditionRejected);
             }
         }
-        let visible = super::tasks::visible_task_proofs(&evidence, &outgoing.items);
         let mut receipts = Vec::new();
         for report in &protected {
             let mut matching = outgoing.items.iter().filter_map(|item| match item {
@@ -2568,9 +2661,8 @@ async fn process_conversation_turn(
                 _ => None,
             })
             .collect();
-        // Snapshot before streaming can dispatch tools. Merge only evidence
-        // actually acknowledged for this request into this submission cut.
-        let mut submitted_cut = checking.then(|| worker_cut(&ctx));
+        // Snapshot before streaming can dispatch tools.
+        let submitted_cut = checking.then(|| worker_cut(&ctx));
         // No cursor is reserved before submit. Failure or cancellation leaves
         // every unsubmitted alert available for a later wait or block.
         candidates.retain(|c| c.reserved(&background.turn));
@@ -2583,7 +2675,9 @@ async fn process_conversation_turn(
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
-        if before_recheck != stall_view.len() {
+        if before_recheck != stall_view.len()
+            || handoffs != super::actor::handoff_notice::owner_list(&ctx)
+        {
             // Rebuild transient diagnostics without submitting a stale line
             // or committing the reserved reminder ordinal.
             continue 'work;
@@ -2591,7 +2685,7 @@ async fn process_conversation_turn(
         ctx.events
             .turn_stop_log()
             .request(target.generation, request_uuid);
-        ctx.bridge.tasks.bind_stop_authority(&request_id);
+        ctx.bridge.tasks.bind_stop_request(&request_id, &stall_view);
         if let Err(error) = binding.submit(
             &ctx.sampler,
             request_id.clone(),
@@ -2616,7 +2710,25 @@ async fn process_conversation_turn(
                 reason
             );
         }
+        for (task_id, &(idle_ms, stall_count)) in &alerts {
+            if stall_view.contains_key(task_id)
+                && !background
+                    .reminder
+                    .as_ref()
+                    .is_some_and(|r| r.actions.contains_key(task_id))
+            {
+                tracing::info!(target: "tandrio::background_stall",
+                    session_id = ctx.executor_session_id.as_str(),
+                    turn_id = submission_turn.as_str(),
+                    request_id = request_id.as_str(),
+                    task_id = task_id.as_str(),
+                    idle_ms, stall_count);
+            }
+        }
         if let Some(reminder) = &background.reminder {
+            for (id, round) in &reminder.stall_rounds {
+                ctx.bridge.tasks.mark_stall_reminded(id, *round);
+            }
             for task_id in reminder.actions.keys() {
                 let (idle_ms, stall_count) = alerts.get(task_id).copied().unwrap_or_default();
                 tracing::info!(target: "tandrio::background_reminder",
@@ -2634,20 +2746,6 @@ async fn process_conversation_turn(
             stalls.submitted(&ctx.bridge.tasks, stall_view),
         );
         background.sample += 1;
-        let observation = ctx
-            .tasks_coordinator
-            .lock()
-            .unwrap()
-            .begin_observation(
-                &ctx.executor_session_id,
-                &submission_turn,
-                &request_id,
-                visible,
-            )
-            .map(|batch| {
-                let receipt = ctx.chat.record_observation(batch.clone());
-                (batch, receipt)
-            });
         let reads = request_reads(
             ctx.bridge.file_reads(),
             &req.items,
@@ -2655,7 +2753,7 @@ async fn process_conversation_turn(
             attachment_row.map(|row| (row, attached.reads.as_slice())),
         );
         drop(req);
-        let require_ack = observation.is_some() || !receipts.is_empty();
+        let require_ack = !receipts.is_empty();
         if !require_ack {
             if let Some(drainer) = &ctx.inbox_drainer {
                 drainer.on_sampling_submitted(&agent_message_ids);
@@ -2685,6 +2783,9 @@ async fn process_conversation_turn(
             &request_id,
             Some(MainSampleStreams {
                 drain_cancel: require_ack,
+                stop_binding: Some((&ctx, &exec.tools, &reads)),
+                buffer_final: !background.turn.offered.is_empty(),
+                root_tasks: interactive.then_some(ctx.bridge.tasks.as_ref()),
                 stream_dispatch,
                 root_text: ctx
                     .inbox_drainer
@@ -2694,40 +2795,7 @@ async fn process_conversation_turn(
             }),
         );
         let sample = if require_ack {
-            let pending_batch = observation.as_ref().map(|(batch, _)| batch.clone());
             let confirm = async {
-                if let Some((batch, receipt)) = observation {
-                    let anchor = observation_receipt(&ctx.chat, &batch, receipt, &cancel).await?;
-                    let confirmed = ctx.tasks_coordinator.lock().unwrap().settle_observation(
-                        &batch,
-                        anchor.clone(),
-                        &ctx.bridge.tasks,
-                    );
-                    if confirmed.len() != batch.deliveries.len() {
-                        return Err(ChatError::PreconditionRejected);
-                    }
-                    if let Some(cut) = &mut submitted_cut {
-                        for proof in &batch.deliveries {
-                            if cut.actions.get(&proof.task_id) == Some(&TaskAction::Show) {
-                                cut.actions.remove(&proof.task_id);
-                                cut.observed.insert(
-                                    proof.task_id.clone(),
-                                    tools::ObservationProof {
-                                        delivery: proof.clone(),
-                                        anchor: anchor.clone(),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    if let Some(store) = ctx.bridge.tasks.log_store() {
-                        tokio::spawn(async move {
-                            if let Err(error) = store.sync_meta().await {
-                                tracing::warn!(%error,"failed to mirror task observation");
-                            }
-                        });
-                    }
-                }
                 if !receipts.is_empty() {
                     tokio::time::timeout(
                         std::time::Duration::from_secs(5),
@@ -2745,14 +2813,8 @@ async fn process_conversation_turn(
                 }
                 Ok(())
             };
-            let (sample, ack) = drain_with_observation(drain, confirm, &sample_cancel).await;
+            let (sample, ack) = drain_with_result_ack(drain, confirm, &sample_cancel).await;
             if let Err(error) = ack {
-                if let Some(batch) = pending_batch {
-                    ctx.tasks_coordinator
-                        .lock()
-                        .unwrap()
-                        .abandon_observation(&batch);
-                }
                 ctx.sampler.cancel(&request_id);
                 if cancel.is_cancelled() {
                     return TurnOutcome::Cancelled;
@@ -2922,6 +2984,77 @@ async fn process_conversation_turn(
                 _ => (String::new(), false),
             }
         };
+        background.streamed_draft = interactive
+            && tool_calls.is_empty()
+            && matches!(delivery, AssistantDelivery::Stream { .. });
+        // Plain text is the common final channel of the current adapters. A
+        // complete object is mandatory only for an explicitly offered cut.
+        // Decide before publishing any final row or carrying text into history.
+        if interactive
+            && tool_calls.is_empty()
+            && stop_reason != Some(StopReason::ProviderRefusal)
+            && (!background.turn.offered.is_empty() || !worker_cut(&ctx).actions.is_empty())
+        {
+            checking = true;
+            if let Some(d) = stream_dispatcher.take() {
+                d.abort_discard().await;
+            }
+            let trial = Boundary {
+                candidate: TurnOutcome::Completed {
+                    final_text: answer_text,
+                },
+                channel: if clean_stop && !unclassified {
+                    ReportChannel::Final
+                } else {
+                    ReportChannel::Fallback
+                },
+                batch: false,
+                hard_stop: None,
+            };
+            match background
+                .check_background_boundary(
+                    &ctx,
+                    &cancel,
+                    trial,
+                    loop_turn_count,
+                    &mut identical_tool_calls,
+                    &mut directives,
+                )
+                .await
+            {
+                Ok(_) => {
+                    loop_turn_count += 1;
+                    last_paused_text = None;
+                    boundary = Boundary::continuing();
+                    continue;
+                }
+                Err(TurnOutcome::Completed { final_text }) => {
+                    response.items = vec![ConversationItem::assistant(final_text.clone(), vec![])];
+                    if let Err(err) = persist_sample_response(
+                        &ctx,
+                        sample_anchor,
+                        None,
+                        response,
+                        &cache_trace,
+                        &request_id,
+                        AssistantDelivery::TerminalRows,
+                        Some(&target.prompt_id),
+                    )
+                    .await
+                    {
+                        return persistence_outcome(&ctx.events, err);
+                    }
+                    ctx.context_state.confirm(sample_projection, false);
+                    if !ctx.events.is_reliable() {
+                        let _ = ctx.events.send(SessionEvent::TextDelta {
+                            text: final_text.clone(),
+                        });
+                    }
+                    return TurnOutcome::Completed { final_text };
+                }
+                Err(outcome) => return outcome,
+            }
+        }
         let has_visible_answer = !answer_text.trim().is_empty();
         let non_final_only = !has_visible_answer
             && response.items.iter().any(|item| {
@@ -3555,7 +3688,7 @@ async fn process_conversation_turn(
                 stalls: new_stalls,
             } => {
                 stalls.tools.extend(new_stalls);
-                // Delivery proofs are already persisted. Release the batch before
+                // Terminal results are already persisted. Release the batch before
                 // awaiting output delivery. Wait results never trigger a veto.
                 drop(task_observations);
                 for (call_id, taken) in consumed_ordered.into_iter().rev() {
@@ -3594,7 +3727,7 @@ async fn process_conversation_turn(
                 // The background checker closes a refused batch after applying
                 // its request limit. Automatic wake keeps the normal tool
                 // continuation, with the refused turn excluded from context.
-                if checking && refused {
+                if refused && (ctx.finish_policy.blocks() || !worker_cut(&ctx).actions.is_empty()) {
                     boundary = Boundary::refusal(TurnOutcome::Empty);
                     continue;
                 }
@@ -3685,37 +3818,16 @@ impl RootSampleText {
 #[derive(Default)]
 pub(crate) struct MainSampleStreams<'a> {
     drain_cancel: bool,
+    // Receipt is independent of permission to dispatch early. Reliable events
+    // and result acknowledgements can both postpone dispatch until persistence.
+    stop_binding: Option<(&'a TurnCtx, &'a tools::ToolSnapshot, &'a BatchFileReads)>,
     stream_dispatch: Option<StreamDispatchCtx<'a>>,
     root_text: Option<Arc<Mutex<RootSampleText>>>,
+    buffer_final: bool,
+    root_tasks: Option<&'a tools::TaskRegistry>,
 }
 
-async fn observation_receipt(
-    chat: &chat::ChatStateHandle,
-    batch: &tools::ObservationBatch,
-    receipt: impl std::future::Future<Output = chat::ChatResult<tools::SubmissionAnchor>>,
-    cancel: &CancellationToken,
-) -> chat::ChatResult<tools::SubmissionAnchor> {
-    use std::time::Duration;
-    tokio::pin!(receipt);
-    let error = tokio::select! {
-        biased;
-        result=&mut receipt=>match result{Ok(anchor)=>return Ok(anchor),Err(error)=>error},
-        _=cancel.cancelled()=>ChatError::PersistenceFailed("task observation interrupted".into()),
-        _=tokio::time::sleep(Duration::from_secs(5))=>ChatError::PersistenceFailed("task observation timed out".into()),
-    };
-    // Reconcile uncertain completion using the original identity only.
-    match tokio::time::timeout(
-        Duration::from_millis(250),
-        chat.lookup_observation(batch.clone()),
-    )
-    .await
-    {
-        Ok(Ok(anchor)) => Ok(anchor),
-        _ => Err(error),
-    }
-}
-
-async fn drain_with_observation<T>(
+async fn drain_with_result_ack<T>(
     drain: impl std::future::Future<Output = T>,
     confirm: impl std::future::Future<Output = chat::ChatResult<()>>,
     sample_cancel: &CancellationToken,
@@ -3848,8 +3960,11 @@ pub(crate) async fn drain_sample(
     let mut partial = main_streams.as_ref().map(|_| PartialSample::default());
     let MainSampleStreams {
         drain_cancel,
+        stop_binding,
         mut stream_dispatch,
         root_text,
+        mut buffer_final,
+        root_tasks,
     } = main_streams.unwrap_or_default();
     let mut rx = sampler_events.lock().await;
     let mut pending_text: Option<HeldText> = None;
@@ -3865,10 +3980,42 @@ pub(crate) async fn drain_sample(
                         drop(reservation);
                         continue;
                     }
+                    if let Some((ctx, tools, reads)) = stop_binding {
+                        let bind = |call: &protocol::ToolCall| {
+                            super::tool_calls::bind_stop_call(
+                                ctx, reads, call, tools, ctx.bridge.reviewed_declarations(),
+                            );
+                        };
+                        match &event {
+                            SamplingEvent::ToolCallReady { call, .. } => bind(call),
+                            SamplingEvent::Completed { response, .. } => {
+                                // Some backends only report complete calls here.
+                                // Repeated IDs and wrappers keep their first basis.
+                                for item in &response.items {
+                                    if let ConversationItem::Assistant(row) = item {
+                                        row.tool_calls.iter().for_each(bind);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     // The sampler may acknowledge cancellation before this task polls
                     // the token. Both paths must flush and return the same text.
                     if matches!(event, SamplingEvent::Error { error: SamplingError::Cancelled, .. }) {
                         break false;
+                    }
+                    if !buffer_final && root_tasks.is_some_and(|tasks| tasks.has_active_tasks()) {
+                        buffer_final = true;
+                        pending_text = None;
+                        if opened_text {
+                            let _ = events.send(SessionEvent::Notice { text: "Draft not submitted. Background tasks changed during this reply.".into() });
+                        }
+                    }
+                    if buffer_final && matches!(event,SamplingEvent::TextDelta { .. }) {
+                        // Never display or persist a prefix of a retention envelope.
+                        drop(reservation);
+                        continue;
                     }
                     if let SamplingEvent::TextDelta { text, .. } = &event {
                         if let Some(sample) = &mut partial {
@@ -3914,7 +4061,7 @@ pub(crate) async fn drain_sample(
                                     matches!(item, ConversationItem::Assistant(a) if !a.content.trim().is_empty())
                                 }));
                         let supplement = partial.as_ref()
-                            .filter(|_| clean_stop && !cancel.is_cancelled())
+                            .filter(|_| !buffer_final && clean_stop && !cancel.is_cancelled())
                             .and_then(|sample| sample.terminal_display(response));
                         if let Some((target, suffix)) = supplement {
                             match target {
@@ -4037,7 +4184,7 @@ pub(crate) async fn drain_sample(
                         }
                         _ => {}
                     }
-                    let delivery = if terminal_rows {
+                    let delivery = if terminal_rows || buffer_final {
                         AssistantDelivery::TerminalRows
                     } else if opened_text {
                         AssistantDelivery::Stream { byte_offset: stream_offset }
@@ -4906,7 +5053,7 @@ async fn bg_p0_stall_across_samples_immutable_views() {
         .project(&tasks, 0, "s", &row, None)
         .candidates
         .is_empty());
-    assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
+    assert!(tasks.record_snapshot(&id).unwrap().delivery.is_none());
     tokio::time::sleep(pause).await;
     let StallProjection {
         candidates: summary,
@@ -4917,10 +5064,13 @@ async fn bg_p0_stall_across_samples_immutable_views() {
         &[ConversationItem::system_reminder(text.unwrap())],
         &summary,
     );
-    assert_eq!(view.get(&id), Some(&first));
+    let repeated = tasks.stall(&id).unwrap().0;
+    assert_eq!(repeated.stall_count, first.stall_count + 1);
+    assert_eq!(view.get(&id), Some(&repeated));
     assert!(turn.valid(&tasks, &first));
     turn.submitted(&tasks, view);
-    assert!(tasks.stall(&id).unwrap().2);
+    assert!(!tasks.stall(&id).unwrap().2);
+    assert_eq!(retry.get(&id), Some(&first));
     tasks.append_log_chunk(&id, b"resumed");
     let raced = turn.submitted(&tasks, visible_stalls(&row, &candidates));
     assert_eq!(raced, a);
@@ -5203,7 +5353,7 @@ mod tests {
                 5,
                 vec![Deadline, Completed],
             ),
-            // The visible exit has already been submitted on the current branch.
+            // The visible exit has already been delivered on this branch.
             (
                 "repeated",
                 vec![&pending, &visible],
@@ -5294,7 +5444,7 @@ mod tests {
             }
             assert_eq!(
                 display["task_delivery"].as_array().unwrap().len(),
-                usize::from(matches!(*call, "visible" | "repeated")),
+                usize::from(*call == "visible"),
                 "{call}"
             );
             assert!(
@@ -6904,6 +7054,7 @@ mod tests {
         ctx.cmd_tx = inbox.worker_mailbox();
         ctx.inbox_drainer = Some(inbox.clone());
         let mut worker = super::BackgroundWorker {
+            streamed_draft: false,
             turn: super::BackgroundTurnState::new(super::TurnKey {
                 generation: 1,
                 prompt_id: "stalled".into(),
@@ -9151,6 +9302,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bg_p1_stop_binds_ready_and_completion_before_reliable_or_ack_dispatch() {
+        use crate::session::tool_calls;
+        for (reliable, require_ack, wrapped) in [
+            (true, false, false),
+            (false, true, true),
+            (true, true, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut ctx, _chat) = tool_calls::tests::turn_ctx(
+                dir.path().into(),
+                Arc::new(AtomicPermission::allow_all()),
+                Default::default(),
+            )
+            .await;
+            if wrapped {
+                ctx.bridge = Arc::new(tools::ToolBridge::mvp().with_tools_config(
+                    tools::ToolsConfig::default().with_mode(tools::ToolsLoadMode::Catalog),
+                ));
+                let review = ctx
+                    .bridge
+                    .call(
+                        tools::ToolContext::new(dir.path().into(), Default::default())
+                            .with_tool_snapshot(ctx.bridge.snapshot()),
+                        "tool_search",
+                        serde_json::json!({"query":"select:kill_task"}),
+                        "review",
+                    )
+                    .await;
+                assert!(review.ok, "{}", review.prompt_text);
+            }
+            let tools = ctx.bridge.snapshot();
+            let tasks = &ctx.bridge.tasks;
+            tasks.set_owner_session_id("owner");
+            let launch = || {
+                tasks.register_reserved(
+                    tasks.reserve_capacity().unwrap(),
+                    "job".into(),
+                    1,
+                    Default::default(),
+                    None,
+                )
+            };
+            let ready = launch();
+            let completion_only = launch();
+            let call = |id: &str| {
+                let args = serde_json::json!({"task_id":id});
+                protocol::ToolCall {
+                    id: id.into(),
+                    name: if wrapped { "tool_call" } else { "kill_task" }.into(),
+                    arguments: if wrapped {
+                        serde_json::json!({"name":"kill_task","arguments":args}).to_string()
+                    } else {
+                        args.to_string()
+                    },
+                }
+            };
+            let mut reads = tool_calls::committed_reads(&ctx);
+            let view = Arc::new(tools::StallView::new());
+            tasks.bind_stop_request("sample", &view);
+            reads.sample = Some((
+                ctx.tasks_coordinator.lock().unwrap().stall_branch(),
+                "sample".into(),
+                view.clone(),
+            ));
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (sampler, _) = scripted_handle(vec![ScriptedResponse::PrefixGated {
+                prefix: vec![
+                    SamplingEvent::ToolCallReady {
+                        request_id: String::new(),
+                        tool_index: 0,
+                        call: call(&ready),
+                    },
+                    // The consumer sees this marker only after receiving Ready.
+                    SamplingEvent::ToolCallDelta {
+                        request_id: String::new(),
+                        tool_index: 1,
+                        id: None,
+                        name: Some("kill_task".into()),
+                        arguments_delta: None,
+                    },
+                ],
+                started: Arc::new(tokio::sync::Notify::new()),
+                release: release.clone(),
+                suffix: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(
+                        "",
+                        vec![call(&ready), call(&completion_only)],
+                    ),
+                }],
+            }]);
+            let rx = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
+            let (events, mut event_rx) = crate::session::session_event_channel();
+            let events = if reliable {
+                events.with_policy(crate::EventDeliveryPolicy::Reliable(
+                    protocol::ContentBudget::new(32, 1 << 20),
+                ))
+            } else {
+                events
+            };
+            sampler.submit(
+                "sample".into(),
+                protocol::ConversationRequest::new(
+                    scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
+                    vec![ConversationItem::user("stop")],
+                    vec![],
+                ),
+            );
+            let cancel = super::CancellationToken::new();
+            let drain = super::drain_sample(
+                sampler,
+                rx,
+                &events,
+                &cancel,
+                "sample",
+                Some(super::MainSampleStreams {
+                    drain_cancel: require_ack,
+                    stop_binding: Some((&ctx, &tools, &reads)),
+                    stream_dispatch: None,
+                    buffer_final: true,
+                    ..Default::default()
+                }),
+            );
+            let between = async {
+                assert!(matches!(
+                    event_rx.recv().await,
+                    Some(SessionEvent::ToolCallWriting { tool_index: 1, .. })
+                ));
+                tasks.append_log_chunk(&ready, b"after ready");
+                release.notify_one();
+                Ok(())
+            };
+            let (sample, barrier) = timeout(
+                Duration::from_secs(3),
+                super::drain_with_result_ack(drain, between, &cancel),
+            )
+            .await
+            .unwrap();
+            barrier.unwrap();
+            assert!(matches!(sample, super::SampleOut::Response { .. }));
+            tasks.append_log_chunk(&completion_only, b"after completion");
+            for id in [&ready, &completion_only] {
+                tasks.bind_stop_call("sample", id);
+                assert!(tasks.stop_for_request(id, Some("sample"), &view).await.is_err(),
+                    "wrong basis: reliable={reliable}, ack={require_ack}, wrapped={wrapped}, task={id}");
+                assert!(tasks.stop_reason(id).is_none());
+                tasks.commit_terminal(id, tools::TerminationReason::Exited(0), false, false, None);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn sampler_cancel_event_keeps_partial_even_before_token_is_polled() {
         let (sampler, _) = scripted_handle(vec![ScriptedResponse::Events(vec![
             SamplingEvent::TextDelta {
@@ -9763,7 +10066,7 @@ mod tests {
 
 #[cfg(test)]
 #[tokio::test]
-async fn bg_contract_observation_stream() {
+async fn bg_contract_parent_result_ack_stream() {
     let token = CancellationToken::new();
     let (tx, rx) = oneshot::channel();
     let confirm = async {
@@ -9775,7 +10078,7 @@ async fn bg_contract_observation_stream() {
         token.cancelled().await;
         42
     };
-    let (result, ack) = drain_with_observation(drain, confirm, &token).await;
+    let (result, ack) = drain_with_result_ack(drain, confirm, &token).await;
     assert_eq!(result, 42);
     assert!(ack.is_err());
 }

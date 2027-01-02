@@ -160,7 +160,7 @@ impl LiveRequestRows {
 
 #[derive(Debug, Clone)]
 pub struct RewindPrepareInfo {
-    pub observations: crate::usage::ObservationBook,
+    pub task_branch: crate::usage::TaskBranch,
     pub conversation_tmp: PathBuf,
     pub meta_tmp: PathBuf,
     pub history_tmp: PathBuf,
@@ -248,7 +248,7 @@ pub(crate) enum ChatCommand {
         reply: oneshot::Sender<ChatResult<crate::HistorySnapshot>>,
     },
     TaskHistory {
-        reply: oneshot::Sender<ChatResult<(crate::HistorySnapshot, crate::usage::ObservationBook)>>,
+        reply: oneshot::Sender<ChatResult<(crate::HistorySnapshot, crate::usage::TaskBranch)>>,
     },
     RewindHistory {
         reply: oneshot::Sender<ChatResult<crate::HistorySnapshot>>,
@@ -344,13 +344,6 @@ pub(crate) enum ChatCommand {
     },
     RestoreAfterRewindRollback {
         reply: oneshot::Sender<ChatResult<()>>,
-    },
-    RecordObservation {
-        batch: tools::ObservationBatch,
-        lookup_only: bool,
-        #[cfg(any(test, feature = "test-support"))]
-        gate: Option<oneshot::Receiver<bool>>,
-        reply: oneshot::Sender<ChatResult<tools::SubmissionAnchor>>,
     },
     LookupBackgroundTaskNotice {
         delivery_id: String,

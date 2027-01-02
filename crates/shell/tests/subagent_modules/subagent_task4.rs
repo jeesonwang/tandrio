@@ -852,8 +852,9 @@ async fn subagent_followup_interrupt_idle_interrupted_is_idempotent() {
     let release = Arc::new(Notify::new());
     let fixture =
         ParentFixture::boot_with(1, vec![gated(started.clone(), release, "cancel-me")]).await;
-    fixture.open_checkpoint().await;
+    // Bind the root inbox before opening the parent turn.
     let manager = manager_with_template(&fixture).await;
+    fixture.open_checkpoint().await;
     let root_id = fixture.handle.session_id();
     manager
         .spawn_agent(

@@ -133,7 +133,6 @@ impl ChildConfigResolver for ScriptedTestResolver {
             role: saved.to_role(),
             effective_tool_scope: saved.effective_tool_scope.clone(),
             can_background_bash: saved.can_background_bash,
-            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: saved.clone(),
@@ -3751,12 +3750,13 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
         AgentPath::parse_absolute("/root/builder").unwrap(),
     );
 
-    // No-op interrupt on idle /root/build does NOT record TurnEffectRecord or load unloaded node.
-    let noop_res = builder_ctrl
-        .interrupt_agent("/root/build", Some("wake-builder"), "c-int-noop", &cancel)
-        .await
-        .unwrap();
-    assert_eq!(noop_res.previous_status, AgentStatus::Completed);
+    // Siblings cannot interrupt even an idle agent, and denial leaves no taint.
+    assert!(matches!(
+        builder_ctrl
+            .interrupt_agent("/root/build", Some("wake-builder"), "c-int-noop", &cancel)
+            .await,
+        Err(SubagentError::InvalidArguments(_))
+    ));
     let builder_rec_before = h.manager.store().read_record(&builder_sid).unwrap();
     assert!(
         !builder_rec_before
@@ -3777,10 +3777,19 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
         )
         .await
         .unwrap();
-    let denied = builder_ctrl
+    let target = "/root/build/recovery";
+    for caller in [&root_ctrl, &builder_ctrl] {
+        assert!(matches!(
+            caller
+                .interrupt_agent(target, Some("wrong-parent"), "c-int-indirect", &cancel)
+                .await,
+            Err(SubagentError::InvalidArguments(_))
+        ));
+    }
+    let denied = build_ctrl
         .interrupt_agent(
             "/root/build/recovery",
-            Some("wake-builder"),
+            Some("wake-build"),
             "c-int-eff",
             &cancel,
         )
@@ -3797,7 +3806,7 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
     assert!(!h
         .manager
         .store()
-        .read_record(&builder_sid)
+        .read_record(&build_sid)
         .unwrap()
         .turn_effects
         .iter()
@@ -3815,6 +3824,20 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
     );
     let rec_task_id = rec_task.id.clone();
 
+    for caller in [&builder_ctrl, &build_ctrl] {
+        assert!(caller
+            .kill_tree_task(Some(&rec_sid), &rec_task_id)
+            .await
+            .is_err());
+        assert!(caller.cancel_agent(target).await.is_err());
+        assert!(caller.terminate_agent(target).await.is_err());
+        assert!(caller.shutdown_descendants().await.is_err());
+    }
+    assert_eq!(
+        h.manager.snapshot(&rec_sid).unwrap().status,
+        AgentStatus::Running
+    );
+
     // Trusted user stop remains available. The rejected model operation did
     // not cache a receipt, so the same call ID can now interrupt the turn.
     assert_eq!(
@@ -3823,10 +3846,10 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
             .unwrap(),
         tools::KillOutcome::Killed
     );
-    let int_res = builder_ctrl
+    let int_res = build_ctrl
         .interrupt_agent(
             "/root/build/recovery",
-            Some("wake-builder"),
+            Some("wake-build"),
             "c-int-eff",
             &cancel,
         )
@@ -3846,18 +3869,18 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
         AgentStatus::Interrupted,
     )
     .await;
-    let builder_rec_after = h.manager.store().read_record(&builder_sid).unwrap();
-    assert!(builder_rec_after.turn_effects.iter().any(|e| {
+    let build_rec_after = h.manager.store().read_record(&build_sid).unwrap();
+    assert!(build_rec_after.turn_effects.iter().any(|e| {
         e.tool_call_id == "c-int-eff"
             && e.kind == TurnEffectKind::InterruptAgent
             && e.state == TurnEffectState::Accepted
     }));
 
     // Idempotent retry with same call_id returns previous_status = Running without re-interrupting.
-    let retry_int = builder_ctrl
+    let retry_int = build_ctrl
         .interrupt_agent(
             "/root/build/recovery",
-            Some("wake-builder"),
+            Some("wake-build"),
             "c-int-eff",
             &cancel,
         )
@@ -4420,13 +4443,12 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
         .unwrap_or_default()
         .is_empty());
 
-    // Start user prompt 2: no-op interrupt on idle /root/build must NOT taint prompt 2.
+    // A completed turn does not imply that the agent has no active commands.
     h.begin_root_checkpoint(2);
-    let noop = root_ctrl
+    let denied = root_ctrl
         .interrupt_agent("/root/build", Some("user-2"), "c-noop-user2", &cancel)
-        .await
-        .unwrap();
-    assert_eq!(noop.previous_status, AgentStatus::Completed);
+        .await;
+    assert!(matches!(denied, Err(SubagentError::InvalidArguments(_))));
     assert!(
         h.root_handle
             .open_checkpoint_taints()
@@ -7042,13 +7064,13 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
                                 "mode": "note"
                             }),
                         ),
-                        // Effective interrupt on /root/peer_running -> 1 mark
+                        // Effective interrupt on /root/lead/peer_running -> 1 mark
                         make_tool_call(
                             "w-int-running",
                             "interrupt_agent",
-                            serde_json::json!({"target": "/root/peer_running"}),
+                            serde_json::json!({"target": "/root/lead/peer_running"}),
                         ),
-                        // No-op interrupt on already-idle /root/peer_idle -> NO mark
+                        // Rejected sibling interrupt on /root/peer_idle -> NO mark
                         make_tool_call(
                             "w-int-noop",
                             "interrupt_agent",
@@ -7160,7 +7182,7 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
     )
     .await;
 
-    // 2. Spawn /root/lead (worker), /root/peer_idle (default), and /root/peer_running (default, gated).
+    // 2. Spawn /root/lead (worker), /root/peer_idle (default), and /root/lead/peer_running (default, gated).
     f.root_handle.rewind_state().unwrap().begin_prompt(4);
     let ctrl = f.root_handle.agent_control().unwrap();
     let cancel = CancellationToken::new();
@@ -7206,19 +7228,27 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
     )
     .await;
 
-    ctrl.spawn_agent(
-        "peer_running",
-        "init peer running".to_string(),
-        Some("default"),
-        Some(ForkTurns::None),
-        None,
-        None,
-        None,
-        "s-pr",
-        &cancel,
-    )
-    .await
-    .unwrap();
+    // Keep the accepted interrupt under its actual direct parent. A
+    // sibling can receive a note, but may not control the other turn.
+    let lead_sid = f
+        .manager
+        .resolve_target(&f.root_handle.session_id(), "/root/lead")
+        .unwrap();
+    let lead_ctrl = f.manager.control_for_session(&lead_sid).unwrap();
+    lead_ctrl
+        .spawn_agent(
+            "peer_running",
+            "init peer running".to_string(),
+            Some("default"),
+            Some(ForkTurns::None),
+            None,
+            None,
+            None,
+            "s-pr",
+            &cancel,
+        )
+        .await
+        .unwrap();
     peer_running_started.notified().await;
 
     // Wake /root/lead with queue -> executes mixed spawn/send/interrupt!
@@ -7261,17 +7291,22 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
 
     // Inspect /root/lead persisted AgentRecord turn_effects:
     // Exactly 3 accepted operations under the wake turn_id (SpawnAgent, SendAgentMessage, InterruptAgent),
-    // zero for rejected spawn_agent and zero for no-op interrupt!
-    let lead_sid = f
-        .manager
-        .resolve_target(&f.root_handle.session_id(), "/root/lead")
-        .unwrap();
+    // zero for rejected spawn_agent and zero for sibling interrupt!
     let store = SubagentStore::open(&f.root_path).unwrap();
     let lead_record = store.read_record(&lead_sid).expect("lead record exists");
+    // The setup launch used the lead's control outside the wake turn.
+    let setup: Vec<_> = lead_record
+        .turn_effects
+        .iter()
+        .filter(|e| e.state == TurnEffectState::Accepted && e.turn_id.is_empty())
+        .collect();
+    assert_eq!(setup.len(), 1);
+    assert_eq!(setup[0].tool_call_id, "s-pr");
+    assert_eq!(setup[0].kind, TurnEffectKind::SpawnAgent);
     let accepted: Vec<_> = lead_record
         .turn_effects
         .iter()
-        .filter(|e| e.state == TurnEffectState::Accepted)
+        .filter(|e| e.state == TurnEffectState::Accepted && !e.turn_id.is_empty())
         .collect();
     assert_eq!(
         accepted.len(),
@@ -9231,7 +9266,7 @@ async fn list_tree_tasks_rejects_symlinked_session_path_escaping_store() {
             log_availability: tools::LogAvailability::Available,
             output_bytes: 0,
             tail_preview: String::new(),
-            observed: None,
+            delivery: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }],
@@ -21488,10 +21523,15 @@ async fn stop_race_human_submit_after_interrupt_command() {
         accepted: false,
         runtime: tokio::runtime::Handle::current(),
     };
-    let (_, running) =
-        super::dispatch_agent_interrupt(&h.manager.shared, &sid, Some(generation), true)
-            .unwrap()
-            .unwrap();
+    let (_, running) = super::dispatch_agent_interrupt(
+        &h.manager.shared,
+        &sid,
+        Some(generation),
+        Some("reserved-human"),
+        true,
+    )
+    .unwrap()
+    .unwrap();
     running.unwrap().ack.await.unwrap();
     let (respond_to, outcome) = tokio::sync::oneshot::channel();
     h.child_handles.lock().unwrap()[&sid]
@@ -22744,11 +22784,793 @@ async fn bg_p0_parent_wait_keeps_child_exit_unobserved() {
         entry.confirmed_termination(),
         Some(&tools::TerminationReason::Exited(7))
     );
-    assert!(entry.observed.is_none());
+    assert!(entry.delivery.is_none());
     let child = manager.snapshot(&sid).unwrap();
     assert_eq!(child.last_turn_id, Some(turn));
     assert!(child.active_turn_id.is_none());
     let record = tasks.record_snapshot(&id).unwrap();
-    assert!(record.observed.is_none() && record.needs_model_delivery);
+    assert!(record.delivery.is_none() && record.needs_model_delivery);
     manager.shutdown_descendants().await.unwrap();
+}
+
+#[test]
+fn bg_p1_b04_receiver_requires_callable_builtin_management() {
+    let snapshot = tools::ToolBridge::mvp().snapshot();
+    let declared = |names: &[&str]| {
+        snapshot.with_inherited_declared_names(Some(names.iter().map(|s| s.to_string()).collect()))
+    };
+    for names in [
+        vec!["get_task_output", "kill_task"],
+        vec!["tool_search", "tool_call"],
+        vec!["get_task_output", "tool_search", "tool_call"],
+    ] {
+        assert!(
+            super::task_management_available(&declared(&names)),
+            "{names:?}"
+        );
+    }
+    for names in [
+        vec!["tool_search"],
+        vec!["tool_call"],
+        vec!["kill_task"],
+        vec!["get_task_output"],
+    ] {
+        assert!(
+            !super::task_management_available(&declared(&names)),
+            "{names:?}"
+        );
+    }
+    for missing in ["kill_task", "get_task_output", "tool_search", "tool_call"] {
+        let restricted = tools::ToolBridge::mvp()
+            .with_inherited_declared_names(Some(["tool_search".into(), "tool_call".into()].into()))
+            .with_tool_scope(tools::ToolScope::Exclude([missing.into()].into()));
+        assert!(
+            !super::task_management_available(&restricted.snapshot()),
+            "{missing}"
+        );
+
+        // The tool name and schema stay byte-identical. Neither external
+        // provenance nor a non-builtin access route can receive ownership.
+        let mut alias = snapshot.get(missing).unwrap();
+        alias.origin = tools::ToolOrigin::Mcp {
+            server: "other".into(),
+            tool: missing.into(),
+            config_fingerprint: String::new(),
+        };
+        assert!(!super::builtin_registration(alias.clone()));
+        alias.origin = tools::ToolOrigin::Builtin;
+        alias.access = tools::RegistrationAccess::Mcp;
+        assert!(!super::builtin_registration(alias));
+    }
+}
+
+#[tokio::test]
+async fn bg_p1_b04_receiver_rechecks_workspace_runtime_scope_and_wake_claim() {
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("unused")).await;
+    let manager = &h.manager;
+    let shared = &manager.shared;
+    let tasks = h.child_handles.lock().unwrap()[&sid]
+        .bridge()
+        .unwrap()
+        .tasks
+        .clone();
+    let (from, to) = shared.service_pair(&sid).unwrap();
+    assert_eq!(from.session_id, sid);
+    assert_eq!(to.session_id, h.root_id);
+    assert_eq!(tasks.service_context("valid result").unwrap().1, from);
+    assert_eq!(tasks.fallback_context().unwrap().1, from);
+    {
+        let mut tree = shared.tree.lock().unwrap();
+        let child = tree.nodes_by_session.get_mut(&sid).unwrap();
+        child.creation_config.as_mut().unwrap().output = Some(agent::RoleOutputSchema::from_json(
+            serde_json::json!({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})
+        ).unwrap());
+    }
+    assert!(tasks.service_context("invalid").is_none());
+    assert!(tasks.service_context(r#"{"ok":true}"#).is_some());
+    assert!(tasks.fallback_context().is_some());
+    let root = h.root_handle.tool_bridge().unwrap();
+    let names = root.snapshot().inherited_declared_names().cloned();
+    root.set_inherited_declared_names(Some(["get_task_output".into()].into()));
+    assert!(tasks.fallback_context().is_none());
+    root.set_inherited_declared_names(names);
+
+    {
+        let mut tree = shared.tree.lock().unwrap();
+        tree.runtimes_by_session
+            .get_mut(&h.root_id)
+            .unwrap()
+            .mark_stopping();
+    }
+    assert!(tasks.service_context("result").is_none());
+    assert!(tasks.fallback_context().is_none());
+    let original = {
+        let mut tree = shared.tree.lock().unwrap();
+        tree.runtimes_by_session
+            .get_mut(&h.root_id)
+            .unwrap()
+            .stopping = false;
+        let child = tree.nodes_by_session.get_mut(&sid).unwrap();
+        let cwd = &mut child.creation_config.as_mut().unwrap().cwd;
+        std::mem::replace(cwd, h._dir.path().join("isolated-child"))
+    };
+    assert!(tasks.fallback_context().is_none());
+    {
+        let mut tree = shared.tree.lock().unwrap();
+        tree.nodes_by_session
+            .get_mut(&sid)
+            .unwrap()
+            .creation_config
+            .as_mut()
+            .unwrap()
+            .cwd = original;
+        tree.runtimes_by_session.get_mut(&sid).unwrap().runtime_gen += 1;
+    }
+    assert!(tasks.fallback_context().is_none());
+    shared
+        .tree
+        .lock()
+        .unwrap()
+        .runtimes_by_session
+        .get_mut(&sid)
+        .unwrap()
+        .runtime_gen = from.generation;
+    assert_eq!(tasks.fallback_context().unwrap().1, from);
+
+    let drainer = manager.drainer_for_session(&sid);
+    let permit = drainer.claim_background_wake("wake").unwrap().unwrap();
+    assert!(drainer.with_turn_input("wake", &mut |probe| {
+        assert_eq!(probe.receiver.as_ref(), Some(&to));
+    }));
+    assert!(drainer.claim_background_wake("duplicate").is_err());
+    drainer.on_turn_finished_and_claim_next("wake", &crate::TurnOutcome::Cancelled, false, true);
+    drop(permit);
+    assert_eq!(shared.tree.lock().unwrap().active_turn_count(), 0);
+    assert!(manager
+        .terminate_agent("/root/worker")
+        .await
+        .unwrap()
+        .is_clean());
+    assert!(drainer.claim_background_wake("retired").is_err());
+    assert!(tasks.fallback_context().is_none());
+    h.close().await;
+}
+
+fn register_control_task(registry: &tools::TaskRegistry, name: &str, turn: &str) -> String {
+    let origin = tools::TaskOriginRef {
+        origin_session_id: registry.owner_session_id().unwrap(),
+        origin_agent_path: "/root/worker".into(),
+        started_turn_id: turn.into(),
+        generation: 1,
+    };
+    registry.register_reserved(
+        registry.reserve_capacity().unwrap().with_origin(origin),
+        name.into(),
+        0,
+        Default::default(),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn bg_p1_b03_interrupt_refuses_active_task_and_host_cancel_preserves_transfers() {
+    let started = Arc::new(Notify::new());
+    let (h, sid) = idle_worker_for_human_start(ScriptedResponse::Gated {
+        started: started.clone(),
+        release: Arc::new(Notify::new()),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("unexpected", vec![]),
+        }],
+    })
+    .await;
+    let ctrl = h.manager.root_control();
+    let cancel = CancellationToken::new();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "work".into(),
+        AgentMessageMode::Queue,
+        Some("u2"),
+        "queue",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let turn = h.manager.snapshot(&sid).unwrap().active_turn_id.unwrap();
+    let child = h.child_handles.lock().unwrap()[&sid]
+        .bridge()
+        .unwrap()
+        .tasks
+        .clone();
+    let root = h.root_handle.tasks().unwrap();
+    let held = register_control_task(&child, "held", &turn);
+    let moved = register_control_task(&child, "moved", &turn);
+    let (directory, from) = child.fallback_context().unwrap();
+    let to = directory.receiver(&moved, &from).unwrap();
+    let handoff = directory
+        .reserve_transfer(std::slice::from_ref(&moved), &from, &to)
+        .unwrap();
+    handoff.prepare().await.unwrap();
+    handoff
+        .commit_at(&child, child.versioned_records().0, || true)
+        .unwrap();
+    handoff.publish().await.unwrap();
+    // PreparedLogs owns the receiver's transfer lock until the ticket drops.
+    // Mirror the actor's per-item scope before preparing the second transfer.
+    drop(handoff);
+    let pending = directory
+        .reserve_transfer(std::slice::from_ref(&held), &from, &to)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), pending.prepare())
+        .await
+        .expect("second transfer blocked on the first log reservation")
+        .unwrap();
+    assert!(matches!(
+        ctrl.interrupt_agent("/root/worker", Some("u2"), "interrupt", &cancel)
+            .await,
+        Err(SubagentError::InvalidArguments(_))
+    ));
+    assert_eq!(
+        h.manager
+            .cancel_agent_turn(&h.root_id, &sid, Some("wrong"))
+            .await
+            .unwrap(),
+        tools::HostCancelOutcome::StaleOrIdle
+    );
+    assert_eq!(directory.lookup(&held), Some(from.clone()));
+    assert_eq!(child.stop_reason(&held), None);
+    assert_eq!(root.stop_reason(&moved), None);
+
+    let stopped = child.stop_notify(&held).unwrap();
+    let cancel_worker = h
+        .root_handle
+        .cancel_subagent_turn_with_report(&h.root_id, &sid, &turn);
+    tokio::pin!(cancel_worker);
+    tokio::select! {
+        _ = stopped.notified() => {}
+        result = &mut cancel_worker => panic!("cancel acknowledged before termination: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("no host cleanup"),
+    }
+    assert_eq!(
+        child.stop_reason(&held),
+        Some(tools::TerminationReason::SessionClosed)
+    );
+    assert!(child.reserve_capacity().is_err());
+    assert!(pending
+        .commit_at(&child, child.versioned_records().0, || panic!("cancel won"))
+        .is_err());
+    drop(pending);
+    child
+        .commit_terminal(
+            &held,
+            tools::TerminationReason::SessionClosed,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    let (outcome, items) = cancel_worker.await.unwrap();
+    assert_eq!(outcome, tools::HostCancelOutcome::Confirmed);
+    assert_eq!(items.len(), 2);
+    let stopped = items.iter().find(|item| item.id == held).unwrap();
+    assert_eq!(stopped.owner_session_id.as_ref(), Some(&sid));
+    assert_eq!(
+        stopped.confirmed_termination(),
+        Some(&tools::TerminationReason::SessionClosed)
+    );
+    let transferred = items.iter().find(|item| item.id == moved).unwrap();
+    assert_eq!(transferred.owner_session_id.as_ref(), Some(&h.root_id));
+    assert_eq!(
+        transferred.provenance.as_ref().unwrap().origin_session_id,
+        sid
+    );
+    assert_eq!(transferred.phase, tools::TaskPhase::Running);
+    assert_eq!(directory.lookup(&moved), Some(to));
+    assert_eq!(root.stop_reason(&moved), None);
+    assert!(child.reserve_capacity().is_ok());
+    root.commit_terminal(
+        &moved,
+        tools::TerminationReason::Exited(0),
+        false,
+        false,
+        None,
+    )
+    .unwrap();
+    h.close().await;
+}
+
+#[tokio::test]
+async fn bg_p1_review_cancel_admitted_registers_and_confirms() {
+    check_admitted_cancellation(AdmittedLaunch::Confirmed).await;
+}
+
+#[tokio::test]
+async fn bg_p1_review_cancel_admitted_registration_does_not_renew_budget() {
+    check_admitted_cancellation(AdmittedLaunch::LateTerminal).await;
+}
+
+#[tokio::test]
+async fn bg_p1_review_cancel_admitted_still_unregistered_at_deadline() {
+    check_admitted_cancellation(AdmittedLaunch::LateRegistration).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmittedLaunch {
+    Confirmed,
+    LateTerminal,
+    LateRegistration,
+}
+
+async fn check_admitted_cancellation(order: AdmittedLaunch) {
+    use tokio::time::{sleep_until, timeout_at, Instant};
+    use tools::{OwnerKey, TaskPhase, TaskRegistry, TerminationReason};
+
+    let h = TreeHarness::new(1, WaitBounds::default(), vec![], vec![]).await;
+    let child = Arc::new(TaskRegistry::new());
+    let parent = Arc::new(TaskRegistry::new());
+    child.set_owner_session_id("worker");
+    parent.set_owner_session_id("parent");
+    let from = OwnerKey {
+        session_id: "worker".into(),
+        generation: 1,
+    };
+    let to = OwnerKey {
+        session_id: "parent".into(),
+        generation: 1,
+    };
+    let directory = Arc::new(tools::TaskDirectory::default());
+    directory.bind(from.clone(), Some(to.session_id.clone()), &child);
+    directory.bind(to.clone(), None, &parent);
+    let unrelated = register_control_task(&parent, "parent job", "other");
+    let moved = register_control_task(&child, "already transferred", "current");
+    let transfer = directory
+        .reserve_transfer(std::slice::from_ref(&moved), &from, &to)
+        .unwrap();
+    transfer.prepare().await.unwrap();
+    transfer
+        .commit_at(&child, child.versioned_records().0, || true)
+        .unwrap();
+    transfer.publish().await.unwrap();
+    drop(transfer);
+
+    // Hold Bash's actual reservation across the cancellation cut. No task
+    // record or stop notification exists yet. Only its origin is known.
+    let origin = tools::TaskOriginRef {
+        origin_session_id: from.session_id.clone(),
+        origin_agent_path: "/root/worker".into(),
+        started_turn_id: "current".into(),
+        generation: 2,
+    };
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let launch = tokio::spawn({
+        let registry = child.clone();
+        let barrier = barrier.clone();
+        let origin = origin.clone();
+        async move {
+            let reservation = registry.reserve_capacity().unwrap().with_origin(origin);
+            barrier.wait().await;
+            barrier.wait().await;
+            registry.register_reserved(
+                reservation,
+                "delayed launch".into(),
+                0,
+                Default::default(),
+                None,
+            )
+        }
+    });
+    barrier.wait().await;
+    assert!(child.running_snapshots().is_empty());
+    tokio::time::pause();
+    let mut cancel = super::HostCancellation::new("current");
+    let mut receipt = cancel.records.subscribe();
+    let deadline = Instant::now() + tools::SHUTDOWN_BUDGET;
+    cancel.accept(&h.manager.shared, from.session_id.clone(), child.clone());
+    assert!(child.reserve_capacity().is_err());
+    sleep_until(deadline - Duration::from_millis(100)).await;
+    assert!(
+        receipt.borrow().is_none(),
+        "host omitted the admitted launch"
+    );
+    if order == AdmittedLaunch::LateRegistration {
+        timeout_at(deadline + Duration::from_millis(5), receipt.changed())
+            .await
+            .expect("registration must not extend cancellation")
+            .unwrap();
+        assert!(Instant::now() >= deadline);
+        // Simulate the cancelled actor releasing its own pause. A delayed
+        // registration must still honor the cancellation it raced with.
+        cancel.pause.take();
+    }
+    barrier.wait().await;
+    let id = launch.await.unwrap();
+    let stop = child.stop_notify(&id).unwrap();
+    tokio::time::timeout(Duration::from_millis(10), stop.notified())
+        .await
+        .expect("late registration must request a stop");
+    assert_eq!(
+        child.stop_reason(&id),
+        Some(TerminationReason::SessionClosed)
+    );
+    assert!(directory
+        .reserve_transfer(std::slice::from_ref(&id), &from, &to)
+        .is_err());
+    let confirm = || {
+        child
+            .commit_terminal(&id, TerminationReason::SessionClosed, false, false, None)
+            .unwrap()
+    };
+    if order != AdmittedLaunch::LateRegistration {
+        sleep_until(deadline - Duration::from_millis(50)).await;
+        assert!(
+            receipt.borrow().is_none(),
+            "stop intent is not confirmation"
+        );
+        if order == AdmittedLaunch::Confirmed {
+            confirm();
+        }
+        timeout_at(deadline + Duration::from_millis(5), receipt.changed())
+            .await
+            .expect("cleanup must use the original deadline")
+            .unwrap();
+        assert_eq!(
+            Instant::now() < deadline,
+            order == AdmittedLaunch::Confirmed
+        );
+    }
+    let frozen = receipt.borrow().clone().unwrap();
+    assert_eq!(frozen.len(), 2, "{frozen:?}");
+    let item = frozen
+        .iter()
+        .find(|item| item.id == id)
+        .expect("admitted task missing");
+    assert_eq!(item.owner_session_id.as_ref(), Some(&from.session_id));
+    assert_eq!(item.provenance.as_ref(), Some(&origin));
+    if order == AdmittedLaunch::Confirmed {
+        assert_eq!(
+            item.confirmed_termination(),
+            Some(&TerminationReason::SessionClosed)
+        );
+        assert!(!item.output_drain_incomplete);
+    } else {
+        assert!(item.cleanup_unconfirmed && item.confirmed_termination().is_none());
+        assert!(item.termination.is_none());
+        assert!(!confirm().cleanup_unconfirmed);
+        assert!(
+            item.cleanup_unconfirmed,
+            "late facts cannot rewrite the receipt"
+        );
+    }
+    let forwarded = frozen.iter().find(|item| item.id == moved).unwrap();
+    assert_eq!(forwarded.owner_session_id.as_ref(), Some(&to.session_id));
+    assert_eq!(forwarded.phase, TaskPhase::Running);
+    assert_eq!(directory.lookup(&id), Some(from));
+    for other in [&moved, &unrelated] {
+        assert_eq!(directory.lookup(other).as_ref(), Some(&to));
+        assert_eq!(parent.stop_reason(other), None);
+        assert_eq!(
+            parent.record_snapshot(other).unwrap().phase,
+            TaskPhase::Running
+        );
+        parent
+            .commit_terminal(other, TerminationReason::Exited(0), false, false, None)
+            .unwrap();
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), stop.notified())
+            .await
+            .is_err()
+    );
+    assert!(!receipt.has_changed().unwrap());
+    tokio::time::resume();
+    h.close().await;
+}
+
+#[tokio::test]
+async fn bg_p1_b03_cancel_budget_freezes_unverified_and_preserves_natural_exit() {
+    let h = TreeHarness::new(1, WaitBounds::default(), vec![], vec![]).await;
+    let tasks = Arc::new(tools::TaskRegistry::new());
+    tasks.set_owner_session_id("worker");
+    let slow = register_control_task(&tasks, "slow release", "previous");
+    let exited = register_control_task(&tasks, "test", "current");
+    tasks
+        .commit_terminal(
+            &exited,
+            tools::TerminationReason::Exited(7),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    let signal = tasks.stop_notify(&slow).unwrap();
+    tokio::time::pause();
+    let mut cancel = super::HostCancellation::new("current");
+    let mut receipt = cancel.records.subscribe();
+    cancel.accept(&h.manager.shared, "worker".into(), tasks.clone());
+    signal.notified().await;
+    assert_eq!(
+        tasks.stop_reason(&slow),
+        Some(tools::TerminationReason::SessionClosed)
+    );
+    assert_eq!(tasks.stop_reason(&exited), None);
+    assert!(receipt.borrow().is_none());
+    tokio::time::advance(tools::SHUTDOWN_BUDGET).await;
+    receipt.changed().await.unwrap();
+    let frozen = receipt.borrow().clone().unwrap();
+    assert_eq!(frozen.len(), 2);
+    let stopped = frozen.iter().find(|r| r.id == slow).unwrap();
+    assert!(stopped.cleanup_unconfirmed);
+    assert!(stopped.confirmed_termination().is_none());
+    assert_eq!(
+        frozen
+            .iter()
+            .find(|r| r.id == exited)
+            .unwrap()
+            .confirmed_termination(),
+        Some(&tools::TerminationReason::Exited(7))
+    );
+    tasks
+        .commit_terminal(
+            &slow,
+            tools::TerminationReason::SessionClosed,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    assert!(!tasks.record_snapshot(&slow).unwrap().cleanup_unconfirmed);
+    assert!(stopped.cleanup_unconfirmed);
+    assert!(!receipt.has_changed().unwrap());
+    tokio::time::resume();
+    h.close().await;
+}
+
+#[tokio::test]
+async fn bg_p1_b03_idle_followup_cancel_cannot_clean_up_inherited_work() {
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("unexpected")).await;
+    let tasks = h.child_handles.lock().unwrap()[&sid]
+        .bridge()
+        .unwrap()
+        .tasks
+        .clone();
+    let id = register_control_task(&tasks, "service", "previous");
+    assert_eq!(
+        h.manager
+            .cancel_idle_followups(&h.root_id, &sid)
+            .await
+            .unwrap(),
+        tools::HostCancelOutcome::StaleOrIdle
+    );
+    assert_eq!(tasks.stop_reason(&id), None);
+    assert!(h
+        .manager
+        .root_control()
+        .interrupt_agent(
+            "/root/worker",
+            None,
+            "model-interrupt",
+            &CancellationToken::new()
+        )
+        .await
+        .is_err());
+    assert_eq!(tasks.stop_reason(&id), None);
+    let stop = tasks.stop_notify(&id).unwrap();
+    let control = h.manager.root_control();
+    let (reply, ()) = tokio::join!(control.cancel_agent("/root/worker"), async {
+        tokio::time::timeout(Duration::from_secs(5), stop.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            tasks.stop_reason(&id),
+            Some(tools::TerminationReason::SessionClosed)
+        );
+        tasks
+            .commit_terminal(
+                &id,
+                tools::TerminationReason::SessionClosed,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+    });
+    assert_eq!(reply.unwrap().previous_status, AgentStatus::Completed);
+    assert_eq!(
+        tasks.record_snapshot(&id).unwrap().owner_session_id,
+        Some(sid)
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn bg_p1_b04_takeover_matches_only_the_current_delegating_turn() {
+    use tools::TaskSupervisor;
+    let gate =
+        |label: &str, started: &Arc<Notify>, release: &Arc<Notify>| ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(label, vec![]),
+            }],
+        };
+    let root_started = Arc::new(Notify::new());
+    let finish_root = Arc::new(Notify::new());
+    let next_started = Arc::new(Notify::new());
+    let finish_next = Arc::new(Notify::new());
+    let child_started = Arc::new(Notify::new());
+    let finish_child = Arc::new(Notify::new());
+    let h = TreeHarness::new(
+        2,
+        WaitBounds::default(),
+        vec![
+            gate("delegated", &root_started, &finish_root),
+            gate("unrelated", &next_started, &finish_next),
+        ],
+        vec![("default", vec![gate("done", &child_started, &finish_child)])],
+    )
+    .await;
+    let root = h.root_handle.submit_prompt("delegate".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), root_started.notified())
+        .await
+        .unwrap();
+    let key = h.root_handle.running_turn().unwrap();
+    assert_eq!(key.prompt_id, root.prompt_id);
+    h.manager
+        .root_control()
+        .spawn_agent(
+            "worker",
+            "work".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some(&key.prompt_id),
+            "delegate",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), child_started.notified())
+        .await
+        .unwrap();
+    let sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+    let (from, parent) = h.manager.shared.service_pair(&sid).unwrap();
+    assert!(h.root_handle.close_completed_subagent(&sid).await.is_err());
+    assert_eq!(
+        h.manager.snapshot(&sid).unwrap().status,
+        AgentStatus::Running
+    );
+    let supervisor = super::TreeTaskSupervisor {
+        tree: Arc::downgrade(&h.manager.shared),
+        session_id: sid.clone(),
+        generation: from.generation,
+    };
+    let drainer = h.manager.drainer_for_session(&sid);
+    let child_turn = h.manager.snapshot(&sid).unwrap().active_turn_id.unwrap();
+    let probe = || {
+        let mut cut = None;
+        assert!(drainer.with_turn_input(&child_turn, &mut |input| {
+            assert!(h.manager.shared.tree.try_lock().is_err());
+            cut = Some(input);
+        }));
+        cut.unwrap()
+    };
+    let active = probe();
+    assert_eq!(active.receiver.as_ref(), Some(&parent));
+    assert_eq!(active.takeover_turn, Some((key.prompt_id, key.generation)));
+    assert_eq!(supervisor.takeover_turn(&parent), active.takeover_turn);
+    // A receiver losing its management chain must also lose the turn binding.
+    let bridge = h.root_handle.tool_bridge().unwrap();
+    let saved = bridge.snapshot().inherited_declared_names().cloned();
+    bridge.set_inherited_declared_names(Some(["get_task_output".into()].into()));
+    let denied = probe();
+    assert!(denied.receiver.is_none() && denied.takeover_turn.is_none());
+    bridge.set_inherited_declared_names(saved);
+    let mut stale = parent.clone();
+    stale.generation += 1;
+    assert_eq!(supervisor.takeover_turn(&stale), None);
+    finish_root.notify_one();
+    root.completion.await.unwrap();
+    assert_eq!(supervisor.takeover_turn(&parent), None);
+    let idle = probe();
+    assert_eq!(idle.receiver, active.receiver);
+    assert!(idle.takeover_turn.is_none());
+    assert_ne!(
+        idle, active,
+        "the earlier preparation must not authorize the old turn"
+    );
+    let next = h
+        .root_handle
+        .submit_prompt("different request".into())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), next_started.notified())
+        .await
+        .unwrap();
+    assert_eq!(supervisor.takeover_turn(&parent), None);
+    let unrelated = probe();
+    assert_eq!(unrelated.receiver.as_ref(), Some(&parent));
+    assert!(unrelated.takeover_turn.is_none());
+    finish_child.notify_one();
+    wait_for_published_result(&h.manager, &sid, "done").await;
+    finish_next.notify_one();
+    next.completion.await.unwrap();
+    h.close().await;
+}
+
+#[tokio::test]
+async fn bg_p1_b01_ui_close_requires_exact_completed_instance_and_keeps_transferred_job() {
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("unexpected")).await;
+    let handle = &h.root_handle;
+    let manager = &h.manager;
+    let shared = &manager.shared;
+    for invalid in ["/root/worker", "worker", &h.root_id, "unknown"] {
+        assert!(handle.close_completed_subagent(invalid).await.is_err());
+    }
+    let forged = manager.child_control_for(&h.root_id, tools::AgentPath::root());
+    assert!(forged.cancel_agent("/root/worker").await.is_err());
+    assert!(forged.terminate_agent("/root/worker").await.is_err());
+    {
+        let mut tree = shared.tree.lock().unwrap();
+        tree.runtimes_by_session.get_mut(&sid).unwrap().runtime_gen += 1;
+    }
+    assert!(handle.close_completed_subagent(&sid).await.is_err());
+    {
+        let mut tree = shared.tree.lock().unwrap();
+        tree.runtimes_by_session.get_mut(&sid).unwrap().runtime_gen -= 1;
+        tree.path_to_session.insert(
+            "/root/worker".into(),
+            PathEntry::Committed("replacement".into()),
+        );
+    }
+    assert!(handle.close_completed_subagent(&sid).await.is_err());
+    shared
+        .tree
+        .lock()
+        .unwrap()
+        .path_to_session
+        .insert("/root/worker".into(), PathEntry::Committed(sid.clone()));
+    let child = h.child_handles.lock().unwrap()[&sid]
+        .bridge()
+        .unwrap()
+        .tasks
+        .clone();
+    let root = handle.tasks().unwrap();
+    let id = register_control_task(&child, "job", "previous");
+    assert!(handle.close_completed_subagent(&sid).await.is_err());
+    assert_eq!(child.stop_reason(&id), None);
+    let (dir, from) = child.fallback_context().unwrap();
+    let to = dir.receiver(&id, &from).unwrap();
+    let transfer = dir
+        .reserve_transfer(std::slice::from_ref(&id), &from, &to)
+        .unwrap();
+    transfer.prepare().await.unwrap();
+    transfer
+        .commit_at(&child, child.versioned_records().0, || true)
+        .unwrap();
+    transfer.publish().await.unwrap();
+    let report = handle.close_completed_subagent(&sid).await.unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    let closed = manager.snapshot(&sid).unwrap();
+    assert_eq!(closed.status, AgentStatus::Shutdown);
+    assert!(!closed.resumable && !closed.resident);
+    let saved = manager.store().read_record(&sid).unwrap();
+    assert_eq!(saved.status, AgentStatus::Shutdown);
+    assert!(!saved.resumable);
+    assert!(handle.close_completed_subagent(&sid).await.is_err());
+    assert_eq!(dir.lookup(&id), Some(to));
+    assert_eq!(root.stop_reason(&id), None);
+    assert_eq!(
+        root.record_snapshot(&id).unwrap().phase,
+        tools::TaskPhase::Running
+    );
+    root.commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None)
+        .unwrap();
+    h.close().await;
 }

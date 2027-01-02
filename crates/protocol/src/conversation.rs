@@ -162,6 +162,9 @@ pub struct BackgroundTaskReport {
     pub unresolved: Vec<BackgroundTaskReportEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<TransferReceipt>,
+    /// Confirmed by this root reply. Retained tasks remain unresolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_task_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_error: Option<String>,
 }
@@ -177,7 +180,7 @@ impl BackgroundTaskReport {
             ));
         }
         if let Some(reason) = &self.handoff_error {
-            lines.push(format!("Service handoff declined · {reason}"));
+            lines.push(format!("Task handoff declined · {reason}"));
         }
         for receipt in &self.handoffs {
             let id: String = receipt
@@ -186,7 +189,7 @@ impl BackgroundTaskReport {
                 .chars()
                 .filter(|c| !c.is_control())
                 .collect();
-            lines.push(format!("Service handed to parent · {id} · running, verification pending · get_task_output / kill_task"));
+            lines.push(format!("Task handed to parent · {id} · running, verification pending · get_task_output / kill_task"));
         }
         for (label, tasks) in [
             ("Unresolved", &self.unresolved),
@@ -205,6 +208,11 @@ impl BackgroundTaskReport {
         ] {
             for task in tasks {
                 let id: String = task.task_id.chars().filter(|c| !c.is_control()).collect();
+                let label = if self.retained_task_ids.contains(&task.task_id) {
+                    "Retained · unresolved"
+                } else {
+                    label
+                };
                 let mut line = format!("{label} · {id} · {:?}", task.status);
                 if let Some(reason) = task.termination_reason {
                     line.push_str(&format!(" ({reason:?})"));
@@ -2870,5 +2878,34 @@ mod tests {
 
         let encoded = serde_json::to_value(req.with_temperature(Temperature::ZERO)).unwrap();
         assert!(encoded.get("temperature").is_none());
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_020 {
+    use super::*;
+    #[test]
+    fn bg_p1_report_retention_legacy_receipt_is_history_only() {
+        let old = r#"{"owner_agent_path":"/root/worker","handoffs":[{"commit_id":"01a2ca9d-8e9a-79e3-9e3f-efc2e3f8486a","previous_session_id":"01a2ca9d-5320-78e2-9f84-19b33c88e098","owner_session_id":"01a2ca9d-30ac-77b3-91ca-d9fadeff4c04","task":{"origin_session_id":"01a2ca9d-5320-78e2-9f84-19b33c88e098","origin_agent_path":"/root/worker","task_id":"b-01a2ca9d-61d9-77c2-bc53-dcd6d51b0d1f","status":"running","phase":"running","command_summary":"python3"}}]}"#;
+        let mut value: serde_json::Value = serde_json::from_str(old).unwrap();
+        let receipt: BackgroundTaskReport = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(receipt.handoffs.len(), 1);
+        assert_eq!(serde_json::to_value(&receipt).unwrap(), value);
+        let task = value["handoffs"][0]["task"].clone();
+        value.as_object_mut().unwrap().remove("handoffs");
+        value["unresolved"] = serde_json::json!([task]);
+        value["service_grants"] = serde_json::json!({"revoked":false});
+        let mut legacy: BackgroundTaskReport = serde_json::from_value(value).unwrap();
+        assert!(legacy.handoffs.is_empty() && legacy.retained_task_ids.is_empty());
+        assert_eq!(legacy.unresolved.len(), 1);
+        let plain = serde_json::to_value(&legacy).unwrap();
+        assert!(plain.get("retained_task_ids").is_none() && plain.get("service_grants").is_none());
+        legacy
+            .retained_task_ids
+            .push(legacy.unresolved[0].task_id.clone());
+        let recovered: BackgroundTaskReport =
+            serde_json::from_value(serde_json::to_value(&legacy).unwrap()).unwrap();
+        assert_eq!(recovered, legacy);
+        assert!(recovered.display_lines(false)[0].contains("Retained"));
     }
 }

@@ -51,15 +51,23 @@ In a single-turn `-p` run, have the parent wait for all required results. A sing
 
 ## Background tasks and services
 
-Children always run with automatic wake-up disabled. For ordinary [background commands](user-guide.md#background-commands), the child must receive the final status before finishing. A completed turn can still report failed tests. Read the result and check the exit code.
+Ask a child to start a service, run integration tests and keep the service running. The child should check readiness, wait for its tests, investigate hangs and report the actual results. A ready service or a successful [background command](user-guide.md#background-commands) launch says nothing about whether tests passed.
+
+When the child submits its answer, Tandrio handles each remaining process separately.
+
+- A running task can move to the direct parent. If the task has a current stall alert, the first submission in that period of silence prompts the child to investigate. The next submission can transfer the still-running task. New output starts a new period.
+- An exited, stopping or draining task stays with its owner for verification. Before reporting a command as finished, check its actual result, output draining, cleanup and delivery to that session.
+- A transfer needs a live parent with access to both built-in task tools and a workspace that survives the child. If one task cannot transfer, the child receives its ID and reason. Other transfers stand. In an isolated workspace, wait for finite jobs and close services before finishing.
+
+A successful transfer adds an entry to `background_tasks.handoffs` with the commit ID, original task identity, previous session and new owner. The command keeps its process, log, deadline and alert history. The parent uses the same bare ID with `get_task_output` or `kill_task` after the transfer. The previous owner loses control. If a parent is itself a subagent, it can later hand the task up one more level.
+
+Only the interactive root can [keep running tasks across turns](user-guide.md#when-a-turn-ends). The agent confirms the exact host list in its final answer. Each confirmed ID appears in `retained_task_ids` and remains in `unresolved`. A headless root must settle every task.
+
+A valid stall alert can wake an idle owner once per continuous period of silence, including immediately after transfer. A transferred or retained task’s final result can wake the owner separately. Busy owners receive updates in the current turn. A user interruption defers automatic wake-up until the next user input.
 
 A history fork may show earlier task reports. The original session keeps responsibility for unread results and running processes. A child that inherits the transcript can summarize those reports without taking over the tasks. When an older fork is reopened, Tandrio uses the saved fork identities or the verified child boundary to distinguish inherited reports from new results. Replaying an inherited report cannot acknowledge the original delivery.
 
-For most workflows, start long-lived services in the interactive root session. A host embedding Tandrio may authorize a specific running child task for retention. The direct parent must have access to the task tools, capacity for the incoming service and a workspace that will survive the child. Without that authorization, children must verify all ordinary commands before reporting.
-
-When a child starts a service and runs integration tests, it must first observe the tests’ actual results, including failures. A hung test still requires diagnosis by the child. A successful handoff moves only the running service. The parent receives a `background_tasks.handoffs` entry with a commit ID, original task identity, previous session and new owner. The service keeps its process, log, timeout and alert history. The parent uses the bare ID for `get_task_output` and `kill_task` and verifies the final result. A receipt alone says nothing about the exit code. Interruption, refusal, an error or an unavailable receiver leaves the task with the child.
-
-Saved `background_tasks` reports may include `detached_running` and `detached_finished` for earlier services. Check `owner_agent_path` and task IDs. Reading a report does not restart or stop a service. New Bash calls reject `detach` even when set to false.
+Old handoff receipts and any previous permissions are historical records only. Restoring a transcript cannot transfer a task or grant control. Earlier reports can include `detached_running` and `detached_finished`. New Bash calls reject `detach` even when set to false.
 
 A bare task ID belongs to the current session. A direct parent with the corresponding tools can inspect a resident child’s task with the absolute owner path and ID. For example, to check the latest output of `b-42` from `/root/worker`, call `get_task_output` with one qualified ID and no blocking wait.
 
@@ -69,15 +77,15 @@ A bare task ID belongs to the current session. A direct parent with the correspo
 
 Qualified IDs are read-only. A parent cannot interrupt an agent with active commands or acknowledge its results. Siblings cannot use this address. Wait for the child’s report.
 
-After a stall alert the owner inspects the output and relevant source. If it confirms a hang, it calls `kill_task` with the local ID.
+The current owner can close a healthy service or stop a confirmed hang using only the task ID. Inspect logs, output or source before concluding a task is stuck. Silence and expired waits alone are insufficient. A diagnosis can precede the first alert.
 
 ~~~json
 {"task_id":"b-42"}
 ~~~
 
-The host checks the original request against live progress. New output or uncertain observation prevents the stop. The owner must verify terminal status and cleanup. Users can still stop tasks from `/tasks`.
+The host checks the original request against live progress. An old alert cannot be reused after new output. Without an alert, the host checks progress from the first receipt of the call. New output, uncertain monitoring or an ownership change can prevent a stop. After handoff the new owner must issue a fresh request. Verify terminal status and cleanup. Users can still stop one task from `/tasks`.
 
-If an interrupted or failed child cannot continue, a trusted host may grant its direct parent one emergency stop for a specific task. The parent uses the bare task ID. An earlier request, new output, loss of monitoring, revocation, a new session instance or a resumed child invalidates that permission. Supervision gives no additional access to logs. The original owner retains the verification duty.
+If the child encounters an error or reaches a hard limit, Tandrio tries to transfer each eligible running task from that turn to its direct parent. It cleans up the ones it cannot transfer. The failed turn stays failed. Explicitly cancelling the child instead cleans up tasks it still owns, including those it took over. Tasks already transferred to another owner keep running.
 
 ## Delegation and capacity
 
@@ -89,15 +97,21 @@ An unloaded agent can resume on a follow-up if Tandrio can rebuild its saved con
 
 ## Interrupt, rewind and delete
 
+### Close a completed child
+
+In the root conversation, open `/subagents` and select the completed, resident child. Copy the full session ID from the title, press **Esc**, then enter `/subagents close <session_id>` directly in the root composer. Close any remaining child sessions first. The host rejects active turns and pending work. A successful close leaves tasks already transferred to the parent under the parent’s control. Use the original task ID in the parent conversation to check or stop the service and verify its final result.
+
 ### Interrupt an agent
 
-Press **Ctrl+C** in a child conversation or call `interrupt_agent` with another agent's `target` path. The model tool refuses interruption while the target has active commands. A successful interrupt stops the child’s current turn and cancels all pending follow-ups from agents. This includes `queue` messages, undelivered `steer` messages and follow-ups claimed for a turn that has yet to start. The tool cannot target the calling agent or `/root`.
+Press **Ctrl+C** in an active child conversation to cancel that child and clean up the tasks it still owns. On an idle child this clears pending follow-ups. Interrupting only the root’s response, cancelling a query or ending a wait leaves the child’s tasks alone.
+
+An agent can call `interrupt_agent` for a direct child using its `target` path. The tool refuses interruption while the target has active commands. It cannot take over or stop a child’s tasks. A successful tool call stops the target’s current turn and cancels pending follow-ups from agents. This includes `queue` messages, undelivered `steer` messages and follow-ups claimed for a turn that has yet to start. The tool cannot target the calling agent or `/root`.
 
 The tool result includes `previous_status` and `dropped_followups`. For example, interrupting a running turn with two queued tasks returns `{"previous_status":"running","dropped_followups":2}`. The count excludes the running turn and steers already delivered to it. Each sender gets a cancellation notice identifying the original `message_id`. Check the activity summary from `wait_agent` for that ID. The running turn reports its own result separately.
 
 A cancelled turn leaves the agent `interrupted` unless other work starts. Clearing only pending messages, including a claimed follow-up waiting to start, preserves the last turn's status and result and adds no rewind checkpoint taint. An active turn can be interrupted regardless of who started it. An empty queue on an idle agent gives a count of zero. Interrupting an unloaded agent never loads it.
 
-The agent retains its history, notes, results and background tasks, including pending completion notices. Its descendants keep running. Send a new `steer` to continue in the same context. Messages accepted after the interrupt takes effect remain eligible to run.
+The agent retains its history, notes and results. Its descendants keep running. Send a new `steer` to continue in the same context. Messages accepted after the interrupt takes effect remain eligible to run.
 
 A message you submit in a running child view steers the current turn. If that turn is cancelled before the correction is injected, the view reports the rejection and keeps your draft. It never starts a new turn with that correction. A delayed Ctrl+C for an earlier turn cannot cancel a newer turn or its pending work. In the main session, Ctrl+C still restores queued input to the composer.
 

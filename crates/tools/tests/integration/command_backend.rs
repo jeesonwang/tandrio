@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use super::bash::fresh_stop;
 use tools::implementations::bash::{BashArgs, BashTool};
 use tools::implementations::kill_task::{KillTaskArgs, KillTaskTool};
 use tools::implementations::task_output::{TaskOutputArgs, TaskOutputTool};
@@ -149,6 +150,7 @@ async fn native_foreground_and_background_state() {
 
     let state = Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf())));
     let registry = Arc::new(TaskRegistry::new());
+    registry.set_owner_session_id(owner().session_id);
     let tool = bash_tool(
         state.clone(),
         registry.clone(),
@@ -235,6 +237,9 @@ async fn native_foreground_and_background_state() {
     handle.release().await.expect("repeated release");
 
     let before_background = shell_snapshot(&state);
+    let mut before_launch = ctx(dir.path());
+    before_launch.sampling_request_id = Some("before-launch".into());
+    registry.bind_stop_request("before-launch", &before_launch.stall_view);
     let immediate = tool
         .run(
             &ctx(dir.path()),
@@ -279,15 +284,39 @@ async fn native_foreground_and_background_state() {
     let kill_tool = KillTaskTool {
         tasks: registry.clone(),
     };
+    registry
+        .prepare_stop_call("before-launch", &immediate_id)
+        .await;
+    let stale = kill_tool
+        .run(
+            &before_launch,
+            KillTaskArgs {
+                task_id: immediate_id.clone(),
+            },
+        )
+        .await;
+    assert!(!stale.ok && stale.prompt_text.contains("Stop refused"));
+    assert!(registry.stop_reason(&immediate_id).is_none());
+    assert!(registry
+        .snapshot(&immediate_id)
+        .unwrap()
+        .status
+        .is_running());
+    let stop = fresh_stop(ctx(dir.path()), &registry, &immediate_id).await;
+    assert_ne!(stop.sampling_request_id, before_launch.sampling_request_id);
     let killed = kill_tool
         .run(
-            &ctx(dir.path()),
+            &stop,
             KillTaskArgs {
                 task_id: immediate_id.clone(),
             },
         )
         .await;
     assert!(killed.ok, "{}", killed.prompt_text);
+    assert_eq!(
+        registry.record_snapshot(&immediate_id).unwrap().termination,
+        Some(tools::TerminationReason::ModelStopped)
+    );
     assert!(
         killed.prompt_text.contains("killed"),
         "{}",
@@ -356,8 +385,10 @@ async fn native_foreground_and_background_state() {
         let snaps = registry.snapshots();
         for snap in &snaps {
             if !snap.status.is_running() {
-                registry.mark_delivered(&snap.id);
-                registry.mark_observed(tools::ObservationProof::for_test(&snap.id));
+                registry.confirm_delivery(tools::TerminalDelivery {
+                    owner_session_id: registry.owner_session_id(),
+                    ..tools::TerminalDelivery::for_test(&snap.id)
+                });
             }
         }
         let snaps = registry.snapshots();
@@ -781,6 +812,7 @@ async fn background_wait_error_keeps_unconfirmed_command_owned() {
     let dir = tempfile::tempdir().unwrap();
     let releases = Arc::new(AtomicUsize::new(0));
     let tasks = Arc::new(TaskRegistry::new());
+    tasks.set_owner_session_id(owner().session_id);
     let tool = bash_tool(
         Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
         tasks.clone(),
@@ -833,11 +865,12 @@ async fn background_wait_error_keeps_unconfirmed_command_owned() {
     })
     .await
     .unwrap();
+    let stop = fresh_stop(ctx(dir.path()), &tasks, &id).await;
     let killed = KillTaskTool {
         tasks: tasks.clone(),
     }
     .run(
-        &ctx(dir.path()),
+        &stop,
         KillTaskArgs {
             task_id: id.clone(),
         },
@@ -848,6 +881,7 @@ async fn background_wait_error_keeps_unconfirmed_command_owned() {
         "kill must not claim success without a confirmed exit"
     );
     assert!(killed.prompt_text.contains("unconfirmed"));
+    assert!(tasks.stop_reason(&id).is_none());
     assert_eq!(tasks.snapshot(&id).unwrap().status, TaskStatus::Unconfirmed);
     assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
@@ -964,6 +998,7 @@ async fn background_cleanup_retry_does_not_signal_a_confirmed_exit() {
     let kills = Arc::new(AtomicUsize::new(0));
     let releases = Arc::new(AtomicUsize::new(0));
     let tasks = Arc::new(TaskRegistry::new());
+    tasks.set_owner_session_id(owner().session_id);
     let tool = bash_tool(
         Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
         tasks.clone(),
@@ -1001,12 +1036,13 @@ async fn background_cleanup_retry_does_not_signal_a_confirmed_exit() {
     .unwrap();
     let running = tasks.record_snapshot(&id).unwrap();
     assert!(!running.detached && running.origin == tools::TaskOrigin::Background);
+    let stop = fresh_stop(ctx(dir.path()), &tasks, &id).await;
     let kill_tool = KillTaskTool {
         tasks: tasks.clone(),
     };
     let first = kill_tool
         .run(
-            &ctx(dir.path()),
+            &stop,
             KillTaskArgs {
                 task_id: id.clone(),
             },
@@ -1019,9 +1055,11 @@ async fn background_cleanup_retry_does_not_signal_a_confirmed_exit() {
         "the exited command must not be signalled again"
     );
     allowed.store(true, Ordering::SeqCst);
+    let retry = fresh_stop(ctx(dir.path()), &tasks, &id).await;
+    assert_ne!(retry.sampling_request_id, stop.sampling_request_id);
     let second = kill_tool
         .run(
-            &ctx(dir.path()),
+            &retry,
             KillTaskArgs {
                 task_id: id.clone(),
             },

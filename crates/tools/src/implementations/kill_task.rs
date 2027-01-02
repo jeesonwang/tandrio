@@ -33,7 +33,8 @@ impl Tool for KillTaskTool {
     }
 
     fn description(&self) -> &'static str {
-        "Use only task_id. Closing a healthy transferred service requires current ownership, active host authorization and a fresh request after transfer. For a stall, inspect output and code and stop only a confirmed hang. Never reuse stale alerts. Verify terminal status and cleanup as owner."
+        "Use only task_id as the current owner. You may close a healthy service. After handoff use a fresh request with the bare ID.\n\
+         For a stall, inspect output, logs or source and stop only a confirmed hang. Reassess after new output. Never reuse stale alerts. Verify terminal status and cleanup."
     }
 
     fn should_defer(&self) -> bool {
@@ -59,44 +60,10 @@ impl Tool for KillTaskTool {
                 "stop refused",
             );
         }
-        let empty = crate::StallView::new();
-        let view = if ctx
-            .sampling_request_id
-            .as_ref()
-            .is_some_and(|r| !r.is_empty())
-        {
-            &*ctx.stall_view
-        } else {
-            &empty
-        };
-        let (supervising, outcome) = registry
+        let view = &ctx.stall_view;
+        let outcome = registry
             .stop_for_request(id, ctx.sampling_request_id.as_deref(), view)
             .await;
-        if supervising {
-            // The supervisor receives no output, terminal observation or delivery proof.
-            return match outcome {
-                Ok(KillOutcome::Killed) => ToolRunResult::new(
-                    true,
-                    "Supervised stop completed. Verification remains with the original owner.",
-                    "supervised stop",
-                ),
-                Err(progress) if !progress.progress_known => ToolRunResult::new(
-                    false,
-                    "Live output unavailable. No signal sent.",
-                    "stop refused",
-                ),
-                Err(_) => ToolRunResult::new(
-                    false,
-                    "授权已失效或任务已恢复进展，未发送停止信号",
-                    "stop refused",
-                ),
-                _ => ToolRunResult::new(
-                    false,
-                    "Supervised stop unavailable or unconfirmed.",
-                    "stop unconfirmed",
-                ),
-            };
-        }
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(progress) => {
@@ -107,10 +74,8 @@ impl Tool for KillTaskTool {
                     .is_some_and(|e| e.progress_version != progress.progress_version)
                 {
                     "任务在告警后已恢复进展，未发送停止信号"
-                } else if registry.received_service(id) && !view.contains_key(id) {
-                    "Check active service authorization and use a fresh request after handoff. No signal sent."
                 } else {
-                    "Cannot confirm an active stall from the original request. No signal sent."
+                    "Original request, ownership or progress could not be verified. Recheck the task in a fresh request. No signal sent."
                 };
                 return ToolRunResult::new(
                     false,
@@ -214,6 +179,62 @@ fn with_kill_display(
 }
 
 #[tokio::test(start_paused = true)]
+async fn bg_p1_stop_deferred_call_replays_original_alert() {
+    use crate::{resolve_deferred_tool_call, ToolBridge, ToolsConfig, ToolsLoadMode};
+    let bridge = ToolBridge::mvp()
+        .with_tools_config(ToolsConfig::default().with_mode(ToolsLoadMode::Catalog));
+    bridge.bind_owner_session_id("s");
+    let tasks = &bridge.tasks;
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "service".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    let snapshot = bridge.snapshot();
+    let mut ctx = ToolContext::new(Default::default(), Default::default())
+        .with_tool_snapshot(snapshot.clone());
+    ctx.execution_owner.session_id = "s".into();
+    let search = bridge
+        .call(
+            ctx.clone(),
+            "tool_search",
+            serde_json::json!({"query":"select:kill_task"}),
+            "search",
+        )
+        .await;
+    assert!(search.ok, "{}", search.prompt_text);
+    let envelope = serde_json::json!({"name":"kill_task","arguments":{"task_id":id}});
+    tokio::time::sleep(std::time::Duration::from_secs(121)).await;
+    let evidence = tasks.stall(&id).unwrap().0;
+    assert!(tasks.confirm_stall(&evidence));
+    ctx.sampling_request_id = Some("original".into());
+    ctx.stall_view = Arc::new([(id.clone(), evidence)].into());
+    tasks.bind_stop_request("original", &ctx.stall_view);
+    tasks.append_log_chunk(&id, b"resumed");
+    for call in ["deferred", "retry"] {
+        let target =
+            resolve_deferred_tool_call(&snapshot, bridge.reviewed_declarations(), &envelope)
+                .expect("reviewed builtin");
+        tasks.bind_stop_call("original", &id);
+        let result = target
+            .registered
+            .tool
+            .call(ctx.clone().with_call_id(call), target.arguments)
+            .await;
+        assert!(!result.ok && result.prompt_text.contains("恢复进展"));
+        assert!(tasks.stop_reason(&id).is_none());
+    }
+    assert!(tokio::time::timeout(
+        std::time::Duration::ZERO,
+        tasks.stop_notify(&id).unwrap().notified()
+    )
+    .await
+    .is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn bg_p0_stale_stop() {
     use crate::tasks::TerminationReason;
     let tasks = Arc::new(TaskRegistry::new());
@@ -238,9 +259,10 @@ async fn bg_p0_stale_stop() {
         let e = tasks.stall(&id).unwrap().0;
         assert!(tasks.confirm_stall(&e));
         ctx.stall_view = Arc::new([(id.clone(), e)].into());
+        tasks.bind_stop_request(request, &ctx.stall_view);
         ctx
     };
-    let a = sample("A");
+    let original_owner = sample("original-owner");
     let mut missing = sample("lost");
     missing.sampling_request_id = None;
     assert!(!tool.run(&missing, args()).await.ok);
@@ -249,12 +271,16 @@ async fn bg_p0_stale_stop() {
     foreign.execution_owner.session_id = "sibling".into();
     assert!(!tool.run(&foreign, args()).await.ok);
     tasks.set_owner_session_id("new");
-    assert!(tasks.stop_from_sample(&id, &a.stall_view).await.is_err());
+    assert!(!tool.run(&original_owner, args()).await.ok);
     tasks.set_owner_session_id("s");
+    assert!(!tool.run(&original_owner, args()).await.ok);
+    let original_branch = sample("original-branch");
     tasks.set_origin_branch_active(&id, false);
-    assert!(tasks.stop_from_sample(&id, &a.stall_view).await.is_err());
+    assert!(!tool.run(&original_branch, args()).await.ok);
     tasks.set_origin_branch_active(&id, true);
+    assert!(!tool.run(&original_branch, args()).await.ok);
     assert_eq!(tasks.stop_reason(&id), None);
+    let a = sample("A");
     tasks.append_log_chunk(&id, b"new");
     let mut b = None;
     let signal = tasks.stop_notify(&id).unwrap();
@@ -265,6 +291,14 @@ async fn bg_p0_stale_stop() {
         }
         if stage == 2 {
             b = Some(sample("B"));
+        }
+        let mut wrapped = a.clone().with_call_id("wrapped");
+        wrapped.stall_view = Arc::default();
+        tasks.bind_stop_request("A", &wrapped.stall_view);
+        assert!(!tool.run(&wrapped, args()).await.ok);
+        if let Some(b) = &b {
+            wrapped.stall_view = b.stall_view.clone();
+            assert!(!tool.run(&wrapped, args()).await.ok);
         }
         let rejected = tool.run(&a, args()).await;
         assert!(

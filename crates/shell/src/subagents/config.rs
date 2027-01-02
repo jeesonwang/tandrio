@@ -218,6 +218,7 @@ fn legacy_digest(name: &str) -> Option<&'static str> {
         "bash" => "6a0406797807aabb58c230df1d45e61159a1b8fd24cce2e606206b8a42849b97",
         "get_task_output" => "afd895fa77c666908c8e522851352b102cf7eae1d19edc43180d183f66319d3a",
         "kill_task" => "88430b6e4ef82f2b94e935a419b1f9fcb4728c8ac9a7001d9ab72bf1c6acbd38",
+        "interrupt_agent" => "2bb5725530c31de05ad3cb27326403967f22561442b6377c528d706830aa79a8",
         "tool_call" => "e918ef5b8de4edb822360c57c04fe67ade3785c1b3720498845f9aceb073b21f",
         "tool_search" => "c9b0b1c817b47f86fbe95e9d922c879115575a7a0fdc410ff864579d75cf90e4",
         _ => return None,
@@ -228,6 +229,11 @@ fn legacy_digest(name: &str) -> Option<&'static str> {
 // name alone is not evidence that an inherited tool was a builtin.
 fn prior_task_declaration(name: &str, digest: &str) -> bool {
     match name {
+        "interrupt_agent" => {
+            // The frozen 2e2d3051 and c390d0a7 declarations both predate the direct-parent rule.
+            Some(digest) == legacy_digest(name)
+                || digest == "c08b86149aded778e4353982f78a93eae94ed9ea20e799da6df6f6a5514bd3ff"
+        }
         "get_task_output" => {
             Some(digest) == legacy_digest(name)
                 || matches!(
@@ -235,6 +241,8 @@ fn prior_task_declaration(name: &str, digest: &str) -> bool {
                     "02f09b816b5cf98e70fd1351715787e798b71d9086a7a5419d8cb1b57518f263"
                         | "e96d36685d5281b9f9bff2d8be2488067a937f76d458f57ebf499e802592d5de"
                         | "a3aae748570facdf818a3b13094faef4487687321ee4e701414a0814e1253161"
+                        | "a5a4944a9a3db67b0735b17088b53f772ba5295e7584a639c3cd75016ba3fcd0"
+                        | "f4dcc4719520c31052b0f573bfc49e04c5c9588aa972e2689b160c63d1b89575"
                 )
         }
         "kill_task" => {
@@ -244,6 +252,7 @@ fn prior_task_declaration(name: &str, digest: &str) -> bool {
                     "2693a511e8622b0248d7bfa93c5d8cb2d4435c8cb48c5011a923edc5c5c2b6cf"
                         | "7e5944c02cd24b9ee7309bac6e1ca21f7dba417730f3ac0ce30104ad7130160f"
                         | "a823d93c838df58ec17a48ce83b3c06d93972a1a50246f78af9c4a2be15f8408"
+                        | "1830999e2ea58439709787f5f882089571e1749059245cabf26df1e5a8600029"
                 )
         }
         _ => false,
@@ -252,10 +261,13 @@ fn prior_task_declaration(name: &str, digest: &str) -> bool {
 
 fn current_task_declaration(name: &str, digest: &str) -> bool {
     match name {
-        "get_task_output" => {
-            digest == "a5a4944a9a3db67b0735b17088b53f772ba5295e7584a639c3cd75016ba3fcd0"
+        "interrupt_agent" => {
+            digest == "21c76d235882befdad854ac1f89437fba98d0f8a1ad96de4e9c23f1913e95011"
         }
-        "kill_task" => digest == "1830999e2ea58439709787f5f882089571e1749059245cabf26df1e5a8600029",
+        "get_task_output" => {
+            digest == "e0be837c16391749a2e35168da4379ad4b67b9c0af9fed51ea1a48f6995934d0"
+        }
+        "kill_task" => digest == "3a260b0ad8838f7f4ef7c809d98b872e7656e8d9f4dd7baa6e42f8efa68c0f88",
         _ => false,
     }
 }
@@ -347,51 +359,38 @@ impl ForkRequestSurface {
     ) -> Option<Vec<protocol::ToolSpec>> {
         let mut verified = Vec::new();
         for name in ["bash", "get_task_output", "kill_task"] {
-            if let Some(direct) = self.tool_specs.iter().find(|spec| spec.name == name) {
-                if name == "bash" {
-                    let child = child_tools.get(name)?;
-                    if child.origin != tools::ToolOrigin::Builtin
-                        || !matches_prior_bash_digest(
-                            &child.tool.definition(),
-                            &declaration_digest(direct),
-                        )
-                    {
-                        return None;
-                    }
+            let direct = self.tool_specs.iter().find(|spec| spec.name == name);
+            let expected = match (&self.origins, direct) {
+                (Some(table), Some(_)) if table.direct(name) != Some(OriginClass::Builtin) => {
+                    return None;
                 }
-                continue;
-            }
-            let expected = match &self.origins {
-                Some(table) => table
+                (_, Some(spec)) => declaration_digest(spec),
+                (Some(table), None) => table
                     .entries
                     .iter()
                     .find(|e| e.deferred && e.name == name && e.origin == OriginClass::Builtin)?
                     .digest
-                    .as_str(),
-                None => legacy_digest(name)?,
+                    .clone(),
+                (None, None) => legacy_digest(name)?.to_owned(),
             };
             let registration = child_tools.get(name)?;
             if registration.origin != tools::ToolOrigin::Builtin {
                 return None;
             }
             let spec = registration.tool.definition();
-            let current = declaration_digest(&spec);
-            if current != expected {
-                // The task guidance and conditional stop schema evolved. Permit the exact
-                // previous-to-current builtin pair, never an arbitrary declaration.
-                let compatible = match name {
-                    "bash" => matches_prior_bash_digest(&spec, expected),
-                    "get_task_output" | "kill_task" => {
-                        prior_task_declaration(name, expected)
-                            && current_task_declaration(name, &current)
-                    }
-                    _ => false,
-                };
-                if !compatible {
-                    return None;
-                }
+            let compatible = if name == "bash" {
+                matches_prior_bash_digest(&spec, &expected)
+            } else {
+                let current = declaration_digest(&spec);
+                current_task_declaration(name, &current)
+                    && (current == expected || prior_task_declaration(name, &expected))
+            };
+            if !compatible {
+                return None;
             }
-            verified.push(spec);
+            if direct.is_none() {
+                verified.push(spec);
+            }
         }
         Some(verified)
     }
@@ -426,9 +425,11 @@ impl ForkRequestSurface {
             }
         }
         for spec in &mut self.tool_specs {
-            if matches!(spec.name.as_str(), "get_task_output" | "kill_task")
-                && self.origins.as_ref().and_then(|o| o.direct(&spec.name))
-                    == Some(OriginClass::Builtin)
+            if matches!(
+                spec.name.as_str(),
+                "get_task_output" | "kill_task" | "interrupt_agent"
+            ) && self.origins.as_ref().and_then(|o| o.direct(&spec.name))
+                == Some(OriginClass::Builtin)
                 && prior_task_declaration(&spec.name, &declaration_digest(spec))
             {
                 if let Some(entry) = snapshot
@@ -606,7 +607,6 @@ impl ChildSessionConfig {
             });
         tools::BackgroundTaskPolicy {
             can_background_bash: allowed,
-            service_handoff: self.service_handoff,
             auto_wake: false,
             finish_policy: tools::FinishPolicy::ChildBlock,
         }
@@ -860,8 +860,6 @@ pub struct ChildSessionConfig {
     pub role: AgentRole,
     pub effective_tool_scope: ToolScope,
     pub can_background_bash: bool,
-    /// Runtime-only. Spawn and reload take this from the active embedding.
-    pub service_handoff: bool,
     pub initial_items: Option<Vec<ConversationItem>>,
     pub fork_surface: Option<ForkRequestSurface>,
     pub reload_spec: PersistedChildConfig,
@@ -984,6 +982,176 @@ mod tests {
     use tools::{RuleAction, RuleTool, ToolAccess};
 
     #[test]
+    fn bg_contract_fork_interrupt_agent_refreshes_only_verified_guidance() {
+        let mut bridge = tools::ToolBridge::mvp();
+        bridge.register_agents(
+            crate::subagents::AgentControlSlot::new(),
+            tools::WaitBounds::DEFAULT,
+        );
+        let snapshot = bridge.snapshot();
+        let name = "interrupt_agent";
+        let restricted = bridge
+            .with_tool_scope(ToolScope::All.without_tool(name))
+            .snapshot();
+        let current = snapshot.get(name).unwrap().tool.definition();
+        assert!(current_task_declaration(
+            name,
+            &declaration_digest(&current)
+        ));
+        let frozen: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        let index = frozen
+            .tool_specs
+            .iter()
+            .position(|spec| spec.name == name)
+            .unwrap();
+        for baseline in [false, true] {
+            let mut saved = frozen.clone();
+            if baseline {
+                saved.tool_specs[index].description =
+                    "Cancel another agent's current turn, if any, and drop its pending queue and steer messages. \
+                     Notes are kept. An agent with active commands cannot be interrupted. \
+                     The agent stays loaded. Returns previous_status and dropped_followups.".into();
+                saved.capture_origins(&snapshot, Some(&saved.clone()));
+                saved.origins.as_mut().unwrap().bind("child", 3, "host");
+                assert!(saved.valid_origins("child"));
+            }
+            let mut live = saved.clone();
+            live.migrate(&snapshot, true);
+            assert_eq!(live.tool_specs[index], current);
+            assert_eq!(live.effective_system_prompt, frozen.effective_system_prompt);
+            assert_ne!(saved.tool_specs[index], current);
+
+            let mut disabled = saved.clone();
+            disabled.migrate(&restricted, true);
+            assert_eq!(disabled.tool_specs[index], saved.tool_specs[index]);
+
+            let mut external = saved.clone();
+            external.capture_origins(&snapshot, Some(&saved));
+            let table = external.origins.as_mut().unwrap();
+            table.entries[index].origin = OriginClass::SkillLoader;
+            table.bind("child", 3, "host");
+            assert!(external.valid_origins("child"));
+            external.migrate(&snapshot, true);
+            assert_eq!(external.tool_specs[index], saved.tool_specs[index]);
+
+            let mut altered = saved;
+            altered.tool_specs[index].parameters["properties"]["force"] =
+                serde_json::json!({"type":"boolean"});
+            let unverified = altered.tool_specs[index].clone();
+            if let Some(table) = &mut altered.origins {
+                table.entries[index].digest = declaration_digest(&unverified);
+                table.bind("child", 3, "host");
+                assert!(altered.valid_origins("child"));
+            }
+            altered.migrate(&snapshot, true);
+            assert_eq!(altered.tool_specs[index], unverified);
+        }
+    }
+
+    fn c390d0a7_tasks() -> [protocol::ToolSpec; 3] {
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/prompt_v1/tasks-c390d0a7.json"
+        ))
+        .unwrap()
+    }
+
+    fn pre_handoff_bash() -> protocol::ToolSpec {
+        let [mut bash, _, _] = c390d0a7_tasks();
+        bash.description = bash.description.replace(
+            "Check terminal status before claiming success. Start long-lived services here by default. Service handoff is unavailable. Do not delegate service retention.",
+            "Only interactive roots should start long-lived services. Subagents must run work with a definite end.",
+        );
+        bash
+    }
+
+    #[test]
+    fn bg_contract_fork_c390d0a7_direct_and_deferred_task_declarations() {
+        let child = tools::ToolBridge::mvp()
+            .with_background_policy(tools::BackgroundTaskPolicy {
+                can_background_bash: true,
+                auto_wake: false,
+                finish_policy: tools::FinishPolicy::ChildBlock,
+            })
+            .snapshot();
+        let prior = c390d0a7_tasks();
+        assert_eq!(
+            prior.each_ref().map(declaration_digest),
+            [
+                "db531f948497d9db7d253c73de1657fbab337120a7eb31551ffff94203afe627",
+                "a5a4944a9a3db67b0735b17088b53f772ba5295e7584a639c3cd75016ba3fcd0",
+                "1830999e2ea58439709787f5f882089571e1749059245cabf26df1e5a8600029",
+            ]
+        );
+        let current = prior
+            .each_ref()
+            .map(|spec| child.get(&spec.name).unwrap().tool.definition());
+        let mut saved: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        for deferred in [false, true] {
+            let parent = if deferred {
+                child.with_tools_config(
+                    tools::ToolsConfig::default().with_eager(["tool_search", "tool_call"]),
+                )
+            } else {
+                child.clone()
+            };
+            saved.tool_specs = parent.definitions();
+            saved.capture_origins(&parent, None);
+            for previous in &prior {
+                let entry = saved
+                    .origins
+                    .as_mut()
+                    .unwrap()
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.name == previous.name)
+                    .unwrap();
+                assert_eq!(entry.deferred, deferred);
+                entry.digest = declaration_digest(previous);
+                if !deferred {
+                    saved.tool_specs[entry.position] = previous.clone();
+                }
+            }
+            saved.origins.as_mut().unwrap().bind("child", 3, "host");
+            assert!(saved.valid_origins("child"));
+            assert!(saved.permits_background(parent.tools_config(), parent.scope()));
+            let pinned = saved.verified_deferred_tasks(&child).unwrap();
+            let mut live = saved.clone();
+            live.migrate(&child, true);
+            if deferred {
+                assert_eq!(pinned, current);
+            } else {
+                assert!(pinned.is_empty());
+                assert!(current.iter().all(|spec| live.tool_specs.contains(spec)));
+                assert!(prior.iter().all(|spec| saved.tool_specs.contains(spec)));
+            }
+            for previous in &prior {
+                let mut external = saved.clone();
+                let table = external.origins.as_mut().unwrap();
+                let entry = table
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.name == previous.name)
+                    .unwrap();
+                entry.origin = OriginClass::SkillLoader;
+                table.bind("child", 3, "host");
+                assert!(external.valid_origins("child"));
+                assert!(!external.permits_background(parent.tools_config(), parent.scope()));
+                assert!(external.verified_deferred_tasks(&child).is_none());
+                external.migrate(&child, true);
+                assert!(!external
+                    .tool_specs
+                    .contains(&child.get(&previous.name).unwrap().tool.definition()));
+            }
+        }
+    }
+
+    #[test]
     fn bg_contract_restricted_posix_fork_strips_only_verified_conditions() {
         let snapshot = tools::ToolBridge::mvp().snapshot();
         let mut saved: ForkRequestSurface = serde_json::from_str(include_str!(
@@ -1070,11 +1238,7 @@ mod tests {
             .position(|s| s.name == "bash")
             .unwrap();
         let current = saved.tool_specs[bash].clone();
-        let mut before_handoff = current.clone();
-        before_handoff.description = before_handoff.description.replace(
-            &tools::ToolBridge::mvp().background_policy().guidance(),
-            "Completion may wake an eligible idle session. Only interactive roots should start long-lived services. Subagents must run work with a definite end.",
-        );
+        let before_handoff = pre_handoff_bash();
         assert_eq!(
             declaration_digest(&before_handoff),
             "74cfb2435ad5a2fae8884e562bc0cfc6859fcbcf60ae91daa585b1614b765d6e"
@@ -1126,7 +1290,7 @@ mod tests {
     fn bg_p0_external_task_ids_declaration() {
         let snapshot = tools::ToolBridge::mvp().snapshot();
         let current = snapshot.get("get_task_output").unwrap().tool.definition();
-        let mut prior = current.clone();
+        let [_, mut prior, _] = c390d0a7_tasks();
         let old: [protocol::ToolSpec; 3] =
             serde_json::from_str(include_str!("../../../tools/src/tasks-4620d303.json")).unwrap();
         prior.parameters["properties"]["task_ids"] =
@@ -1139,6 +1303,9 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(description.contains("suspected_stall") && description.contains("peer_stalled"));
+        assert!(current
+            .description
+            .contains("peer_stalled means another task in this query"));
         assert!(
             current_task_declaration(&current.name, &declaration_digest(&current)),
             "{}",
@@ -1287,11 +1454,11 @@ mod tests {
             .iter()
             .position(|s| s.name == "bash")
             .unwrap();
-        let mut posix = surface.tool_specs[i].clone();
-        posix.description = posix.description.replace(&host.background_policy().guidance(),
-            "Completion may wake an eligible idle session. Only interactive roots should start long-lived services. Subagents must run work with a definite end.")
-            .replace("Runs non-interactively via /bin/bash -c with stdin closed",
-                     "Runs non-interactively via POSIX /bin/sh with stdin closed (avoid bash-only syntax)");
+        let mut posix = pre_handoff_bash();
+        posix.description = posix.description.replace(
+            "Runs non-interactively via /bin/bash -c with stdin closed",
+            "Runs non-interactively via POSIX /bin/sh with stdin closed (avoid bash-only syntax)",
+        );
         posix.parameters["properties"]["command"]["description"] =
             "The portable POSIX shell command to run (stdin is closed; use non-interactive flags such as -y or --no-pager and avoid bash-only syntax).".into();
         assert_eq!(
@@ -1311,7 +1478,6 @@ mod tests {
     fn bg_p1_guidance_deferred_bash_compatibility() {
         let child = tools::ToolBridge::mvp()
             .with_background_policy(tools::BackgroundTaskPolicy {
-                service_handoff: false,
                 can_background_bash: true,
                 auto_wake: false,
                 finish_policy: tools::FinishPolicy::ChildBlock,
@@ -1325,6 +1491,9 @@ mod tests {
             "74cfb2435ad5a2fae8884e562bc0cfc6859fcbcf60ae91daa585b1614b765d6e",
             "062c3bc94d6ee2beccc8abcb50d267e2c2d999ea01656ab05cd9b465f72651df",
             "4e777d0a6bb6f99608a52a71b84123431ec4d1fc0e8b04630d697de633864e88",
+            // c390d0a7 with the former embedding switch off and on.
+            "db531f948497d9db7d253c73de1657fbab337120a7eb31551ffff94203afe627",
+            "91f989644d05667d08fd0ad330a938f9b8868a07632661fb07f0b919d9765380",
         ] {
             assert!(matches_prior_bash_digest(&current, prior));
             let mut altered = current.clone();
@@ -1336,13 +1505,16 @@ mod tests {
             &current,
             "a1422b18aa68ad650583c25eddff98339378bbb43486b401d16801f2b69f4c3d"
         ));
+        assert!(!matches_prior_bash_digest(
+            &current,
+            "17ebbf84996bc6e0d6e123f3bf3bb09557edfb2736b9360fd103c3ed486b9733"
+        ));
     }
 
     #[test]
     fn bg_p0_clock_prior_full_bash_declarations() {
         let child = tools::ToolBridge::mvp()
             .with_background_policy(tools::BackgroundTaskPolicy {
-                service_handoff: false,
                 can_background_bash: true,
                 auto_wake: false,
                 finish_policy: tools::FinishPolicy::ChildBlock,
@@ -1376,7 +1548,6 @@ mod tests {
     fn bg_contract_fork_origin_conditional_bash_requires_an_exact_declaration() {
         let child = tools::ToolBridge::mvp()
             .with_background_policy(tools::BackgroundTaskPolicy {
-                service_handoff: false,
                 can_background_bash: true,
                 auto_wake: false,
                 finish_policy: tools::FinishPolicy::ChildBlock,
@@ -1406,7 +1577,6 @@ mod tests {
 
         let quiet = tools::ToolBridge::mvp()
             .with_background_policy(tools::BackgroundTaskPolicy {
-                service_handoff: false,
                 can_background_bash: true,
                 auto_wake: false,
                 finish_policy: tools::FinishPolicy::InteractiveRoot,
@@ -1782,7 +1952,6 @@ mod tests {
             role: default_child_role(),
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
-            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec: PersistedChildConfig {

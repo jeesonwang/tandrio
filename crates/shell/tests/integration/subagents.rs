@@ -1700,7 +1700,6 @@ fn secret_child_config(cwd: PathBuf, source: PathBuf, revision: String) -> Child
         role: role.clone(),
         effective_tool_scope: tools::ToolScope::All,
         can_background_bash: role.can_background_bash,
-        service_handoff: false,
         initial_items: None,
         fork_surface: None,
         reload_spec,
@@ -1772,7 +1771,6 @@ fn plain_child_config(
         role: role.clone(),
         effective_tool_scope: tools::ToolScope::All,
         can_background_bash: role.can_background_bash,
-        service_handoff: false,
         initial_items: None,
         fork_surface: None,
         reload_spec,
@@ -3358,8 +3356,9 @@ async fn child_permission_waits_for_resident_publication_or_cancel() {
             ),
         }]);
         let fixture = ParentFixture::boot_with(1, vec![child_response]).await;
-        fixture.open_checkpoint().await;
+        // The parent probes its inbox before the first gated sample.
         let manager = fixture.manager();
+        fixture.open_checkpoint().await;
         let root_id = fixture.handle.session_id();
         let gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
         struct Release(Arc<Notify>);
@@ -3671,7 +3670,7 @@ async fn child_file_read_waits_for_publication_and_cannot_run_after_cancel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn host_cancel_drops_followups_preserves_background_bash_and_accepts_a_human_turn() {
+async fn host_cancel_drops_followups_cleans_owned_legacy_bash_and_accepts_a_human_turn() {
     let interrupted_started = Arc::new(Notify::new());
     let fixture = ParentFixture::boot_with(
         1,
@@ -3764,13 +3763,29 @@ async fn host_cancel_drops_followups_preserves_background_bash_and_accepts_a_hum
     }
     assert_eq!(manager.pending_inbox_len(&child), 3);
 
+    // A legacy detached marker cannot exempt a command from trusted host
+    // cancellation. Preserve the earlier fixture and require the original ID.
+    assert!(task.detached);
+    let (outcome, report) = manager
+        .cancel_agent_turn_with_report(&root, &child, Some(&interrupted_turn))
+        .await
+        .unwrap();
+    assert_eq!(outcome, tools::HostCancelOutcome::Confirmed);
+    let [closed] = report.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(closed.id, task.id);
+    assert_eq!(closed.owner_session_id.as_ref(), Some(&child));
+    assert_eq!(closed.tool_call_id, task.tool_call_id);
     assert_eq!(
-        manager
-            .cancel_agent_turn(&root, &child, Some(&interrupted_turn))
-            .await
-            .unwrap(),
-        tools::HostCancelOutcome::Confirmed
+        closed.provenance.as_ref().unwrap().started_turn_id,
+        interrupted_turn
     );
+    assert_eq!(
+        closed.confirmed_termination(),
+        Some(&tools::TerminationReason::SessionClosed)
+    );
+    assert!(!closed.output_drain_incomplete && !closed.cleanup_unconfirmed);
     let stopped = manager.snapshot(&child).unwrap();
     assert_eq!(stopped.status, AgentStatus::Interrupted);
     assert!(stopped.resident && stopped.resumable);
@@ -3781,12 +3796,22 @@ async fn host_cancel_drops_followups_preserves_background_bash_and_accepts_a_hum
         1,
         "only the note remains"
     );
-    assert!(manager
-        .list_tree_tasks()
-        .await
-        .unwrap()
+    let after = manager.list_tree_tasks().await.unwrap();
+    let current = after
         .iter()
-        .any(|current| { current.id == task.id && current.phase == tools::TaskPhase::Running }));
+        .find(|current| current.id == task.id)
+        .expect("terminal legacy command");
+    assert_eq!(current.owner_session_id, closed.owner_session_id);
+    assert_eq!(
+        current.confirmed_termination(),
+        closed.confirmed_termination()
+    );
+    assert!(fixture
+        .handle
+        .tasks()
+        .unwrap()
+        .record_snapshot(&task.id)
+        .is_none());
     wait_until(|| manager.pending_inbox_len(&root) == 3).await;
     let wait = manager
         .wait_agent(&root, Some(1000), &cancel)

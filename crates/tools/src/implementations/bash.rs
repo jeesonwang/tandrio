@@ -26,7 +26,7 @@ use crate::process_group::{
 };
 use crate::shell_state::{private_state_file, ShellState, READONLY_STARTUP_ENV_KEYS};
 use crate::tasks::{
-    OutputActivity, TaskRegistry, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN,
+    CommandLaunch, OutputActivity, TaskRegistry, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN,
     SNAPSHOT_INTERVAL, STOP_POST_KILL_DRAIN,
 };
 use crate::tool::{
@@ -36,6 +36,22 @@ use crate::tool::{
 use crate::ShellEnvironmentEvidence;
 
 pub const DEFAULT_BACKGROUND_MAX_RUNTIME: Duration = Duration::from_secs(36_000);
+pub(super) const MAX_TIMEOUT_MS: u64 = 300_000;
+
+// The shared lenient parser routes integers through i64. Accept the full u64
+// range for timeouts before applying the tool's cap, preserving older inputs.
+pub(super) fn deserialize_timeout_ms<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if let Some(ms) = value
+        .as_u64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+    {
+        return Ok(Some(ms));
+    }
+    crate::serde_lenient::deserialize_lenient_option_u64(value).map_err(serde::de::Error::custom)
+}
 
 pub(crate) const ANTI_HANG_DEFAULTS: [(&str, &str); 4] = [
     ("TERM", "dumb"),
@@ -54,18 +70,13 @@ pub struct BashArgs {
         description = "The bash command to run (stdin is closed; use non-interactive flags such as -y or --no-pager)."
     )]
     pub command: String,
-    #[serde(
-        default,
-        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_u64"
-    )]
+    #[serde(default, deserialize_with = "deserialize_timeout_ms")]
     #[schemars(
         with = "crate::schema::IntegerSchema",
-        description = "Optional positive timeout in milliseconds (max 300000) shortens the default 10 hour total limit across foreground, background and pipe drain."
+        description = "Total timeout in ms. Omit or pass 0 for the host limit."
     )]
     pub timeout: Option<u64>,
-    #[schemars(
-        description = "One sentence explanation as to why this command needs to be run and how it contributes to the goal."
-    )]
+    #[schemars(description = "Explain in one sentence why this command is needed.")]
     pub description: Option<String>,
     #[serde(
         default,
@@ -73,7 +84,7 @@ pub struct BashArgs {
     )]
     #[schemars(
         with = "crate::schema::IntegerSchema",
-        description = "Wait up to this many milliseconds (default 30000) before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id). Do not append '&' to the command."
+        description = "Foreground wait in ms (default 30000). Use 0 for immediate background execution. Never append '&'."
     )]
     pub block_until_ms: Option<u64>,
 }
@@ -129,7 +140,6 @@ pub struct BashTool {
     pub can_background_bash: bool,
     pub auto_wake: bool,
     pub finish_policy: crate::FinishPolicy,
-    pub service_handoff: bool,
     pub defaults_seeded: AtomicBool,
 }
 
@@ -149,7 +159,6 @@ impl BashTool {
             can_background_bash: true,
             auto_wake: true,
             finish_policy: crate::FinishPolicy::InteractiveRoot,
-            service_handoff: false,
             defaults_seeded: AtomicBool::new(false),
         }
     }
@@ -195,7 +204,6 @@ impl BashTool {
             can_background_bash: self.can_background_bash,
             auto_wake: self.auto_wake,
             finish_policy: self.finish_policy,
-            service_handoff: self.service_handoff,
         }
     }
 
@@ -218,7 +226,7 @@ impl BashTool {
 pub fn clamp_timeout(ms: Option<u64>) -> u64 {
     match ms {
         None | Some(0) => 120_000,
-        Some(ms) => ms.min(300_000),
+        Some(ms) => ms.min(MAX_TIMEOUT_MS),
     }
 }
 
@@ -894,14 +902,11 @@ fn background_prompt(
     deferred: bool,
     summary: String,
 ) -> ToolRunResult {
-    let guidance = match policy.finish_policy {
-        crate::FinishPolicy::InteractiveRoot => "Check terminal status before claiming success.",
-        crate::FinishPolicy::ChildBlock if policy.service_handoff => "For ordinary tasks, wait with get_task_output and check terminal status and exit code. This launch does not grant retention. For a host-authorized service, check readiness, verify the tests, then report its ID and leave it running for handoff. You own it until host commit.",
-        crate::FinishPolicy::HeadlessBlock | crate::FinishPolicy::ChildBlock => "Before reporting in this turn, wait with get_task_output and check terminal status and exit code.",
-    };
+    let guidance = policy.finish_guidance();
     let example = format!(
             "Use get_task_output for {id} with a positive timeout suited to expected duration or timeout:0 for a snapshot. \
-             On suspected_stall, diagnose before waiting again. For a confirmed hang, call kill_task with only task_id and verify the final status."
+             On suspected_stall, inspect output, logs or source. Silence and query deadlines alone cannot prove a hang. \
+             To stop a confirmed hang or close a service you own, call kill_task with only task_id and verify the final status and cleanup."
         );
     let pending = deferred
         .then(|| tasks.stall(id))
@@ -1112,17 +1117,42 @@ fn take_pipes(
     (stdout_task, stderr_task)
 }
 
+fn foreground_leader_reason(exit: &LeaderExit) -> TerminationReason {
+    match exit {
+        LeaderExit::Exited(code) => TerminationReason::Exited(*code),
+        LeaderExit::Signaled(signal) => TerminationReason::Signaled(*signal),
+        LeaderExit::OwnershipLost => TerminationReason::Unknown,
+        LeaderExit::WaitError(error) => TerminationReason::WaitError(error.clone()),
+    }
+}
+
 async fn stop_foreground(
     guard: &mut ChildOwnershipGuard,
     stdout: JoinHandle<Capped>,
     stderr: JoinHandle<Capped>,
     output: &Mutex<String>,
     mut outcome: String,
+    (launch, stop_reason): (CommandLaunch, TerminationReason),
 ) -> (String, String) {
-    let _ = stop_leader(guard).await;
-    let (_, stdout, stderr) = drain_pipes_bounded(stdout, stderr, STOP_POST_KILL_DRAIN).await;
+    let prior_exit = if guard.term_sent() {
+        None
+    } else {
+        poll_leader_unreaped(guard)
+    };
+    let exit = stop_leader(guard).await;
+    let reason = match prior_exit {
+        Some(natural) => foreground_leader_reason(&natural),
+        None if matches!(exit, LeaderExit::Signaled(libc::SIGTERM | libc::SIGKILL)) => stop_reason,
+        None => foreground_leader_reason(&exit),
+    };
+    launch.record_foreground_exit(reason.clone(), true);
+    let (drain_incomplete, stdout, stderr) =
+        drain_pipes_bounded(stdout, stderr, STOP_POST_KILL_DRAIN).await;
+    launch.record_foreground_exit(reason.clone(), drain_incomplete);
     let cleanup = terminate_controlled_pgid(guard, true).await;
-    if reap_leader(guard).is_err() || cleanup.cleanup_unconfirmed {
+    let cleanup_unconfirmed = reap_leader(guard).is_err() || cleanup.cleanup_unconfirmed;
+    launch.finish_foreground(reason, cleanup_unconfirmed, drain_incomplete);
+    if cleanup_unconfirmed {
         outcome.push_str("\ncleanup_unconfirmed: the command may still be running");
     }
     let combined = match (stdout, stderr) {
@@ -1361,6 +1391,20 @@ fn apply_state_dump(state: &Mutex<ShellState>, path: &Path) -> bool {
     };
     let mut guard = state.lock().expect("shell state");
     guard.apply_dump(&bytes)
+}
+
+fn foreground_exit_reason(exit: &CommandExit) -> TerminationReason {
+    if exit.timed_out {
+        TerminationReason::TimedOut
+    } else if exit.cancelled {
+        TerminationReason::SessionClosed
+    } else if let Some(signal) = exit.signal {
+        TerminationReason::Signaled(signal)
+    } else if let Some(code) = exit.code {
+        TerminationReason::Exited(code)
+    } else {
+        TerminationReason::Unknown
+    }
 }
 
 fn fg_result(exit: &CommandExit) -> (bool, String) {
@@ -1624,17 +1668,6 @@ fn announce_terminal(
 }
 
 impl BashTool {
-    fn reserve_task(
-        &self,
-        ctx: &ToolContext,
-    ) -> Result<crate::TaskReservation, crate::tasks::CapacityError> {
-        let reservation = self.tasks.reserve_capacity()?;
-        Ok(match &ctx.task_origin {
-            Some(origin) => reservation.with_origin(origin.clone()),
-            None => reservation,
-        })
-    }
-
     fn retain_task(
         &self,
         handle: Arc<dyn CommandHandle>,
@@ -1642,17 +1675,28 @@ impl BashTool {
         command: &str,
         ctx: &ToolContext,
         status: TaskStatus,
-    ) -> String {
-        self.tasks.retain_external_task_for_call(
+        reservation: CommandLaunch,
+    ) -> Option<String> {
+        let reservation = match reservation {
+            CommandLaunch::Reserved(res) => res,
+            CommandLaunch::ForegroundOnly(receipt) => {
+                receipt.retain_failure(handle, status);
+                return None;
+            }
+        };
+        Some(self.tasks.retain_external_task_for_call(
             command.to_string(),
             handle,
             output,
             status,
-            ctx.call_id.clone(),
-            ctx.task_origin.clone(),
-        )
+            Some(ctx),
+            Some(reservation),
+        ))
     }
 
+    // This failure path must keep the original reservation and handle
+    // together with the tool result and its diagnostic.
+    #[allow(clippy::too_many_arguments)]
     fn retain_unconfirmed(
         &self,
         handle: Arc<dyn CommandHandle>,
@@ -1661,6 +1705,7 @@ impl BashTool {
         ctx: &ToolContext,
         summary: String,
         error: crate::BackendError,
+        reservation: CommandLaunch,
     ) -> ToolRunResult {
         let output = output.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
         {
@@ -1670,11 +1715,21 @@ impl BashTool {
             }
             text.push_str("command completion unconfirmed");
         }
-        let id = self.retain_task(handle, output, command, ctx, TaskStatus::Unconfirmed);
+        let id = self.retain_task(
+            handle,
+            output,
+            command,
+            ctx,
+            TaskStatus::Unconfirmed,
+            reservation,
+        );
         let mut result = backend_failure(summary, "wait for", error);
         result
             .prompt_text
-            .push_str(&format!("\ncommand completion unconfirmed\ntask_id: {id}"));
+            .push_str("\ncommand completion unconfirmed");
+        if let Some(id) = id {
+            result.prompt_text.push_str(&format!("\ntask_id: {id}"));
+        }
         result
     }
 
@@ -1875,6 +1930,89 @@ impl BashTool {
         render_truncated_foreground_prompt(&guard, outcome, &log_outcome)
     }
 
+    // The host can accept cancellation while either the output snapshot or
+    // release is in flight. Keep the reservation until both have settled.
+    async fn release_foreground_command(
+        &self,
+        handle: Arc<dyn CommandHandle>,
+        ctx: &ToolContext,
+        command: &str,
+        reservation: CommandLaunch,
+        completion: Option<&CommandCompletion>,
+        output: Option<&CommandOutput>,
+    ) -> Option<String> {
+        if let Some(completion) = completion {
+            reservation.record_foreground_exit(
+                foreground_exit_reason(&completion.exit),
+                completion.output_failed || output.is_none(),
+            );
+        }
+        // A failed wait does not authorize releasing a still-running
+        // foreground-only handle. The host can retry it on shutdown.
+        let released = (completion.is_some() || matches!(reservation, CommandLaunch::Reserved(_)))
+            && handle.release().await.is_ok();
+        let status = if let Some(completion) = completion {
+            let exit = &completion.exit;
+            let output_failed = completion.output_failed || output.is_none();
+            if released {
+                let reason = foreground_exit_reason(exit);
+                reservation.finish_foreground(reason, false, output_failed);
+                return None;
+            }
+            TaskStatus::CleanupUnconfirmed {
+                code: exit.code,
+                signal: exit.signal,
+                timed_out: exit.timed_out,
+                cancelled: exit.cancelled,
+                output_failed,
+            }
+        } else {
+            TaskStatus::Unconfirmed
+        };
+        let id = self.retain_task(
+            handle,
+            Arc::new(Mutex::new(
+                output.map(command_model_text).unwrap_or_default(),
+            )),
+            command,
+            ctx,
+            status,
+            reservation,
+        );
+        let mut detail = String::from("command cleanup unconfirmed");
+        if let Some(id) = id {
+            detail.push_str(&format!("\ntask_id: {id}"));
+        }
+        Some(detail)
+    }
+
+    async fn failed_announcement(
+        &self,
+        handle: Arc<dyn CommandHandle>,
+        ctx: &ToolContext,
+        command: &str,
+        reservation: CommandLaunch,
+        mut failure: ToolRunResult,
+    ) -> ToolRunResult {
+        handle.request_kill();
+        let completion = handle.wait_completion().await.ok();
+        if let Some(detail) = self
+            .release_foreground_command(
+                handle,
+                ctx,
+                command,
+                reservation,
+                completion.as_ref(),
+                None,
+            )
+            .await
+        {
+            failure.prompt_text.push('\n');
+            failure.prompt_text.push_str(&detail);
+        }
+        failure
+    }
+
     async fn finish_foreground(
         &self,
         handle: Arc<dyn CommandHandle>,
@@ -1882,40 +2020,35 @@ impl BashTool {
         summary: String,
         opts: ForegroundFinish<'_>,
     ) -> ToolRunResult {
-        let exit = completion.exit;
+        let exit = &completion.exit;
         if !opts.read_only_bash && !exit.timed_out && !exit.cancelled {
             if let Some(shell) = &exit.shell {
                 apply_snapshot(&self.state, shell);
                 self.defaults_seeded.store(true, Ordering::Release);
             }
         }
-        let output = handle.output(None).await;
-        let snapshot_failed = output.is_err();
-        let output = output.unwrap_or_else(|_| CommandOutput::empty(crate::OutputView::Snapshot));
-        let cleanup_id = if handle.release().await.is_err() {
-            Some(self.retain_task(
+        opts.reservation
+            .record_foreground_exit(foreground_exit_reason(exit), true);
+        let output = handle.output(None).await.ok();
+        let cleanup_failure = self
+            .release_foreground_command(
                 handle,
-                Arc::new(Mutex::new(command_model_text(&output))),
-                opts.command,
                 opts.ctx,
-                TaskStatus::CleanupUnconfirmed {
-                    code: exit.code,
-                    signal: exit.signal,
-                    timed_out: exit.timed_out,
-                    cancelled: exit.cancelled,
-                    output_failed: completion.output_failed || snapshot_failed,
-                },
-            ))
-        } else {
-            None
-        };
+                opts.command,
+                opts.reservation,
+                Some(&completion),
+                output.as_ref(),
+            )
+            .await;
+        let snapshot_failed = output.is_none();
+        let output = output.unwrap_or_else(|| CommandOutput::empty(crate::OutputView::Snapshot));
         let (mut ok, mut outcome) = if exit.timed_out {
             (
                 false,
                 format!("timeout after {}ms", opts.timeout_ms.unwrap_or(0)),
             )
         } else {
-            fg_result(&exit)
+            fg_result(exit)
         };
         if completion.output_failed {
             ok = false;
@@ -1936,12 +2069,12 @@ impl BashTool {
             summary.push('\n');
             summary.push_str(detail);
         }
-        if let Some(id) = cleanup_id {
+        if let Some(detail) = cleanup_failure {
             ok = false;
             if !outcome.is_empty() {
                 outcome.push_str("; ");
             }
-            outcome.push_str(&format!("command cleanup unconfirmed\ntask_id: {id}"));
+            outcome.push_str(&detail);
         }
         let sink = opts.fg_sink.unwrap_or_else(|| {
             Arc::new(Mutex::new(ForegroundOutputSink::new_foreground(
@@ -2081,7 +2214,7 @@ impl BashTool {
         args: &BashArgs,
         summary: String,
         immediate_bg: bool,
-        reservation: Option<crate::TaskReservation>,
+        reservation: CommandLaunch,
         timeout_ms: u64,
     ) -> ToolRunResult {
         let block_ms = args.block_until_ms.filter(|&ms| ms > 0);
@@ -2152,29 +2285,29 @@ impl BashTool {
                 match self.spawn_external(ctx, bash_cancel, build_spec).await {
                     Ok(handle) => handle,
                     Err(err) => {
-                        if let Some(res) = reservation {
-                            res.release_start_failed();
-                        }
                         return err.into_result(summary);
                     }
                 };
+            reservation.foreground_started();
             let budget_start = fg_sink
                 .lock()
                 .unwrap()
                 .start_external(spawned.as_ref(), dispatched);
             if let Err(err) = announce_terminal(ctx, &spawned) {
-                spawned.request_kill();
-                let _ = spawned.kill().await;
-                let _ = spawned.release().await;
-                if let Some(res) = reservation {
-                    res.release_start_failed();
-                }
-                return backend_spawn_failed(summary, *err);
+                return self
+                    .failed_announcement(
+                        spawned,
+                        ctx,
+                        &args.command,
+                        reservation,
+                        backend_spawn_failed(summary, *err),
+                    )
+                    .await;
             }
             if let Some(block_ms) = block_ms {
                 let deadline_at = budget_start + Duration::from_millis(timeout_ms);
                 let block_at = budget_start + Duration::from_millis(block_ms);
-                let mut reservation = reservation;
+                let mut reservation = Some(reservation);
                 let step = {
                     let completion = spawned.wait_completion();
                     tokio::pin!(completion);
@@ -2218,7 +2351,10 @@ impl BashTool {
                             continue;
                         };
                         let id = self.register_external_background(
-                            reservation.take().expect("block_ms reserves capacity"),
+                            reservation
+                                .take()
+                                .expect("block_ms reserves capacity")
+                                .into_background(),
                             ctx,
                             args,
                             &spawned,
@@ -2257,9 +2393,7 @@ impl BashTool {
                             .await;
                     }
                 };
-                if let Some(res) = reservation {
-                    res.release_foreground_completed();
-                }
+                let reservation = reservation.expect("foreground launch");
                 return match exit_result {
                     Ok(exit) => {
                         self.finish_foreground(
@@ -2272,6 +2406,7 @@ impl BashTool {
                                 timeout_ms: Some(timeout_ms),
                                 read_only_bash: ctx.read_only_bash,
                                 fg_sink: Some(fg_sink),
+                                reservation,
                             },
                         )
                         .await
@@ -2283,12 +2418,16 @@ impl BashTool {
                         ctx,
                         summary,
                         err,
+                        reservation,
                     ),
                 };
             }
             let exit = match spawned.wait_completion().await {
                 Ok(exit) => exit,
                 Err(err) => {
+                    // An inconclusive wait leaves the foreground supervisor
+                    // responsible for stopping the command. Cancellation is idempotent.
+                    supervisor_cancel.cancel();
                     return self.retain_unconfirmed(
                         spawned,
                         live.clone(),
@@ -2296,6 +2435,7 @@ impl BashTool {
                         ctx,
                         summary,
                         err,
+                        reservation,
                     );
                 }
             };
@@ -2310,6 +2450,7 @@ impl BashTool {
                         timeout_ms: Some(timeout_ms),
                         read_only_bash: ctx.read_only_bash,
                         fg_sink: Some(fg_sink),
+                        reservation,
                     },
                 )
                 .await;
@@ -2321,9 +2462,6 @@ impl BashTool {
         {
             Ok(handle) => handle,
             Err(err) => {
-                if let Some(res) = reservation {
-                    res.release_start_failed();
-                }
                 return err.into_result(summary);
             }
         };
@@ -2332,17 +2470,20 @@ impl BashTool {
             .unwrap()
             .start_external(handle.as_ref(), dispatched);
         if let Err(err) = announce_terminal(ctx, &handle) {
-            handle.request_kill();
-            let _ = handle.kill().await;
-            let _ = handle.release().await;
-            if let Some(res) = reservation {
-                res.release_start_failed();
-            }
-            return backend_spawn_failed(summary, *err);
+            reservation.foreground_started();
+            return self
+                .failed_announcement(
+                    handle,
+                    ctx,
+                    &args.command,
+                    reservation,
+                    backend_spawn_failed(summary, *err),
+                )
+                .await;
         }
         let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
         let id = self.register_external_background(
-            reservation.expect("immediate_bg reserves capacity"),
+            reservation.into_background(),
             ctx,
             args,
             &handle,
@@ -2369,19 +2510,13 @@ struct ForegroundFinish<'a> {
     timeout_ms: Option<u64>,
     read_only_bash: bool,
     fg_sink: Option<Arc<Mutex<ForegroundOutputSink>>>,
+    reservation: CommandLaunch,
 }
 
 enum ForegroundExit {
     Leader(LeaderExit),
     TimedOut,
     Cancelled,
-}
-
-enum WaitHandoff {
-    Leader(LeaderExit),
-    TimedOut,
-    Cancelled,
-    Background(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2593,18 +2728,17 @@ impl Tool for BashTool {
             }
         };
         let guidance = self.background_policy().guidance();
-        let scope_hint = "Prefer built-in tools for reading, searching and editing files. Use simple commands with explicit workspace paths and avoid redundant cd or shell wrappers.";
+        let scope_hint = "Prefer built-in file tools. Use explicit workspace paths and avoid redundant cd or shell wrappers.";
         if self.can_background_bash {
             format!(
                 "Run a shell command in a stateful session and return its output.\n\n\
                  Usage notes:\n\
                  - {scope_hint}\n\
-                 - {runs_line} (use non-interactive flags like -y / --no-pager; never launch interactive TUIs or prompts such as `git rebase -i`).\n\
-                 - Timeout: optional ms up to 300000. The default total limit is 10 hours. A positive timeout shortens it across foreground, background and output drain.\n\
-                 - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n\
-                 - Model-visible foreground output is truncated to 16KB (16384 bytes); when truncated and log storage is available, output is saved (up to 64MB) to a log file whose path is shown in the truncation notice (if available, use read_file with offset/limit).\n\
-                 - block_until_ms: 0 starts immediately in background without '&'; positive ms waits first then backgrounds if still running. The default wait is 30000 ms (30 seconds). A suspected stall can return the task ID sooner. {guidance} If available, check status with get_task_output and inspect the reported output_file with read_file.\n\
-                 - Concurrency: AST-verified read-only commands without unsafe startup env overrides (such as BASH_ENV/ENV) may run concurrently without mutating persisted shell state; background tasks release the execution lock."
+                 - {runs_line}. Avoid prompts and TUIs.\n\
+                 - timeout covers foreground, background and output drain. Positive values are capped at 300000 ms and the host limit (default 10 hours). Timeout takes priority over backgrounding. The process group gets SIGTERM then SIGKILL after ~200ms.\n\
+                 - Foreground output limit is 16KB (16384 bytes). See the log path when truncated and log storage is available (up to 64MB). Use read_file with offset/limit.\n\
+                 - After block_until_ms (default 30000) or an earlier stall alert, a running command returns a task ID. Check get_task_output and read_file on output_file when available. {guidance}\n\
+                 - AST-verified read-only commands without unsafe startup overrides (BASH_ENV/ENV) may run concurrently without changing shell state. Background tasks release the execution lock."
             )
             .into()
         } else {
@@ -2613,7 +2747,7 @@ impl Tool for BashTool {
                  Usage notes:\n\
                  - {scope_hint}\n\
                  - {runs_line} (avoid interactive prompts). {guidance}\n\
-                 - Optional timeout in milliseconds (max 300000, default 120000ms).\n\
+                 - Optional timeout in milliseconds, capped at 300000. Omit or pass 0 for 120000ms.\n\
                  - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n\
                  - Model-visible output is truncated to 16KB (16384 bytes); when truncated and log storage is available, output is saved (up to 64MB) to a log file whose path is shown in the truncation notice (if available, use read_file with offset/limit)."
             )
@@ -2718,21 +2852,21 @@ impl Tool for BashTool {
                 .min(u64::MAX as u128) as u64;
             args.timeout
                 .filter(|&ms| ms > 0)
-                .map_or(cap, |ms| ms.min(300_000).min(cap))
+                .map_or(cap, |ms| ms.min(MAX_TIMEOUT_MS).min(cap))
         } else {
             clamp_timeout(args.timeout)
         };
         // Cover both backends, including foreground-only roles and the gap
         // before a process has a registered handle or background reservation.
-        let Some(_admission) = self.tasks.admit_command() else {
+        let Some(admission) = self.tasks.admit_command() else {
             return ShellLaunchError::Cancelled.into_result(summary);
         };
         if ctx.cancel.is_cancelled() {
             return ShellLaunchError::Cancelled.into_result(summary);
         }
         let reservation = if immediate_bg || has_wait {
-            match self.reserve_task(ctx) {
-                Ok(res) => Some(res),
+            match admission.reserve_task(ctx) {
+                Ok(res) => CommandLaunch::Reserved(res),
                 Err(err) => {
                     return ToolRunResult::new(
                         false,
@@ -2742,7 +2876,10 @@ impl Tool for BashTool {
                 }
             }
         } else {
-            None
+            let Ok(receipt) = admission.track_foreground(ctx) else {
+                return ShellLaunchError::Cancelled.into_result(summary);
+            };
+            CommandLaunch::ForegroundOnly(receipt)
         };
 
         if !self.backend.is_native()
@@ -2758,7 +2895,7 @@ impl Tool for BashTool {
         }
 
         if immediate_bg {
-            let reservation = reservation.unwrap();
+            let reservation = reservation.into_background();
             let (guard, rx_stdout, rx_stderr) = match self.spawn_native(ctx, &args.command, None) {
                 Ok(tuple) => tuple,
                 Err(err) => {
@@ -2844,9 +2981,6 @@ impl Tool for BashTool {
             match private_state_file() {
                 Ok(file) => Some(file),
                 Err(err) => {
-                    if let Some(res) = reservation {
-                        res.release_start_failed();
-                    }
                     return ToolRunResult::new(
                         false,
                         format!("failed to create shell state file: {err}"),
@@ -2860,14 +2994,12 @@ impl Tool for BashTool {
             match self.spawn_native(ctx, &args.command, state_path) {
                 Ok(tuple) => tuple,
                 Err(err) => {
-                    if let Some(res) = reservation {
-                        res.release_start_failed();
-                    }
                     return err.into_result(summary);
                 }
             };
 
         let spawned_at = tokio::time::Instant::now();
+        reservation.foreground_started();
         let pgid = guard.pgid();
         let call_id = ctx
             .call_id
@@ -2899,286 +3031,107 @@ impl Tool for BashTool {
         };
         tokio::pin!(deadline_sleep);
 
-        if has_wait {
-            let mut reservation = reservation;
+        let exit = if has_wait {
             let block_at = spawned_at + Duration::from_millis(args.block_until_ms.unwrap());
-            let wait = loop {
+            loop {
                 let trigger = tokio::select! {
                     biased;
-                    _ = ctx.cancel.cancelled() => break WaitHandoff::Cancelled,
-                    _ = self.tasks.native_shutdown_requested() => break WaitHandoff::Cancelled,
-                    _ = &mut deadline_sleep => break WaitHandoff::TimedOut,
-                    res = wait_leader_unreaped(&mut guard, None) => break WaitHandoff::Leader(res),
+                    _ = ctx.cancel.cancelled() => break ForegroundExit::Cancelled,
+                    _ = self.tasks.native_shutdown_requested() => break ForegroundExit::Cancelled,
+                    _ = &mut deadline_sleep => break ForegroundExit::TimedOut,
+                    res = wait_leader_unreaped(&mut guard, None) => break ForegroundExit::Leader(res),
                     _ = foreground_stall(&log_sink, None) => Handoff::Stall,
                     _ = tokio::time::sleep_until(block_at) => Handoff::Limit,
                 };
                 if let Some(exit) = crate::process_group::poll_leader_unreaped(&mut guard) {
-                    break WaitHandoff::Leader(exit);
+                    break ForegroundExit::Leader(exit);
                 }
                 if deadline_at.is_some_and(|at| at <= tokio::time::Instant::now()) {
-                    break WaitHandoff::TimedOut;
+                    break ForegroundExit::TimedOut;
                 }
-                let Some(mut sink) = trigger.claim(&log_sink) else {
-                    continue;
-                };
-                let mut reserved = reservation
-                    .take()
-                    .expect("foreground wait reserves capacity");
-                reserved.activity = sink.activity.take();
-                let id = self.tasks.register_reserved_full(
-                    reserved,
-                    args.command.clone(),
-                    pgid,
-                    output.clone(),
-                    args.description.clone(),
-                    ctx.call_id.clone(),
-                    Some(ctx.cwd.to_string_lossy().to_string()),
-                    crate::TaskRegistration::background(false),
-                );
-                sink.attach_background(&self.tasks, &id);
-                break WaitHandoff::Background(id);
-            };
-            if let Some(res) = reservation {
-                res.release_foreground_completed();
-            }
-            drop(foreground_guard);
-
-            match wait {
-                WaitHandoff::Leader(leader_exit) => {
-                    let drain_cap = self.pipe_drain_timeout;
-                    let remaining = deadline_at
-                        .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
-                        .unwrap_or(drain_cap);
-                    let drain_timeout = drain_cap.min(remaining);
-                    let (drain_incomplete, stdout_opt, stderr_opt, drain_cancelled) =
-                        drain_foreground_pipes(
-                            stdout_task,
-                            stderr_task,
-                            drain_timeout,
-                            &self.tasks,
-                            &ctx.cancel,
-                        )
-                        .await;
-
-                    let (cleanup, cleanup_timed_out, cleanup_cancelled) = if drain_cancelled {
-                        (
-                            terminate_controlled_pgid(&mut guard, true).await,
-                            false,
-                            true,
-                        )
-                    } else {
-                        cleanup_with_deadline(&mut guard, deadline_at, &self.tasks, &ctx.cancel)
-                            .await
+                #[cfg(test)]
+                tests::handoff_term::checkpoint(false).await;
+                let id = {
+                    let Some(mut sink) = trigger.claim(&log_sink) else {
+                        continue;
                     };
-                    let _ = reap_leader(&mut guard);
-
-                    let combined = match (stdout_opt, stderr_opt) {
-                        (Some(out), Some(err)) => combined_output(&out, &err),
-                        _ => output.lock().expect("task output").clone(),
-                    };
-                    let mut notes = Vec::new();
-                    if drain_incomplete {
-                        notes.push("output_drain_incomplete: output may be missing");
-                    }
-                    if cleanup.cleanup_unconfirmed {
-                        notes
-                            .push("cleanup_unconfirmed: descendant cleanup could not be confirmed");
-                    }
-                    let with_notes = |base: String| {
-                        if notes.is_empty() {
-                            base
-                        } else {
-                            format!("{}\n{base}", notes.join("\n"))
-                        }
-                    };
-
-                    if cleanup_cancelled {
-                        drop(state_file);
-                        let prompt = self
-                            .finalize_foreground_prompt(
-                                &log_sink,
-                                combined,
-                                &with_notes("cancelled".into()),
-                                false,
-                            )
-                            .await;
-                        return ToolRunResult::from_outcome(
-                            protocol::InvocationOutcome::Cancelled,
-                            prompt,
-                            summary,
-                        );
-                    }
-
-                    let timed_out_during_drain = cleanup_timed_out
-                        || drain_incomplete
-                            && deadline_at.is_some_and(|at| at <= tokio::time::Instant::now());
-
-                    if timed_out_during_drain {
-                        drop(state_file);
-                        let prompt = self
-                            .finalize_foreground_prompt(
-                                &log_sink,
-                                combined,
-                                &with_notes(format!("timeout after {timeout_ms}ms")),
-                                false,
-                            )
-                            .await;
-                        return ToolRunResult::new(false, prompt, summary);
-                    }
-
-                    match leader_exit {
-                        LeaderExit::Exited(0) => {
-                            self.record_native_state_dump(state_file.take());
-                            let prompt = self
-                                .finalize_foreground_prompt(
-                                    &log_sink,
-                                    combined,
-                                    &with_notes("exit: 0".into()),
-                                    false,
-                                )
-                                .await;
-                            return foreground_result(
-                                !cleanup.cleanup_unconfirmed,
-                                prompt,
-                                summary,
-                                &args.command,
-                                None,
-                            );
-                        }
-                        LeaderExit::Exited(code) => {
-                            self.record_native_state_dump(state_file.take());
-                            let prompt = self
-                                .finalize_foreground_prompt(
-                                    &log_sink,
-                                    combined,
-                                    &with_notes(format!("exit: {code}")),
-                                    false,
-                                )
-                                .await;
-                            return foreground_result(false, prompt, summary, &args.command, None);
-                        }
-                        LeaderExit::Signaled(sig) => {
-                            self.record_native_state_dump(state_file.take());
-                            let prompt = self
-                                .finalize_foreground_prompt(
-                                    &log_sink,
-                                    combined,
-                                    &with_notes(format!("signal: {sig}")),
-                                    false,
-                                )
-                                .await;
-                            return foreground_result(false, prompt, summary, &args.command, None);
-                        }
-                        LeaderExit::OwnershipLost | LeaderExit::WaitError(_) => {
-                            drop(state_file);
-                            let prompt = self
-                                .finalize_foreground_prompt(
-                                    &log_sink,
-                                    combined,
-                                    &with_notes("exit: error".into()),
-                                    false,
-                                )
-                                .await;
-                            return ToolRunResult::new(false, prompt, summary);
-                        }
-                    }
-                }
-                WaitHandoff::TimedOut => {
-                    let (combined, outcome) = stop_foreground(
-                        &mut guard,
-                        stdout_task,
-                        stderr_task,
-                        &output,
-                        format!("timeout after {timeout_ms}ms"),
-                    )
-                    .await;
-                    drop(state_file);
-                    let prompt = self
-                        .finalize_foreground_prompt(&log_sink, combined, &outcome, false)
-                        .await;
-                    return ToolRunResult::new(false, prompt, summary);
-                }
-                WaitHandoff::Cancelled => {
-                    let (combined, outcome) = stop_foreground(
-                        &mut guard,
-                        stdout_task,
-                        stderr_task,
-                        &output,
-                        "cancelled".into(),
-                    )
-                    .await;
-                    drop(state_file);
-                    let prompt = self
-                        .finalize_foreground_prompt(&log_sink, combined, &outcome, false)
-                        .await;
-                    return ToolRunResult::from_outcome(
-                        protocol::InvocationOutcome::Cancelled,
-                        prompt,
-                        summary,
+                    let mut reserved = reservation.into_background();
+                    reserved.activity = sink.activity.take();
+                    let id = self.tasks.register_reserved_full(
+                        reserved,
+                        args.command.clone(),
+                        pgid,
+                        output.clone(),
+                        args.description.clone(),
+                        ctx.call_id.clone(),
+                        Some(ctx.cwd.to_string_lossy().to_string()),
+                        crate::TaskRegistration::background(false),
                     );
-                }
-                WaitHandoff::Background(id) => {
-                    let pump_handle = ctx
-                        .output_pump_slot
-                        .as_ref()
-                        .and_then(|slot| slot.lock().ok()?.take());
-                    let existing = output.lock().expect("task output").clone();
-                    let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
+                    sink.attach_background(&self.tasks, &id);
+                    id
+                };
+                #[cfg(test)]
+                tests::handoff_term::checkpoint(true).await;
+                // Unregister under the signal lock before moving the same
+                // group owner to the waiter. A late stop may still be pending.
+                guard.inherit_foreground_term(foreground_guard.unregister());
+                let pump_handle = ctx
+                    .output_pump_slot
+                    .as_ref()
+                    .and_then(|slot| slot.lock().ok()?.take());
+                let existing = output.lock().expect("task output").clone();
+                let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
 
-                    let tasks_clone = self.tasks.clone();
-                    let pipe_drain_timeout = self.pipe_drain_timeout;
-                    let out_tx = ctx.output.clone();
-                    let waiter_id = id.clone();
-                    let waiter_output = output.clone();
-                    tokio::spawn(async move {
-                        run_background_waiter(
-                            waiter_id,
-                            guard,
-                            stdout_task,
-                            stderr_task,
-                            waiter_output,
-                            deadline_at,
-                            tasks_clone,
-                            pipe_drain_timeout,
-                            pump_handle,
-                            out_tx,
-                            state_file,
-                        )
-                        .await;
-                    });
-
-                    if let Err(error) = self.confirm_background(&id).await {
-                        return ToolRunResult::new(false, error, summary);
-                    }
-                    return background_prompt(
-                        &self.tasks,
-                        &existing,
-                        &id,
-                        output_file.as_deref(),
-                        self.background_policy(),
-                        ctx.sampling_request_id.is_some(),
-                        summary,
+                let tasks_clone = self.tasks.clone();
+                let pipe_drain_timeout = self.pipe_drain_timeout;
+                let out_tx = ctx.output.clone();
+                let waiter_id = id.clone();
+                let waiter_output = output.clone();
+                tokio::spawn(async move {
+                    run_background_waiter(
+                        waiter_id,
+                        guard,
+                        stdout_task,
+                        stderr_task,
+                        waiter_output,
+                        deadline_at,
+                        tasks_clone,
+                        pipe_drain_timeout,
+                        pump_handle,
+                        out_tx,
+                        state_file,
                     )
-                    .with_display(execute_display(
-                        &args.command,
-                        Some(id),
-                        None,
-                    ));
-                }
-            }
-        }
+                    .await;
+                });
 
-        let exit = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => ForegroundExit::Cancelled,
-            _ = self.tasks.native_shutdown_requested() => ForegroundExit::Cancelled,
-            _ = &mut deadline_sleep => ForegroundExit::TimedOut,
-            res = wait_leader_unreaped(&mut guard, None) => ForegroundExit::Leader(res),
+                if let Err(error) = self.confirm_background(&id).await {
+                    return ToolRunResult::new(false, error, summary);
+                }
+                return background_prompt(
+                    &self.tasks,
+                    &existing,
+                    &id,
+                    output_file.as_deref(),
+                    self.background_policy(),
+                    ctx.sampling_request_id.is_some(),
+                    summary,
+                )
+                .with_display(execute_display(&args.command, Some(id), None));
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => ForegroundExit::Cancelled,
+                _ = self.tasks.native_shutdown_requested() => ForegroundExit::Cancelled,
+                _ = &mut deadline_sleep => ForegroundExit::TimedOut,
+                res = wait_leader_unreaped(&mut guard, None) => ForegroundExit::Leader(res),
+            }
         };
-        drop(foreground_guard);
+        guard.inherit_foreground_term(foreground_guard.unregister());
 
         match exit {
             ForegroundExit::Leader(leader_exit) => {
+                reservation.record_foreground_exit(foreground_leader_reason(&leader_exit), true);
                 let drain_cap = self.pipe_drain_timeout;
                 let remaining = deadline_at
                     .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
@@ -3194,6 +3147,10 @@ impl Tool for BashTool {
                     )
                     .await;
 
+                reservation.record_foreground_exit(
+                    foreground_leader_reason(&leader_exit),
+                    drain_incomplete,
+                );
                 let (cleanup, cleanup_timed_out, cleanup_cancelled) = if drain_cancelled {
                     (
                         terminate_controlled_pgid(&mut guard, true).await,
@@ -3203,7 +3160,12 @@ impl Tool for BashTool {
                 } else {
                     cleanup_with_deadline(&mut guard, deadline_at, &self.tasks, &ctx.cancel).await
                 };
-                let _ = reap_leader(&mut guard);
+                let reap_failed = reap_leader(&mut guard).is_err();
+                reservation.finish_foreground(
+                    foreground_leader_reason(&leader_exit),
+                    reap_failed || cleanup.cleanup_unconfirmed,
+                    drain_incomplete,
+                );
 
                 let combined = match (stdout_opt, stderr_opt) {
                     (Some(out), Some(err)) => combined_output(&out, &err),
@@ -3322,6 +3284,7 @@ impl Tool for BashTool {
                     stderr_task,
                     &output,
                     format!("timeout after {timeout_ms}ms"),
+                    (reservation, TerminationReason::TimedOut),
                 )
                 .await;
                 drop(state_file);
@@ -3337,6 +3300,7 @@ impl Tool for BashTool {
                     stderr_task,
                     &output,
                     "cancelled".into(),
+                    (reservation, TerminationReason::SessionClosed),
                 )
                 .await;
                 drop(state_file);
@@ -3360,6 +3324,1016 @@ enum BlockStep {
 mod tests {
     use super::*;
 
+    pub(super) mod handoff_term {
+        use super::*;
+        use tokio::sync::Notify;
+        use tokio::time::{timeout, Instant};
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Order {
+            BeforeRegister,
+            AfterRegister,
+            AfterUnregister,
+            Deadline,
+            ExitSeven,
+            NaturalExit,
+            Descendant,
+        }
+
+        struct Gate {
+            registered: bool,
+            reached: Notify,
+            resume: Notify,
+        }
+
+        tokio::task_local! {
+            static HANDOFF: Arc<Gate>;
+        }
+
+        // Suspend only the selected command, outside the log and registry locks.
+        pub(in crate::implementations::bash) async fn checkpoint(registered: bool) {
+            if let Ok(gate) = HANDOFF.try_with(Arc::clone) {
+                if gate.registered == registered {
+                    gate.reached.notify_one();
+                    gate.resume.notified().await;
+                }
+            }
+        }
+
+        async fn until(mut condition: impl FnMut() -> bool) {
+            timeout(Duration::from_secs(3), async {
+                while !condition() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("native handoff barrier");
+        }
+
+        async fn check(order: Order) {
+            let dir = tempfile::tempdir().unwrap();
+            let leader = dir.path().join("leader");
+            let terms = dir.path().join("terms");
+            let registry = Arc::new(BashRegistry::new());
+            let tasks = Arc::new(TaskRegistry::new());
+            tasks.set_owner_session_id("worker");
+            let mut ctx = ToolContext::new(dir.path().into(), CancellationToken::new())
+                .with_call_id("handoff");
+            ctx.task_origin = Some(crate::TaskOriginRef {
+                origin_session_id: "worker".into(),
+                origin_agent_path: "/root/worker".into(),
+                started_turn_id: "turn".into(),
+                generation: 3,
+            });
+            let tool = BashTool::new(
+                registry.clone(),
+                Arc::new(Mutex::new(ShellState::new(dir.path().into()))),
+                tasks.clone(),
+            );
+            let gate = Arc::new(Gate {
+                registered: order != Order::BeforeRegister,
+                reached: Notify::new(),
+                resume: Notify::new(),
+            });
+            // TERM is recorded but does not end the process. Only the original
+            // grace-period escalation can finish the non-cooperative cases.
+            let command = match order {
+                Order::Descendant => r#"
+                    trap 'exit 7' TERM
+                    sh -c 'trap "echo TERM >> terms" TERM; touch child_ready; while :; do sleep 0.02; done' >/dev/null 2>&1 &
+                    while [ ! -f child_ready ]; do sleep 0.02; done
+                    echo output; echo $$ > leader
+                    while :; do sleep 0.02; done"#,
+                Order::NaturalExit => "trap 'echo TERM >> terms' TERM; echo output; echo $$ > leader; while [ ! -f finish ]; do sleep 0.02; done; exit 7",
+                Order::ExitSeven => "trap 'echo TERM >> terms; exit 7' TERM; echo output; echo $$ > leader; while :; do sleep 0.02; done",
+                _ => "trap 'echo TERM >> terms' TERM; echo output; echo $$ > leader; while :; do sleep 0.02; done",
+            };
+            let args = BashArgs {
+                command: command.into(),
+                block_until_ms: Some(1),
+                timeout: Some(60_000),
+                description: None,
+            };
+            let mut run = Box::pin(HANDOFF.scope(gate.clone(), tool.run(&ctx, args)));
+            tokio::select! {
+                result = &mut run => panic!("no handoff: {result:?}"),
+                _ = gate.reached.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("handoff blocked"),
+            }
+            until(|| {
+                std::fs::read_to_string(&leader).is_ok_and(|s| s.trim().parse::<i32>().is_ok())
+            })
+            .await;
+            let pid: i32 = std::fs::read_to_string(leader)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(pid > 1);
+            assert_eq!(registry.active_calls(), ["handoff"]);
+            assert_eq!(tasks.known_ids().len(), usize::from(gate.registered));
+            let exited = || async {
+                // SAFETY: inspect only this fixture's leader, leaving the
+                // actual wait and reap to the background owner.
+                until(|| unsafe {
+                    let mut info = std::mem::zeroed::<libc::siginfo_t>();
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                    ) == 0
+                        && info.si_pid() == pid
+                        && info.si_code == libc::CLD_EXITED
+                        && info.si_status() == 7
+                })
+                .await;
+            };
+            if order == Order::NaturalExit {
+                std::fs::write(dir.path().join("finish"), "").unwrap();
+                exited().await;
+            }
+            let mut receipt = None;
+            if !matches!(order, Order::AfterUnregister | Order::Deadline) {
+                let pause = tasks.pause_for_cancel();
+                let deadline = Instant::now() + crate::tasks::SHUTDOWN_BUDGET;
+                ctx.cancel.cancel();
+                let mut cleanup =
+                    Box::pin(async move { pause.cancel_owner_until("worker", deadline).await });
+                if gate.registered && order != Order::Descendant {
+                    let id = tasks.known_ids().pop().unwrap();
+                    tokio::select! {
+                        items = &mut cleanup => panic!("early receipt: {items:?}"),
+                        _ = until(|| tasks.stop_reason(&id) == Some(TerminationReason::SessionClosed)) => {}
+                    }
+                }
+                receipt = Some(cleanup);
+            }
+            if order != Order::AfterUnregister {
+                registry.kill();
+                // Do not let the waiter run until the first signal was handled.
+                // Two TERM signals pending at once might otherwise coalesce.
+                if order != Order::NaturalExit {
+                    until(|| std::fs::read_to_string(&terms).is_ok_and(|s| s == "TERM\n")).await;
+                }
+                if matches!(order, Order::ExitSeven | Order::Descendant) {
+                    exited().await;
+                }
+                if order == Order::Deadline {
+                    // Cross the original total deadline before the waiter starts.
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(61)).await;
+                    tokio::time::resume();
+                }
+            }
+            gate.resume.notify_one();
+            let result = timeout(Duration::from_secs(3), run).await.unwrap();
+            assert!(registry.active_calls().is_empty());
+            let ids = tasks.known_ids();
+            let [id] = ids.as_slice() else {
+                panic!("expected one registration: {ids:?}")
+            };
+            assert!(result.prompt_text.contains(id), "{result:?}");
+            if order == Order::AfterUnregister {
+                registry.kill();
+                assert!(!terms.exists());
+                assert_eq!(tasks.kill(id).await, crate::KillOutcome::Killed);
+            }
+            let reason = match order {
+                Order::ExitSeven | Order::NaturalExit | Order::Descendant => {
+                    TerminationReason::Exited(7)
+                }
+                Order::Deadline => TerminationReason::TimedOut,
+                Order::AfterUnregister => TerminationReason::UserStopped,
+                _ => TerminationReason::SessionClosed,
+            };
+            if let Some(receipt) = receipt {
+                if order == Order::Descendant {
+                    // The host has accepted cancellation and issued TERM,
+                    // but the cleanup worker has not taken its first poll.
+                    until(|| {
+                        tasks
+                            .record_snapshot(id)
+                            .unwrap()
+                            .confirmed_termination()
+                            .is_some()
+                    })
+                    .await;
+                }
+                let items = timeout(Duration::from_secs(4), receipt).await.unwrap();
+                let [item] = items.as_slice() else {
+                    panic!("missing or duplicate receipt: {items:?}")
+                };
+                assert_eq!(&item.id, id);
+                assert_eq!(item.confirmed_termination(), Some(&reason));
+                assert!(!item.output_drain_incomplete && !item.cleanup_unconfirmed);
+            }
+            until(|| {
+                tasks
+                    .record_snapshot(id)
+                    .unwrap()
+                    .confirmed_termination()
+                    .is_some()
+            })
+            .await;
+            let item = tasks.record_snapshot(id).unwrap();
+            assert_eq!(item.owner_session_id.as_deref(), Some("worker"));
+            assert_eq!(item.provenance, ctx.task_origin);
+            assert_eq!(item.tool_call_id, ctx.call_id);
+            assert_eq!(item.confirmed_termination(), Some(&reason));
+            assert!(!item.output_drain_incomplete && !item.cleanup_unconfirmed);
+            assert!(tasks.snapshot(id).unwrap().output.contains("output"));
+            assert!(item.needs_model_delivery && item.delivery.is_none());
+            // SAFETY: signal zero probes only the process group of our command.
+            assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+            if order == Order::NaturalExit {
+                assert!(!terms.exists());
+            } else {
+                assert_eq!(std::fs::read_to_string(terms).unwrap(), "TERM\n");
+            }
+        }
+
+        #[tokio::test]
+        async fn bg_p1_native_handoff_term_natural_exit_before_cancel() {
+            check(Order::NaturalExit).await;
+        }
+
+        #[tokio::test]
+        async fn bg_p1_native_handoff_term_descendant_after_leader_exit() {
+            check(Order::Descendant).await;
+        }
+
+        #[tokio::test]
+        async fn bg_p1_native_handoff_term_before_registration() {
+            check(Order::BeforeRegister).await;
+        }
+
+        #[tokio::test]
+        async fn bg_p1_native_handoff_term_after_registration() {
+            check(Order::AfterRegister).await;
+        }
+
+        #[tokio::test]
+        async fn bg_p1_native_handoff_term_first_stop_after_unregister() {
+            check(Order::AfterUnregister).await;
+        }
+
+        #[tokio::test]
+        async fn bg_p1_native_handoff_term_original_deadline() {
+            check(Order::Deadline).await;
+        }
+
+        #[tokio::test]
+        async fn bg_p1_native_handoff_term_exit_seven() {
+            check(Order::ExitSeven).await;
+        }
+    }
+
+    mod restricted_foreground {
+        use super::*;
+        use crate::tasks::{MAX_ACTIVE_TASKS, MAX_UNDELIVERED_TASKS, SHUTDOWN_BUDGET};
+        use crate::{TaskOrigin, TaskPhase, ToolBridge};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+        use tokio::time::{timeout, timeout_at, Instant};
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Case {
+            Starting,
+            Running,
+            Exited,
+            OutputFailed,
+            ReleaseFailed,
+            WaitFailed,
+            LateRelease,
+            LateStart,
+            Success,
+        }
+
+        #[derive(Default)]
+        struct Gates {
+            spawning: Notify,
+            start: Notify,
+            waiting: Notify,
+            exit: Notify,
+            releasing: Notify,
+            release: Notify,
+            spawns: AtomicUsize,
+            waits: AtomicUsize,
+            stops: AtomicUsize,
+            outputs: AtomicUsize,
+            releases: AtomicUsize,
+        }
+
+        struct Backend(Case, Arc<Gates>);
+        struct Handle(Case, Arc<Gates>, CancellationToken);
+
+        #[async_trait]
+        impl CommandBackend for Backend {
+            async fn spawn(
+                &self,
+                spec: CommandSpec,
+                cancel: CancellationToken,
+            ) -> crate::BackendResult<Arc<dyn CommandHandle>> {
+                assert_eq!(spec.owner.session_id, "worker");
+                assert_eq!(spec.deadline, Duration::from_secs(120));
+                assert!(spec.live_output.is_none());
+                assert_eq!(self.1.spawns.fetch_add(1, Ordering::SeqCst), 0);
+                self.1.spawning.notify_one();
+                // Admission succeeded, but the backend has not returned the handle.
+                self.1.start.notified().await;
+                Ok(Arc::new(Handle(self.0, self.1.clone(), cancel)))
+            }
+        }
+
+        #[async_trait]
+        impl CommandHandle for Handle {
+            async fn wait(&self) -> crate::BackendResult<CommandExit> {
+                self.1.waiting.notify_one();
+                let natural = matches!(self.0, Case::Exited | Case::Success);
+                if natural {
+                    self.1.exit.notified().await;
+                } else {
+                    self.2.cancelled().await;
+                    if self.1.waits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        assert_eq!(self.1.stops.fetch_add(1, Ordering::SeqCst), 0);
+                        if self.0 == Case::WaitFailed {
+                            return Err(crate::BackendError::io("wait failed"));
+                        }
+                    } else {
+                        assert!(self.0 == Case::WaitFailed);
+                    }
+                }
+                Ok(CommandExit {
+                    code: natural.then_some(if self.0 == Case::Exited { 7 } else { 0 }),
+                    signal: None,
+                    timed_out: false,
+                    cancelled: !natural,
+                    shell: None,
+                })
+            }
+
+            async fn output(
+                &self,
+                _: Option<crate::OutputCursor>,
+            ) -> crate::BackendResult<CommandOutput> {
+                assert_eq!(self.1.outputs.fetch_add(1, Ordering::SeqCst), 0);
+                if self.0 == Case::OutputFailed {
+                    return Err(crate::BackendError::io("snapshot failed"));
+                }
+                let mut output = CommandOutput::empty(crate::OutputView::Snapshot);
+                output.stdout = b"compile output".to_vec();
+                output.stdout_total = output.stdout.len();
+                output.budget = 1024;
+                Ok(output)
+            }
+
+            fn request_kill(&self) {
+                panic!("the foreground cancellation token already owns the stop");
+            }
+
+            async fn kill(&self) -> crate::BackendResult<()> {
+                panic!("duplicate foreground signal");
+            }
+
+            async fn release(&self) -> crate::BackendResult<()> {
+                let attempt = self.1.releases.fetch_add(1, Ordering::SeqCst);
+                if attempt == 1 && self.0 == Case::ReleaseFailed {
+                    // An explicit host shutdown retries only the failed release.
+                    return Ok(());
+                }
+                assert_eq!(attempt, 0);
+                self.1.releasing.notify_one();
+                self.1.release.notified().await;
+                if self.0 == Case::ReleaseFailed {
+                    return Err(crate::BackendError::io("release failed"));
+                }
+                Ok(())
+            }
+        }
+
+        fn fixture(case: Case) -> (ToolBridge, ToolContext, Arc<Gates>) {
+            let gates = Arc::new(Gates::default());
+            let bridge = ToolBridge::mvp_with(
+                None,
+                Arc::new(Backend(case, gates.clone())),
+                crate::FileOpLock::new(),
+            )
+            .with_can_background_bash(false);
+            bridge.bind_owner_session_id("worker");
+            assert!(!bridge.can_background_bash());
+            assert!(!bridge.contains("get_task_output") && !bridge.contains("kill_task"));
+            let mut ctx = ToolContext::new(std::env::temp_dir(), CancellationToken::new());
+            ctx.execution_owner.session_id = "worker".into();
+            ctx.task_origin = Some(crate::TaskOriginRef {
+                origin_session_id: "worker".into(),
+                origin_agent_path: "/root/worker".into(),
+                started_turn_id: "active".into(),
+                generation: 3,
+            });
+            (bridge, ctx, gates)
+        }
+
+        async fn run(bridge: &ToolBridge, ctx: &ToolContext) -> ToolRunResult {
+            bridge
+                .call(
+                    ctx.clone(),
+                    "bash",
+                    serde_json::json!({"command":"compile"}),
+                    "fg",
+                )
+                .await
+        }
+
+        async fn cancel(case: Case) {
+            let (bridge, ctx, gates) = fixture(case);
+            let tasks = &bridge.tasks;
+            let (sink, mut events) = crate::TaskEventSink::channel();
+            tasks.set_event_sink(sink);
+            let mut command = Box::pin(run(&bridge, &ctx));
+            let starting = matches!(case, Case::Starting | Case::LateStart);
+            let late = matches!(case, Case::LateStart | Case::LateRelease);
+            let stage = if starting {
+                &gates.spawning
+            } else {
+                gates.start.notify_one();
+                if case == Case::Exited {
+                    // Exit 7 and the output snapshot win before cancellation.
+                    gates.exit.notify_one();
+                    &gates.releasing
+                } else {
+                    &gates.waiting
+                }
+            };
+            tokio::select! {
+                result = &mut command => panic!("premature foreground return: {result:?}"),
+                _ = stage.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("backend not reached"),
+            }
+            assert_eq!(gates.spawns.load(Ordering::SeqCst), 1);
+            assert!(!tasks.has_active_tasks());
+            assert_eq!(tasks.undelivered_count(), 0);
+            assert!(tasks.known_ids().is_empty());
+            let pause = tasks.pause_for_cancel();
+            let deadline = Instant::now() + SHUTDOWN_BUDGET;
+            let mut receipt = Box::pin(pause.cancel_owner_until("worker", deadline));
+            ctx.cancel.cancel();
+            if starting {
+                tokio::select! {
+                    biased;
+                    rows = &mut receipt => panic!("receipt skipped pending start: {rows:?}"),
+                    _ = std::future::ready(()) => {}
+                }
+                if !late {
+                    gates.start.notify_one();
+                }
+            }
+            if !matches!(case, Case::Exited | Case::LateStart) {
+                tokio::select! {
+                    result = &mut command => panic!("command returned before release: {result:?}"),
+                    _ = gates.releasing.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("stop not observed"),
+                }
+            }
+            if case != Case::Exited {
+                // Hold cleanup long enough to distinguish a pending receipt
+                // from one issued immediately at cancellation.
+                assert!(timeout(Duration::from_millis(100), &mut receipt)
+                    .await
+                    .is_err());
+            }
+            assert!(!tasks.has_active_tasks());
+            assert_eq!(tasks.undelivered_count(), 0);
+            let (items, result) = if late {
+                let items = timeout_at(deadline + Duration::from_millis(5), &mut receipt)
+                    .await
+                    .expect("cancellation budget was extended");
+                assert!(Instant::now() >= deadline);
+                drop(receipt);
+                drop(pause);
+                if starting {
+                    gates.start.notify_one();
+                }
+                gates.release.notify_one();
+                let result = timeout(Duration::from_secs(1), &mut command).await.unwrap();
+                (items, result)
+            } else {
+                gates.release.notify_one();
+                let result = timeout(Duration::from_secs(1), &mut command).await.unwrap();
+                let items = timeout_at(deadline, &mut receipt).await.unwrap();
+                assert!(Instant::now() < deadline);
+                (items, result)
+            };
+            let [item] = items.as_slice() else {
+                panic!("expected exactly one restricted foreground receipt: {items:?}");
+            };
+            assert_eq!(item.owner_session_id.as_deref(), Some("worker"));
+            assert_eq!(item.tool_call_id.as_deref(), Some("fg"));
+            assert_eq!(item.provenance, ctx.task_origin);
+            assert_eq!(item.origin, TaskOrigin::CleanupOnly);
+            assert!(!item.id.is_empty() && !item.detached);
+            assert!(!item.needs_model_delivery && item.delivery.is_none());
+            assert_eq!(
+                item.cleanup_unconfirmed,
+                late || case == Case::ReleaseFailed
+            );
+            assert_eq!(item.output_drain_incomplete, case == Case::OutputFailed);
+            if late {
+                assert_eq!(
+                    item.phase,
+                    if starting {
+                        TaskPhase::Starting
+                    } else {
+                        TaskPhase::Draining
+                    }
+                );
+                assert_eq!(
+                    item.termination,
+                    (!starting).then_some(TerminationReason::SessionClosed)
+                );
+                assert!(item.confirmed_termination().is_none());
+                assert!(item.finished_at_ms.is_none());
+            } else {
+                let reason = if case == Case::Exited {
+                    TerminationReason::Exited(7)
+                } else {
+                    TerminationReason::SessionClosed
+                };
+                assert_eq!(item.phase, TaskPhase::Terminal);
+                assert_eq!(item.termination.as_ref(), Some(&reason));
+                assert!(item.finished_at_ms.is_some());
+                assert_eq!(
+                    item.confirmed_termination(),
+                    (!item.cleanup_unconfirmed).then_some(&reason)
+                );
+            }
+            assert!(!result.ok);
+            if case == Case::Exited {
+                assert!(result.prompt_text.contains("exit: 7"));
+            } else {
+                assert_eq!(result.outcome, protocol::InvocationOutcome::Cancelled);
+            }
+            assert_eq!(
+                result.prompt_text.contains("compile output"),
+                case != Case::OutputFailed
+            );
+            assert_eq!(
+                gates.stops.load(Ordering::SeqCst),
+                usize::from(case != Case::Exited)
+            );
+            assert_eq!(gates.outputs.load(Ordering::SeqCst), 1);
+            assert_eq!(gates.releases.load(Ordering::SeqCst), 1);
+            assert!(!tasks.has_active_tasks());
+            assert_eq!(tasks.undelivered_count(), 0);
+            assert!(tasks.known_ids().is_empty());
+            assert!(!result.prompt_text.contains(&item.id));
+            assert!(!result.prompt_text.contains("task_id:"));
+            assert!(tasks.snapshot(&item.id).is_none() && tasks.stop_notify(&item.id).is_none());
+            if case == Case::ReleaseFailed {
+                let cleanup = tasks.shutdown_all_bounded(SHUTDOWN_BUDGET).await;
+                assert!(cleanup.cleanup_unconfirmed_task_ids.is_empty() && !cleanup.timed_out);
+                assert_eq!(gates.releases.load(Ordering::SeqCst), 2);
+                assert_eq!(gates.stops.load(Ordering::SeqCst), 1);
+                assert!(item.cleanup_unconfirmed && item.confirmed_termination().is_none());
+                assert!(tasks.known_ids().is_empty());
+            }
+            assert!(!tasks.retainable(&item.id) && !tasks.received_service(&item.id));
+            assert!(tasks.incoming_handoffs("worker").handoffs.is_empty());
+            assert!(tasks.stall_round(&item.id).is_none());
+            assert!(
+                events.try_recv().is_err(),
+                "foreground receipt emitted a task event"
+            );
+            assert!(!bridge.contains("get_task_output") && !bridge.contains("kill_task"));
+        }
+
+        #[tokio::test]
+        async fn bg_p1_restricted_fg_native_sends_term_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let started = dir.path().join("ready");
+            let terms = dir.path().join("terms");
+            let registry = Arc::new(BashRegistry::new());
+            let tasks = Arc::new(TaskRegistry::new());
+            tasks.set_owner_session_id("worker");
+            let ctx =
+                ToolContext::new(dir.path().into(), CancellationToken::new()).with_call_id("fg");
+            let tool = BashTool::new(
+                registry.clone(),
+                Arc::new(Mutex::new(ShellState::new(dir.path().into()))),
+                tasks.clone(),
+            )
+            .with_can_background_bash(false);
+            // Ignore TERM until the supervisor escalates. Hold the Rust waiter
+            // between the host's first TERM and its own cancellation branch
+            // so two TERM deliveries cannot coalesce in the kernel.
+            let mut run = Box::pin(tool.run(&ctx, BashArgs {
+                command: "trap 'echo TERM >> terms' TERM; touch ready; while :; do sleep 0.02; done".into(),
+                block_until_ms: None, timeout: None, description: None,
+            }));
+            let marker = |path: std::path::PathBuf| async move {
+                timeout(Duration::from_secs(5), async {
+                    while !path.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("missing shell barrier");
+            };
+            tokio::select! {
+                result = &mut run => panic!("early exit {result:?}"),
+                _ = marker(started) => {}
+            }
+            assert_eq!(registry.active_calls(), ["fg"]);
+            let pause = tasks.pause_for_cancel();
+            let deadline = Instant::now() + SHUTDOWN_BUDGET;
+            ctx.cancel.cancel();
+            registry.kill();
+            marker(terms.clone()).await;
+            registry.kill(); // Redelivery must reuse the same stop.
+            let result = timeout_at(deadline, run).await.unwrap();
+            assert_eq!(result.outcome, protocol::InvocationOutcome::Cancelled);
+            let items = pause.cancel_owner_until("worker", deadline).await;
+            assert_eq!(items.len(), 1);
+            assert_eq!(
+                items[0].confirmed_termination(),
+                Some(&TerminationReason::SessionClosed)
+            );
+            assert!(registry.active_calls().is_empty());
+            assert_eq!(std::fs::read_to_string(terms).unwrap(), "TERM\n");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bg_p1_restricted_fg_backend_wait_error_stays_private() {
+            let (bridge, ctx, gates) = fixture(Case::WaitFailed);
+            let tasks = &bridge.tasks;
+            gates.start.notify_one();
+            let mut command = Box::pin(run(&bridge, &ctx));
+            tokio::select! {
+                _ = &mut command => panic!("wait not reached"),
+                _ = gates.waiting.notified() => {}
+            }
+            let pause = tasks.pause_for_cancel();
+            let deadline = Instant::now() + SHUTDOWN_BUDGET;
+            assert!(pause
+                .cancel_owner_until("sibling", deadline)
+                .await
+                .is_empty());
+            assert_eq!(gates.stops.load(Ordering::SeqCst), 0);
+            ctx.cancel.cancel();
+            let result = timeout_at(deadline, command).await.unwrap();
+            let items = pause.cancel_owner_until("worker", deadline).await;
+            let [item] = items.as_slice() else {
+                panic!("{items:?}")
+            };
+            assert!(item.cleanup_unconfirmed && item.termination.is_none());
+            assert_eq!(item.provenance, ctx.task_origin);
+            assert!(!result.ok && !result.prompt_text.contains("task_id:"));
+            assert!(tasks.known_ids().is_empty() && !tasks.has_active_tasks());
+            assert_eq!(tasks.undelivered_count(), 0);
+            assert_eq!(gates.releases.load(Ordering::SeqCst), 0);
+            let no_time = tasks.shutdown_all_bounded(Duration::ZERO).await;
+            assert!(no_time.timed_out);
+            assert_eq!(no_time.cleanup_unconfirmed_task_ids, [item.id.clone()]);
+            assert_eq!(gates.waits.load(Ordering::SeqCst), 1);
+            gates.release.notify_one();
+            let (first, second) = tokio::join!(
+                tasks.shutdown_all_bounded(SHUTDOWN_BUDGET),
+                tasks.shutdown_all_bounded(SHUTDOWN_BUDGET)
+            );
+            assert!(
+                first.cleanup_unconfirmed_task_ids.is_empty()
+                    && second.cleanup_unconfirmed_task_ids.is_empty()
+            );
+            assert_eq!(gates.waits.load(Ordering::SeqCst), 2);
+            assert_eq!(gates.releases.load(Ordering::SeqCst), 1);
+            assert_eq!(gates.stops.load(Ordering::SeqCst), 1);
+            assert!(item.cleanup_unconfirmed && item.confirmed_termination().is_none());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bg_p1_restricted_fg_backend_cancel_during_start() {
+            cancel(Case::Starting).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bg_p1_restricted_fg_backend_cancel_running_waits_for_release() {
+            cancel(Case::Running).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bg_p1_restricted_fg_backend_exit_before_cancel_preserves_seven() {
+            cancel(Case::Exited).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bg_p1_restricted_fg_backend_output_failure() {
+            cancel(Case::OutputFailed).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bg_p1_restricted_fg_backend_release_failure() {
+            cancel(Case::ReleaseFailed).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bg_p1_restricted_fg_backend_start_after_deadline() {
+            cancel(Case::LateStart).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bg_p1_restricted_fg_backend_release_after_deadline() {
+            cancel(Case::LateRelease).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bg_p1_restricted_fg_backend_full_background_capacity() {
+            for (active, pending) in [
+                (MAX_ACTIVE_TASKS, MAX_ACTIVE_TASKS),
+                (0, MAX_UNDELIVERED_TASKS),
+                (MAX_ACTIVE_TASKS, MAX_UNDELIVERED_TASKS),
+            ] {
+                let (bridge, ctx, gates) = fixture(Case::Success);
+                let tasks = &bridge.tasks;
+                for i in 0..pending {
+                    let id = tasks.register_reserved(
+                        tasks.reserve_capacity().unwrap(),
+                        "existing".into(),
+                        0,
+                        Default::default(),
+                        None,
+                    );
+                    if i < pending - active {
+                        tasks.commit_terminal(
+                            &id,
+                            TerminationReason::Exited(0),
+                            false,
+                            false,
+                            None,
+                        );
+                    }
+                }
+                let ids = tasks.known_ids();
+                let (sink, mut events) = crate::TaskEventSink::channel();
+                tasks.set_event_sink(sink);
+                let check = || {
+                    assert_eq!(tasks.known_ids(), ids);
+                    assert_eq!(tasks.running_snapshots().len(), active);
+                    assert_eq!(tasks.has_active_tasks(), active != 0);
+                    assert_eq!(tasks.undelivered_count(), pending);
+                    let expected = if active == MAX_ACTIVE_TASKS {
+                        crate::CapacityError::TooManyActive(active)
+                    } else {
+                        crate::CapacityError::TooManyUndelivered(pending)
+                    };
+                    assert_eq!(tasks.reserve_capacity().err(), Some(expected));
+                };
+                check();
+                let mut command = Box::pin(run(&bridge, &ctx));
+                for (stage, advance) in [
+                    (&gates.spawning, &gates.start),
+                    (&gates.waiting, &gates.exit),
+                    (&gates.releasing, &gates.release),
+                ] {
+                    tokio::select! {
+                        result = &mut command => panic!("premature return at capacity: {result:?}"),
+                        _ = stage.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("backend not reached"),
+                    }
+                    check();
+                    advance.notify_one();
+                }
+                let result = timeout(Duration::from_secs(1), command).await.unwrap();
+                assert!(result.ok && result.prompt_text.contains("compile output"));
+                assert!(!result.prompt_text.contains("task_id:"));
+                assert_eq!(gates.spawns.load(Ordering::SeqCst), 1);
+                assert_eq!(gates.stops.load(Ordering::SeqCst), 0);
+                assert_eq!(gates.outputs.load(Ordering::SeqCst), 1);
+                assert_eq!(gates.releases.load(Ordering::SeqCst), 1);
+                check();
+                assert!(events.try_recv().is_err());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p1_review_cancel_foreground_waits_for_release() {
+        cancel_foreground_at_release(ForegroundOrder::Confirmed).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p1_review_cancel_foreground_release_outlives_budget() {
+        cancel_foreground_at_release(ForegroundOrder::Late).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p1_review_cancel_foreground_preserves_exit_before_first_poll() {
+        cancel_foreground_at_release(ForegroundOrder::ExitedFirst).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p1_review_cancel_foreground_failed_release_keeps_one_id() {
+        cancel_foreground_at_release(ForegroundOrder::Failed).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ForegroundOrder {
+        Confirmed,
+        Late,
+        ExitedFirst,
+        Failed,
+    }
+
+    async fn cancel_foreground_at_release(order: ForegroundOrder) {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+        use tokio::time::{timeout, timeout_at, Instant};
+
+        struct Backend(Arc<Handle>);
+        struct Handle {
+            order: ForegroundOrder,
+            waiting: Notify,
+            releasing: Notify,
+            allow_release: Notify,
+            releases: AtomicUsize,
+            started_at: Instant,
+            stopped: Mutex<Option<CancellationToken>>,
+        }
+        #[async_trait]
+        impl CommandBackend for Backend {
+            async fn spawn(
+                &self,
+                _: CommandSpec,
+                cancel: CancellationToken,
+            ) -> crate::BackendResult<Arc<dyn CommandHandle>> {
+                assert!(self.0.stopped.lock().unwrap().replace(cancel).is_none());
+                Ok(self.0.clone())
+            }
+        }
+        #[async_trait]
+        impl CommandHandle for Handle {
+            fn started_at(&self) -> Option<Instant> {
+                Some(self.started_at)
+            }
+            async fn wait(&self) -> crate::BackendResult<CommandExit> {
+                let stopped = self.stopped.lock().unwrap().as_ref().unwrap().clone();
+                self.waiting.notify_one();
+                stopped.cancelled().await;
+                // An already reaped process can win the stop race.
+                let natural = self.order == ForegroundOrder::ExitedFirst;
+                Ok(CommandExit {
+                    code: natural.then_some(7),
+                    signal: None,
+                    timed_out: false,
+                    cancelled: !natural,
+                    shell: None,
+                })
+            }
+            async fn output(
+                &self,
+                _: Option<crate::OutputCursor>,
+            ) -> crate::BackendResult<CommandOutput> {
+                Ok(CommandOutput::empty(crate::OutputView::Snapshot))
+            }
+            fn request_kill(&self) {
+                panic!("the foreground cancellation token already stopped the process");
+            }
+            async fn kill(&self) -> crate::BackendResult<()> {
+                panic!("duplicate foreground stop");
+            }
+            async fn release(&self) -> crate::BackendResult<()> {
+                assert_eq!(self.releases.fetch_add(1, Ordering::SeqCst), 0);
+                self.releasing.notify_one();
+                self.allow_release.notified().await;
+                if self.order == ForegroundOrder::Failed {
+                    return Err(crate::BackendError::denied("release unconfirmed"));
+                }
+                Ok(())
+            }
+        }
+
+        let handle = Arc::new(Handle {
+            order,
+            waiting: Notify::new(),
+            releasing: Notify::new(),
+            allow_release: Notify::new(),
+            releases: AtomicUsize::new(0),
+            started_at: Instant::now(),
+            stopped: Mutex::new(None),
+        });
+        let tasks = Arc::new(TaskRegistry::new());
+        tasks.set_owner_session_id("worker");
+        let cwd = std::env::temp_dir();
+        let mut ctx = ToolContext::new(cwd.clone(), CancellationToken::new()).with_call_id("fg");
+        ctx.task_origin = Some(crate::TaskOriginRef {
+            origin_session_id: "worker".into(),
+            origin_agent_path: "/root/worker".into(),
+            started_turn_id: "active".into(),
+            generation: 3,
+        });
+        let tool = BashTool::new(
+            Arc::new(BashRegistry::new()),
+            Arc::new(Mutex::new(ShellState::new(cwd))),
+            tasks.clone(),
+        )
+        .with_backend(Arc::new(Backend(handle.clone())))
+        .with_can_background_bash(true);
+        let run = tool.run(
+            &ctx,
+            BashArgs {
+                command: "compile".into(),
+                description: None,
+                block_until_ms: Some(30_000),
+                timeout: None,
+            },
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            _ = &mut run => panic!("command returned before the backend wait"),
+            _ = handle.waiting.notified() => {}
+        }
+        assert!(tasks.known_ids().is_empty());
+        let pause = tasks.pause_for_cancel();
+        let deadline = Instant::now() + crate::SHUTDOWN_BUDGET;
+        let mut receipt = Box::pin(pause.cancel_owner_until("worker", deadline));
+        if order != ForegroundOrder::ExitedFirst {
+            tokio::select! {
+                biased;
+                _ = &mut receipt => panic!("receipt omitted the running foreground command"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        ctx.cancel.cancel();
+        tokio::select! {
+            _ = &mut run => panic!("command returned before release"),
+            _ = handle.releasing.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("foreground stop not received"),
+        }
+        assert!(tasks.running_snapshots().is_empty());
+        if order != ForegroundOrder::ExitedFirst {
+            tokio::select! {
+                biased;
+                records = &mut receipt => panic!("receipt preceded release confirmation: {records:?}"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        let (items, result) = if order == ForegroundOrder::Late {
+            let items = timeout_at(deadline + Duration::from_millis(5), &mut receipt)
+                .await
+                .unwrap();
+            assert!(Instant::now() >= deadline);
+            drop(receipt);
+            drop(pause);
+            handle.allow_release.notify_one();
+            (
+                items,
+                timeout(Duration::from_secs(1), &mut run).await.unwrap(),
+            )
+        } else {
+            handle.allow_release.notify_one();
+            let result = timeout(Duration::from_secs(1), &mut run).await.unwrap();
+            let items = timeout_at(deadline + Duration::from_millis(5), &mut receipt)
+                .await
+                .unwrap();
+            assert!(Instant::now() < deadline);
+            (items, result)
+        };
+        assert!(!result.ok);
+        assert_eq!(handle.releases.load(Ordering::SeqCst), 1);
+        let [item] = items.as_slice() else {
+            panic!("missing or duplicate foreground receipt: {items:?}")
+        };
+        assert_eq!(item.owner_session_id.as_deref(), Some("worker"));
+        assert_eq!(item.provenance, ctx.task_origin);
+        assert_eq!(item.tool_call_id, ctx.call_id);
+        assert!(!item.id.is_empty() && item.delivery.is_none());
+        if order == ForegroundOrder::Failed {
+            assert!(item.cleanup_unconfirmed);
+            assert_eq!(tasks.known_ids(), vec![item.id.clone()]);
+            assert!(result.prompt_text.contains(&item.id));
+        } else {
+            assert!(
+                tasks.known_ids().is_empty(),
+                "foreground completion must not create a background job"
+            );
+            match order {
+                ForegroundOrder::Late => assert!(item.cleanup_unconfirmed),
+                ForegroundOrder::ExitedFirst => assert_eq!(
+                    item.confirmed_termination(),
+                    Some(&TerminationReason::Exited(7))
+                ),
+                ForegroundOrder::Confirmed => assert_eq!(
+                    item.confirmed_termination(),
+                    Some(&TerminationReason::SessionClosed)
+                ),
+                ForegroundOrder::Failed => unreachable!(),
+            }
+        }
+    }
+
     #[test]
     fn bg_p0_reliable_output_foreground_deadline() {
         for (timeout, block, foreground) in [
@@ -3381,6 +4355,142 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn bg_p0_clock_bash_timeout_clamps_without_extending_handoff() {
+        struct Backend {
+            expected: Duration,
+            foreground_only: bool,
+        }
+        struct Handle {
+            stopped: CancellationToken,
+            deadline: Option<Duration>,
+        }
+
+        #[async_trait]
+        impl CommandBackend for Backend {
+            async fn spawn(
+                &self,
+                spec: CommandSpec,
+                cancel: CancellationToken,
+            ) -> crate::BackendResult<Arc<dyn CommandHandle>> {
+                assert_eq!(spec.deadline, self.expected);
+                Ok(Arc::new(Handle {
+                    stopped: cancel,
+                    // Foreground-only execution delegates the timer to the backend.
+                    // Otherwise require the host itself to request termination.
+                    deadline: self.foreground_only.then_some(spec.deadline),
+                }))
+            }
+        }
+
+        #[async_trait]
+        impl CommandHandle for Handle {
+            fn output_monitoring(&self) -> crate::OutputMonitoring {
+                crate::OutputMonitoring::Stream
+            }
+            async fn output(
+                &self,
+                _: Option<crate::OutputCursor>,
+            ) -> crate::BackendResult<CommandOutput> {
+                Ok(CommandOutput::empty(crate::OutputView::Snapshot))
+            }
+            async fn wait(&self) -> crate::BackendResult<CommandExit> {
+                if let Some(deadline) = self.deadline {
+                    tokio::time::sleep(deadline).await;
+                } else {
+                    self.stopped.cancelled().await;
+                }
+                Ok(CommandExit {
+                    code: None,
+                    signal: None,
+                    timed_out: self.deadline.is_some(),
+                    cancelled: self.stopped.is_cancelled(),
+                    shell: None,
+                })
+            }
+            fn request_kill(&self) {
+                self.stopped.cancel();
+            }
+            async fn kill(&self) -> crate::BackendResult<()> {
+                self.request_kill();
+                Ok(())
+            }
+            async fn release(&self) -> crate::BackendResult<()> {
+                Ok(())
+            }
+        }
+
+        // (timeout, foreground wait or restricted role, host cap, total, handoff)
+        for (timeout, block, cap, total, handoff) in [
+            (
+                Some(300_001),
+                Some(30_000),
+                36_000_000,
+                300_000,
+                Some(30_000),
+            ),
+            (Some(300_001), Some(30_000), 45_000, 45_000, Some(30_000)),
+            (Some(300_001), Some(30_000), 15_000, 15_000, None),
+            (Some(300_001), Some(30_000), 30_000, 30_000, None),
+            (Some(120_000), Some(300_001), 500_000, 120_000, None),
+            (Some(u64::MAX), Some(0), 500_000, 300_000, Some(0)),
+            (Some(0), Some(0), 500_000, 500_000, Some(0)),
+            (None, Some(0), 500_000, 500_000, Some(0)),
+            (Some(300_001), None, 45_000, 300_000, None),
+            (Some(0), None, 45_000, 120_000, None),
+            (None, None, 45_000, 120_000, None),
+        ] {
+            let expected = Duration::from_millis(total);
+            let cwd = std::env::temp_dir();
+            let ctx = ToolContext::new(cwd.clone(), CancellationToken::new());
+            let tool = BashTool::new(
+                Arc::new(BashRegistry::new()),
+                Arc::new(Mutex::new(ShellState::new(cwd))),
+                Arc::new(TaskRegistry::new()),
+            )
+            .with_backend(Arc::new(Backend {
+                expected,
+                foreground_only: block.is_none(),
+            }))
+            .with_can_background_bash(block.is_some())
+            .with_background_max_runtime(Duration::from_millis(cap));
+            let mut raw = serde_json::json!({"command": "compile"});
+            if let Some(ms) = block {
+                raw["block_until_ms"] = serde_json::json!(ms);
+            }
+            if let Some(ms) = timeout {
+                raw["timeout"] = serde_json::json!(ms);
+            }
+            let args = BashArgs::parse_for_role(&raw, block.is_some()).unwrap();
+            assert_eq!(args.block_until_ms, block);
+            let start = tokio::time::Instant::now();
+            let result = tool.run(&ctx, args).await;
+            let ids = tool.tasks.known_ids();
+            if let Some(at) = handoff {
+                assert!(result.ok, "{}", result.prompt_text);
+                assert_eq!(start.elapsed(), Duration::from_millis(at));
+                assert_eq!(ids.len(), 1);
+                assert!(result.prompt_text.contains(&ids[0]));
+                tool.tasks.wait(&ids[0], total + 1).await.unwrap();
+                let record = tool.tasks.record_snapshot(&ids[0]).unwrap();
+                assert_eq!(
+                    record.confirmed_termination(),
+                    Some(&TerminationReason::TimedOut)
+                );
+                assert!(!record.output_drain_incomplete);
+            } else {
+                assert!(
+                    !result.ok
+                        && result
+                            .prompt_text
+                            .contains(&format!("timeout after {total}ms"))
+                );
+                assert!(ids.is_empty() && !result.prompt_text.contains("task_id:"));
+            }
+            assert_eq!(start.elapsed(), expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn bg_p1_guidance_background_receipt() {
         let tasks = TaskRegistry::new();
         let id = tasks.register_reserved(
@@ -3390,11 +4500,10 @@ mod tests {
             Default::default(),
             None,
         );
-        for (finish_policy, service_handoff) in [
-            (crate::FinishPolicy::ChildBlock, true),
-            (crate::FinishPolicy::ChildBlock, false),
-            (crate::FinishPolicy::HeadlessBlock, true),
-            (crate::FinishPolicy::HeadlessBlock, false),
+        for finish_policy in [
+            crate::FinishPolicy::ChildBlock,
+            crate::FinishPolicy::HeadlessBlock,
+            crate::FinishPolicy::InteractiveRoot,
         ] {
             let result = background_prompt(
                 &tasks,
@@ -3405,7 +4514,6 @@ mod tests {
                     can_background_bash: true,
                     auto_wake: false,
                     finish_policy,
-                    service_handoff,
                 },
                 false,
                 String::new(),
@@ -3413,11 +4521,16 @@ mod tests {
             assert!(result.prompt_text.contains("terminal status and exit code"));
             assert!(result.prompt_text.contains("only task_id"));
             assert!(result.prompt_text.contains("detached: false"));
+            assert!(!result.prompt_text.contains("host-authorized"));
             assert_eq!(
-                result.prompt_text.contains("host-authorized service"),
-                service_handoff && finish_policy == crate::FinishPolicy::ChildBlock
+                result.prompt_text.contains("Never submit early"),
+                finish_policy == crate::FinishPolicy::ChildBlock
             );
-            assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
+            assert_eq!(
+                result.prompt_text.contains("retain_task_ids"),
+                finish_policy == crate::FinishPolicy::InteractiveRoot
+            );
+            assert!(tasks.record_snapshot(&id).unwrap().delivery.is_none());
         }
     }
 

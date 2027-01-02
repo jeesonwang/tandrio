@@ -558,22 +558,11 @@ impl CacheLineage {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObservationCut {
-    pub branch_id: u64,
-    pub user_id: String,
-    pub submit_seq: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObservationBook {
+pub struct TaskBranch {
     #[serde(default)]
     pub branch_id: u64,
-    #[serde(default)]
-    pub cuts: BTreeMap<String, ObservationCut>,
     #[serde(default)]
     pub discarded_tasks: std::collections::BTreeSet<String>,
-    pub high_water: u64,
-    pub submissions: BTreeMap<String, tools::ObservationBatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -584,8 +573,14 @@ pub struct SessionMeta {
     pub pending_results: BTreeMap<String, protocol::AgentMessageItem>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub result_receipts: BTreeMap<String, protocol::ResultReceipt>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observations: Option<ObservationBook>,
+    // Read only branch identity and discarded launches from 0.1 metadata.
+    // Its sampling counters and submissions never establish a delivery.
+    #[serde(
+        default,
+        alias = "observations",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub task_branch: Option<TaskBranch>,
     pub schema_version: u32,
     #[serde(default)]
     pub next_prompt_index: u64,
@@ -616,7 +611,7 @@ impl SessionMeta {
             tool_waits: BTreeMap::new(),
             result_receipts: BTreeMap::new(),
             pending_results: BTreeMap::new(),
-            observations: None,
+            task_branch: None,
             schema_version: persist::META_SCHEMA_VERSION,
             next_prompt_index,
             jsonl_item_count,
@@ -637,7 +632,7 @@ impl SessionMeta {
         self.tool_waits.clear();
         self.pending_results.clear();
         self.result_receipts.clear();
-        self.observations = None;
+        self.task_branch = None;
         self.notice_receipts.clear();
         self.background_task_ids.clear();
         self.rebuilt_members.clear();
@@ -665,7 +660,7 @@ impl SessionMeta {
     pub(crate) fn with_book(mut self, epoch: u64, book: &NoticeBook) -> Self {
         self.result_receipts = book.result_receipts.clone();
         self.pending_results = book.pending_results.clone();
-        self.observations = book.observations.clone();
+        self.task_branch = book.task_branch.clone();
         self.background_task_ids = book.background_task_ids.clone();
         self.rebuilt_members = book.rebuilt_members.clone();
         self.with_notice_state(epoch, book.high_water, book.receipts.clone())
@@ -746,25 +741,6 @@ pub fn bg_task_notice_key(delivery_id: &str) -> String {
 
 fn bg_members_prefix(delivery_id: &str) -> String {
     format!("bg_members\0{delivery_id}\0")
-}
-
-pub(crate) fn notice_groups(
-    batch: &tools::ObservationBatch,
-) -> BTreeMap<(&str, u64), Vec<&String>> {
-    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for proof in &batch.deliveries {
-        if let tools::DeliveryProofKind::Notice {
-            delivery_id,
-            notice_seq,
-        } = &proof.kind
-        {
-            groups
-                .entry((delivery_id.as_str(), *notice_seq))
-                .or_default()
-                .push(&proof.task_id);
-        }
-    }
-    groups
 }
 
 /// Keep ordered membership alongside the delivery receipt even after compact
@@ -892,23 +868,6 @@ impl NoticeBook {
                 recoverable.insert(id.as_str());
             }
         }
-        if let Some(book) = &self.observations {
-            for batch in book.submissions.values() {
-                for ((id, seq), tasks) in notice_groups(batch) {
-                    if self
-                        .rebuilt_members
-                        .get(id)
-                        .is_some_and(|source| !source.new_digest && source.seq == seq)
-                        && self
-                            .background_task_ids
-                            .get(id)
-                            .is_some_and(|ids| ids.iter().eq(tasks))
-                    {
-                        recoverable.insert(id);
-                    }
-                }
-            }
-        }
         self.rebuilt_members
             .retain(|id, _| recoverable.contains(id.as_str()));
     }
@@ -993,7 +952,7 @@ pub struct NoticeBook {
     rebuilt_members: BTreeMap<String, RebuiltMembership>,
     pub pending_results: BTreeMap<String, protocol::AgentMessageItem>,
     pub result_receipts: BTreeMap<String, protocol::ResultReceipt>,
-    pub observations: Option<ObservationBook>,
+    pub task_branch: Option<TaskBranch>,
     pub high_water: u64,
     pub receipts: BTreeMap<String, u64>,
     pub background_task_ids: BTreeMap<String, Vec<String>>,
@@ -1018,7 +977,7 @@ pub(crate) fn reconcile_notice_keys(
         rebuilt_members: BTreeMap::new(),
         result_receipts: meta.result_receipts.clone(),
         pending_results: meta.pending_results.clone(),
-        observations: meta.observations.clone(),
+        task_branch: meta.task_branch.clone(),
         high_water: meta.notice_seq_high_water,
         receipts: meta.notice_receipts.clone(),
         background_task_ids: BTreeMap::new(),
@@ -1027,33 +986,6 @@ pub(crate) fn reconcile_notice_keys(
         if let Some(&seq) = book.receipts.get(&bg_task_notice_key(id)) {
             if seq != 0 && book.receipts.get(&bg_members_key(id, ids)) == Some(&seq) {
                 book.background_task_ids.insert(id.clone(), ids.clone());
-            }
-        }
-    }
-    // Older submissions did not check individual tasks. Only a complete
-    // group matching both the original sequence and digest is evidence.
-    if let Some(observations) = &meta.observations {
-        for batch in observations.submissions.values() {
-            for ((id, seq), tasks) in notice_groups(batch) {
-                if seq != 0
-                    && !book.rebuilt_members.contains_key(id)
-                    && book.receipts.get(&bg_task_notice_key(id)) == Some(&seq)
-                    && book
-                        .receipts
-                        .get(&bg_members_key(id, tasks.iter().copied()))
-                        == Some(&seq)
-                {
-                    book.rebuilt_members.insert(
-                        id.to_owned(),
-                        RebuiltMembership {
-                            seq,
-                            new_digest: false,
-                        },
-                    );
-                    book.background_task_ids
-                        .entry(id.to_owned())
-                        .or_insert_with(|| tasks.into_iter().cloned().collect());
-                }
             }
         }
     }
@@ -1116,7 +1048,7 @@ pub(crate) fn encoded_meta(meta: &SessionMeta) -> std::io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
     if bytes.len() > MAX_META_FILE_BYTES && !meta.rebuilt_members.is_empty() {
         // Keep verified members in the writer. Defer only the redundant
-        // backfill, including on later observation writes in this session.
+        // backfill, including on later metadata writes in this session.
         drop(bytes);
         let mut compact = meta.clone();
         for (id, rebuilt) in &meta.rebuilt_members {
@@ -1143,30 +1075,6 @@ pub fn write_meta_file(path: &std::path::Path, meta: &SessionMeta) -> std::io::R
     }
     let bytes = encoded_meta(meta)?;
     persist::write_private_bytes(path, &bytes)
-}
-
-/// Preparation may outlive a dropped receiver. Only the serial actor
-/// can publish the staged file, never the blocking worker.
-pub(crate) struct StagedObservation(std::path::PathBuf);
-
-impl Drop for StagedObservation {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-impl StagedObservation {
-    pub(crate) fn prepare(path: &std::path::Path, meta: &SessionMeta) -> std::io::Result<Self> {
-        let tmp = Self(path.with_extension(format!("{}.tmp", uuid::Uuid::now_v7())));
-        let bytes = encoded_meta(meta)?;
-        persist::write_private_bytes(&tmp.0, &bytes)?;
-        Ok(tmp)
-    }
-
-    pub(crate) fn publish(self, path: &std::path::Path) -> std::io::Result<()> {
-        std::fs::rename(&self.0, path)?;
-        persist::sync_parent_dir(path)
-    }
 }
 
 pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io::Result<()> {

@@ -113,7 +113,6 @@ impl<'a> PromptCompiler<'a> {
                     .cloned()
                     .collect();
                 caps.auto_wake = surface.background_policy.auto_wake;
-                caps.service_handoff = surface.background_policy.service_handoff;
                 caps.can_background_bash = caps.can_background_bash
                     && surface.background_policy.can_background_bash
                     && caps.registered_tools.contains("bash");

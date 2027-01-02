@@ -213,7 +213,19 @@ impl crate::BackgroundTaskReport {
                 } else {
                     self.handoffs.capacity()
                 };
+                let strings = if copying {
+                    self.retained_task_ids.len()
+                } else {
+                    self.retained_task_ids.capacity()
+                };
+                let retained = self
+                    .retained_task_ids
+                    .iter()
+                    .fold(strings.saturating_mul(size_of::<String>()), |bytes, id| {
+                        bytes.saturating_add(text(id, copying))
+                    });
                 let base = text(&self.owner_agent_path, copying)
+                    .saturating_add(retained)
                     .saturating_add(optional(&self.handoff_error, copying))
                     .saturating_add(count.saturating_mul(size_of::<crate::TransferReceipt>()));
                 self.handoffs.iter().fold(base, |total, r| {

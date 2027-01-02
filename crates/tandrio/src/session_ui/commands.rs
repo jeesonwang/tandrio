@@ -982,6 +982,43 @@ impl SessionRuntime {
         self.answer_permission_action(prompt_id, action, view);
     }
 
+    pub(super) async fn close_completed_subagent(
+        &mut self,
+        root_session_id: &str,
+        session_id: &str,
+        view: &mut dyn SessionView,
+    ) {
+        if !view.hosts_overlays()
+            || root_session_id != self.handle.session_id()
+            || view.permission_view_session_id().as_deref() != Some(root_session_id)
+            || self.replaying_route_inputs
+            || self.route_receipt.is_some()
+            || self.replace_phase.is_some()
+            || delete_pending(&self.delete_rx, &self.after_cancel)
+            || self.pending_rewind.is_some()
+            || self.rewind_rx.is_some()
+            || self.reload_rx.is_some()
+            || self.active_ask.is_some()
+            || self.active_question.is_some()
+        {
+            session_operation_error(
+                view,
+                "Close a completed subagent from the active root session",
+            );
+            return;
+        }
+        match self.handle.close_completed_subagent(session_id).await {
+            Ok(report) if report.is_clean() => {
+                view.system(&format!("Subagent closed · {session_id}"), SystemKind::Info);
+            }
+            Ok(_) => session_operation_error(
+                view,
+                &format!("Subagent cleanup unconfirmed · {session_id}"),
+            ),
+            Err(error) => session_operation_error(view, &format!("Cannot close subagent: {error}")),
+        }
+    }
+
     pub(crate) async fn handle_line(
         &mut self,
         line: String,
@@ -1015,6 +1052,14 @@ impl SessionRuntime {
 
         // Queued composer and untagged line events cannot answer a permission prompt.
         if self.active_ask.is_some() {
+            return None;
+        }
+
+        if shell::slash_commands::parse_interactive_subagent_close(&line).is_some() {
+            session_operation_error(
+                view,
+                "Use /subagents close <session_id> with Enter in the root composer",
+            );
             return None;
         }
 
@@ -1756,6 +1801,16 @@ impl SessionRuntime {
         view: &mut dyn SessionView,
         behavior: FollowUpBehavior,
     ) -> Option<i32> {
+        if !submission.image_spans.is_empty()
+            && shell::slash_commands::parse_interactive_subagent_close(&submission.command_text)
+                .is_some()
+        {
+            session_operation_error(
+                view,
+                "Use /subagents close <session_id> with Enter in the root composer",
+            );
+            return None;
+        }
         if submission.image_spans.is_empty()
             || self.pending_rewind.is_some()
             || self.active_ask.is_some()

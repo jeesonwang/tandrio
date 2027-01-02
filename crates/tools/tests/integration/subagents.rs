@@ -799,8 +799,22 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
         .find(|spec| spec.name == "interrupt_agent")
         .unwrap();
     assert_eq!(properties(&interrupt.parameters).len(), 1);
-    assert_eq!(interrupt.description,
-        "Cancel another agent's current turn, if any, and drop its pending queue and steer messages. Notes are kept. An agent with active commands cannot be interrupted. The agent stays loaded. Returns previous_status and dropped_followups.");
+    assert_eq!(
+        properties(&interrupt.parameters)["target"]["description"],
+        "Your direct child's relative or canonical path, excluding yourself and '/root'."
+    );
+    assert_eq!(
+        interrupt.description,
+        "Only a direct parent may interrupt a child's turn. \
+         This call fails if the child has active commands. \
+         It cannot stop the child's tasks or transfer ownership. \
+         It drops pending `queue` and `steer` messages, keeps notes and state, \
+         and returns `previous_status` and `dropped_followups`."
+    );
+    let summary = tools::truncate_deferred_summary(&interrupt.description);
+    assert!(summary.contains("Only a direct parent may interrupt"));
+    assert!(summary.contains("active commands"));
+    assert!(summary.contains("cannot stop the child's tasks or transfer ownership"));
     // interrupt_agent exact shape & cancellation token propagation.
     let int_res = parse_success(
         &bridge

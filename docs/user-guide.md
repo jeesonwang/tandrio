@@ -256,6 +256,7 @@ list.
 | `/context` | `↑/↓` select a source or prompt, `Enter` expands or collapses details, `Page Up/Page Down` scroll, `Esc` closes |
 | `/agents` | Browse role definitions, `Enter` show role details, `Esc` clear the search or close |
 | `/subagents` | Inspect running and completed tasks, `↑/↓` or `j/k` select, `PageUp/PageDown` page, `Enter` open the selected child, `Esc` close |
+| `/subagents close <session_id>` | From the root composer, close a completed resident child using its full session ID. Tasks already handed to the parent keep running. |
 
 Confirmation cards use `y` to confirm and `n` or `Esc` to cancel unless the
 footer shows a different choice. Cards with a choice list also accept `↑`/`↓`
@@ -276,7 +277,9 @@ Use `/tasks` to inspect output or stop a running task. The agent chooses how lon
 
 Foreground-only roles keep the 120-second default and reject explicit `block_until_ms`. When background execution is available, a new stall alert can return a task ID before the requested wait ends. Silence is measured from command start or the last new output, including foreground time.
 
-A positive Bash `timeout` (up to 300000 ms) covers the entire command, including foreground time and output draining. Moving to the background does not restart the clock.
+A positive Bash `timeout` covers the whole command, including foreground time and output draining. Tandrio caps values above 300000 ms at 300000 ms. A lower host limit also applies to background-capable Bash. Omitting `timeout` or passing `0` uses the host limit (normally 10 hours) or 120 seconds for foreground-only roles. The 300000 ms cap applies only to `timeout`.
+
+If the total deadline arrives before or at the same time as a move to the background, Tandrio stops the command without returning a running task ID. Moving a task to the background, querying it, handing it off or retaining it keeps the original deadline.
 
 Bash uses the confirmed process start when the backend provides one. For a remote command with no trustworthy start time, the foreground wait and total runtime budgets begin when the host dispatches the request. Silence is measured only from the first observed output or receipt of the command handle, whichever comes first. Each new output restarts the silence timer.
 
@@ -294,13 +297,15 @@ If Bash returns a `task_id`, use it in `get_task_output`. Replace the example ID
 {"task_ids":["b-42"],"timeout":60000}
 ```
 
-This example waits up to 60 seconds for all listed tasks (up to 20 IDs). Omitting `timeout` or setting it to `0` gives a snapshot. Choose a wait based on how long the work normally takes. Check each final status and exit code before reporting success. A successful query can show `exit: 7`, which means the command failed. For more output, use `read_file` on the returned `output_file` when available. Wait before reading generated files or writing to the same build directory. Background work can continue changing the workspace even after `/rewind`, which rolls back conversation history without stopping processes or restoring files.
+This example waits up to 60 seconds for all listed tasks (up to 20 IDs). The query caps positive `timeout` values at 300000 ms. Omitting it or setting it to `0` gives a snapshot. A query deadline leaves the process running. Choose a wait based on how long the work normally takes. Check each final status and exit code before reporting success. A successful query can show `exit: 7`, which means the command failed. For more output, use `read_file` on the returned `output_file` when available. Wait before reading generated files or writing to the same build directory. Background work can continue changing the workspace even after `/rewind`, which rolls back conversation history without stopping processes or restoring files.
 
-For ordinary background commands, 120 seconds without new output triggers a `suspected_stall` alert. This can end a blocking query early. Other running tasks in the same query show `peer_stalled`. New output restarts the quiet interval. The alert count stays with the command across turns. A query that expires after new output since the previous blocking observation reports `deadline_with_output`. Concurrent waiters each receive the alert. A non-blocking snapshot does not consume it.
+After 120 seconds without new output, `suspected_stall` ends a blocking query early. A running task marked `peer_stalled` has no alert of its own. Another task in the same query triggered the return. Finished tasks keep their real results. A query that expires reports `deadline` or, if output arrived since the previous blocking observation, `deadline_with_output`.
+
+Alerts recur every 120 seconds of continuous silence. Even repeated output resets the interval. A snapshot may show `stalled: true` without consuming the alert. Concurrent waits can each return once for the same alert. Later waits continue normally.
 
 For snapshot-only ACP terminals, Tandrio checks progress every 30 seconds and samples again before a conditional stop. An unavailable, incomplete or timed-out snapshot yields `progress_unknown`. Treat that as insufficient evidence of a hang.
 
-Inspect the last output and relevant code before waiting again. A silent build can be healthy. For a confirmed hang, the owner calls `kill_task({"task_id":"b-42"})`. No extra snapshot is required. The host refuses to signal the process if output resumed, observation is uncertain or the original request lacks the alert. A manual stop from `/tasks` remains unconditional. Always verify the final status. Neither an alert nor a query deadline changes the Bash runtime limit.
+Inspect output, logs or source before diagnosing a hang. A silent build can be healthy. The current owner can stop a confirmed hang even before the first alert or close a healthy service with `kill_task({"task_id":"b-42"})`. No extra snapshot is required. Tandrio rejects stale requests when progress resumes, monitoring becomes unreliable or ownership changes. Reassess the current state before making a new request. Users can stop individual tasks in `/tasks`. Verify the actual exit status and cleanup after a stop.
 
 A wait can expire or be cancelled just before Tandrio reads an exit status. If the result shows `wait_reason: deadline` or `wait_reason: cancelled`, use a fresh snapshot to confirm the exit before reporting success.
 
@@ -312,17 +317,25 @@ Start a development server in the interactive root session with these Bash argum
 {"command":"npm run dev","block_until_ms":0}
 ```
 
-When an embedding application explicitly authorizes a child service for retention, wait for the child’s handoff report before managing that service from the parent. Check the test results separately. After handoff the parent can use the original ID to inspect the log and close the service. A stop based on an old stall alert is refused if output has resumed. Use a fresh request for an authorized normal shutdown.
+You can also ask a subagent to start the service in a persistent workspace, run the tests and leave the service running. The child should check readiness and wait for the tests to finish. After the host transfers the running process, the parent can query and close it using the original ID in a new request. A handoff leaves the test outcome to be checked separately.
 
 Bash rejects both boolean values of the retired `detach` argument before launch. Use `get_task_output({"task_ids":["b-42"],"timeout":0})` with the returned ID to inspect the startup log. Check readiness separately, for example by requesting the service’s health endpoint. Keep the task ID and stop the service with `kill_task` when finished. See [Background tasks and services](subagents.md#background-tasks-and-services).
 
 ### When a turn ends
 
-Interactive and ACP roots can end a turn with unresolved tasks even when [automatic wake-up](configuration.md#background-tasks) is disabled. Report a ready service as still running. By default, completion can wake an eligible idle root. Check late results before claiming success.
+An interactive root can keep a service running across turns. You can ask for this in ordinary language. Tandrio supplies the agent with the current list of running tasks. The agent confirms every listed ID exactly once in its final response, for example when the only listed ID is `b-42`.
 
-Children and headless roots must review final results before finishing. Each premature answer triggers one reminder listing all outstanding tasks in the same turn. Waiting and querying never trigger these reminders. The usual turn and repeated-call limits still apply. An earlier streamed answer may be superseded.
+```json
+{"answer":"The tests passed. The development server is still running.","retain_task_ids":["b-42"]}
+```
 
-If Tandrio restarts and can no longer manage a command, the next request can receive an interruption warning. The original process may still be running. Check its effects before retrying. Once the model receives the warning, the task no longer blocks later turns. Its result remains unverified.
+Tandrio shows the answer and lists retained tasks as pending. If the list changes or the reply is incomplete, the agent must answer again using the latest list. Mentioning an ID in prose does not retain it. A streamed draft can be superseded. When the list is empty, ordinary replies work as usual.
+
+The owner must settle stopped or exited tasks first. Completion requires a real terminal result, drained output, confirmed cleanup and delivery to the owner’s session. A failed test still counts as a finished command. Children should finish their tests before handing off remaining processes. Headless roots must resolve all tasks before finishing. Waiting and querying never trigger end-of-turn reminders.
+
+A stall can wake an eligible idle owner once per period of continuous silence. A transferred or retained task’s final result can wake it separately, even with ordinary [automatic wake-up](configuration.md#background-tasks) disabled. An active turn receives updates directly. After you interrupt, pending work stays visible until you send another message.
+
+Closing the root ends running tasks across the tree, including retained services. On resume, check the recorded exit and any unconfirmed cleanup before retrying. Tandrio does not reattach to a process using a saved PID.
 
 Headless `-p` runs one turn. If the prompt is rejected before sampling starts, Tandrio reports the error on `stderr` and exits with code 1. A normal answer goes to `stdout`. Slow progress output on `stderr` preserves an already queued completion for the same prompt. A verification error leaves the proposed answer off `stdout`, prints the reason and task list to `stderr` and exits with code 1. Legacy detached services appear on `stderr` when still running or finished with an unread result. On exit Tandrio attempts to stop tasks across the entire agent tree, including detached services. Unconfirmed cleanup also changes a successful exit to code 1.
 
@@ -339,12 +352,13 @@ their composer behavior; while the transcript has focus, `↑`, `↓`, `Home`,
 `Enter` on a selected subagent row opens that nested child; on other entries
 it toggles collapse, as do `←` and `→`. `Esc` returns to the parent session.
 
-Sending works the same for `Enter`, `Ctrl+Enter`, and `Ctrl+O`: the message
+Sending works the same for `Enter`, `Ctrl+Enter` and `Ctrl+O`. The message
 goes to the child with no steer/queue distinction. `Ctrl+C` first closes an
-open delete or rewind card. Otherwise it stops the child’s current turn and
-cancels pending `queue` and `steer` messages, including follow-ups waiting to
-start. Senders receive cancellation notices. The child keeps its history,
-notes and background tasks. The parent’s queue and your draft stay intact.
+open delete or rewind card. Otherwise, cancelling the active child stops its
+turn and cleans up the tasks it still owns. Tasks already handed off remain
+with their new owner. If the child is idle, cancellation clears pending
+follow-ups only. The parent’s queue and your draft stay intact.
+
 Root-session actions such as `Ctrl+Q`, `Shift+Tab`, and `Ctrl+R` are unavailable
 while viewing a child transcript.
 

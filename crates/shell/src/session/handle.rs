@@ -805,6 +805,8 @@ pub struct SessionHandle {
 /// Cloneable control handle to a live session (without taking ownership of `event_rx`).
 #[derive(Clone)]
 pub(crate) struct SessionRef {
+    cwd: PathBuf,
+    workspace: Option<protocol::WorkspaceIdentity>,
     pub(crate) request_surfaces: Weak<Mutex<super::ForkSurfaceSlot>>,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     session_id: String,
@@ -822,6 +824,27 @@ pub(crate) struct SessionRef {
 }
 
 impl SessionRef {
+    pub(crate) fn running_turn(&self) -> Option<super::TurnKey> {
+        self.hub.admission.running_key()
+    }
+
+    /// An inherited workspace is kept alive by the root. Never infer a shared
+    /// workspace from a child-supplied task cwd, a log path or a tool argument.
+    pub(crate) fn shares_workspace(&self, root: &Self) -> bool {
+        self.cwd.is_absolute() && self.has_cwd(&root.cwd) && self.workspace == root.workspace
+    }
+
+    pub(crate) fn has_cwd(&self, cwd: &std::path::Path) -> bool {
+        self.cwd == cwd
+    }
+
+    pub(crate) fn can_receive_tasks(&self) -> bool {
+        !self.cmd_tx.is_closed()
+            && self.events.is_some()
+            && self.chat.is_some()
+            && !self.hub.root_shutdown_clean.load(Ordering::Acquire)
+    }
+
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -1043,6 +1066,25 @@ pub struct SubagentHostHandle {
 }
 
 impl SubagentHostHandle {
+    /// Cancel the selected child turn, returning an immutable snapshot of
+    /// cleanup results and tasks already moved to a different owner.
+    pub async fn cancel_subagent_turn_with_report(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        expected_turn_id: &str,
+    ) -> Result<(tools::HostCancelOutcome, Vec<TaskRecordSnapshot>), SubagentError> {
+        self.cleanup_coordinator
+            .manager()
+            .ok_or_else(|| SubagentError::Runtime("agent tree manager unavailable".into()))?
+            .cancel_agent_turn_with_report(
+                root_session_id,
+                target_session_id,
+                Some(expected_turn_id),
+            )
+            .await
+    }
+
     /// Clear only pending agent mail when the view had no active turn.
     pub async fn cancel_idle_followups(
         &self,
@@ -1720,6 +1762,22 @@ impl SessionHandle {
         }
     }
 
+    /// Close one completed child by its exact native session ID. This trusted
+    /// UI operation is deliberately absent from the model's AgentControl.
+    pub async fn close_completed_subagent(
+        &self,
+        session_id: &str,
+    ) -> Result<TreeCleanupReport, SubagentError> {
+        let manager = self
+            .cleanup_coordinator
+            .manager()
+            .filter(|manager| manager.root_session_id() == self.session_id)
+            .ok_or_else(|| {
+                SubagentError::InvalidArguments("root session control required".into())
+            })?;
+        manager.close_completed_subagent(session_id).await
+    }
+
     pub async fn terminate_agent(
         &self,
         target_path: &str,
@@ -1733,6 +1791,18 @@ impl SessionHandle {
                 "agent tree manager unavailable".into(),
             )),
         }
+    }
+
+    /// Trusted host cancellation with owner, terminal cause and cleanup per task.
+    pub async fn cancel_subagent_turn_with_report(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        expected_turn_id: &str,
+    ) -> Result<(tools::HostCancelOutcome, Vec<TaskRecordSnapshot>), SubagentError> {
+        self.subagent_host()
+            .cancel_subagent_turn_with_report(root_session_id, target_session_id, expected_turn_id)
+            .await
     }
 
     pub async fn cancel_subagent_turn(
@@ -1785,47 +1855,6 @@ impl SessionHandle {
                 expected_running_turn_id,
             )
             .await
-    }
-
-    fn task_authority(&self) -> Result<AgentTreeManager, tools::TransferError> {
-        self.cleanup_coordinator
-            .manager()
-            .filter(|m| m.root_session_id() == self.session_id)
-            .ok_or(tools::TransferError::Unavailable)
-    }
-
-    /// Host-only retention approval for a particular registered child job.
-    pub fn authorize_retained_service(
-        &self,
-        child_session_id: &str,
-        task_id: &str,
-        durable_workspace: bool,
-    ) -> Result<(), tools::TransferError> {
-        self.task_authority()?.authorize_retained_service(
-            child_session_id,
-            task_id,
-            durable_workspace,
-        )
-    }
-
-    pub fn revoke_retained_service(&self, task_id: &str) -> Result<(), tools::TransferError> {
-        self.task_authority()?.revoke_retained_service(task_id);
-        Ok(())
-    }
-
-    /// Host-only fallback after an abnormal child finish.
-    pub fn authorize_supervised_stop(
-        &self,
-        child_session_id: &str,
-        task_id: &str,
-    ) -> Result<(), tools::TransferError> {
-        self.task_authority()?
-            .authorize_supervised_stop(child_session_id, task_id)
-    }
-
-    pub fn revoke_supervised_stop(&self, task_id: &str) -> Result<(), tools::TransferError> {
-        self.task_authority()?.revoke_supervised_stop(task_id);
-        Ok(())
     }
 
     pub async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
@@ -2307,6 +2336,11 @@ impl SessionHandle {
 
     pub(crate) fn session_ref(&self) -> SessionRef {
         SessionRef {
+            cwd: self.cwd.clone(),
+            workspace: self
+                .workspace()
+                .cloned()
+                .or_else(|| self.inheritance().map(|i| i.workspace)),
             request_surfaces: self.request_surfaces.clone(),
             cmd_tx: self.cmd_tx.clone(),
             session_id: self.session_id.clone(),

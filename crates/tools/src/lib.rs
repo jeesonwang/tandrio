@@ -204,13 +204,12 @@ pub use task_logs::{
     DEFAULT_WRITER_QUEUE_CAPACITY, MAX_LOG_PAGE_BYTES,
 };
 pub use tasks::{
-    BackgroundTask, CapacityError, CommandPause, DeliveryProof, DeliveryProofKind, KillOutcome,
-    LogAvailability, ObservationBatch, ObservationProof, RunningTaskSnapshot,
-    ShutdownCleanupReport, StallEvidence, StallView, StopOrigin, SubmissionAnchor,
+    BackgroundTask, CapacityError, CommandPause, DeliverySource, KillOutcome, LogAvailability,
+    RunningTaskSnapshot, ShutdownCleanupReport, StallEvidence, StallView, StopOrigin,
     TaskCompleteEvent, TaskEventSink, TaskLifecycleEvent, TaskOrigin, TaskOriginRef, TaskPhase,
     TaskProgress, TaskRecordSnapshot, TaskRegistration, TaskRegistry, TaskReservation,
-    TaskSnapshot, TaskStartEvent, TaskStatus, TaskSupervisor, TerminationReason, WaitBatch,
-    WaitItem, WaitReason, DEFAULT_PIPE_DRAIN, MAX_ACTIVE_TASKS, MAX_COMPLETED_TASKS,
+    TaskSnapshot, TaskStartEvent, TaskStatus, TaskSupervisor, TerminalDelivery, TerminationReason,
+    WaitBatch, WaitItem, WaitReason, DEFAULT_PIPE_DRAIN, MAX_ACTIVE_TASKS, MAX_COMPLETED_TASKS,
     MAX_UNDELIVERED_TASKS, SHUTDOWN_BUDGET, SIGTERM_GRACE, STOP_POST_KILL_DRAIN,
 };
 pub use tool::{

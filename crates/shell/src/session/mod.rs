@@ -117,7 +117,7 @@ pub use steer::{
     interjection_reminder, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE, UNFINISHED_TASKS_REMINDER,
 };
 pub use tasks::{
-    DeliveryProof, DeliveryProofKind, DeliveryState, SessionTaskCoordinator, SessionTaskRecord,
+    DeliverySource, DeliveryState, SessionTaskCoordinator, SessionTaskRecord, TerminalDelivery,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1022,6 +1022,9 @@ pub struct RunningTurn {
     /// Set once the worker has taken the last inject. A later steer starts its own segment.
     pub injection_closed: bool,
     pub(crate) frozen: Option<Arc<FrozenTurn>>,
+    pub(crate) task_handoffs: Vec<protocol::TransferReceipt>,
+    /// A worker exiting on a commit conflict still owns only this limit's scope.
+    pub(crate) limit_on_exit: Option<protocol::BackgroundReportReason>,
     pub(crate) runtime_generation: u64,
     pub(crate) vetoed_through: Option<u64>,
     pub pending: Option<PendingTurnTransition>,

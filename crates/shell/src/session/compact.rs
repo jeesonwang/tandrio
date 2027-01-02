@@ -3395,11 +3395,11 @@ fn task_snapshot_line(task: &TaskRecordSnapshot) -> String {
         ""
     };
     format!(
-        "- `{}` {status_str}{annotation} (`{}`) detached={} observed={}",
+        "- `{}` {status_str}{annotation} (`{}`) detached={} delivered={}",
         task.id,
         super::tasks::task_summary(&task.command),
         task.detached,
-        task.observed.is_some(),
+        task.delivery.is_some(),
     )
 }
 
@@ -3407,7 +3407,7 @@ fn task_compaction_priority(task: &TaskRecordSnapshot) -> u8 {
     match task.phase {
         tools::TaskPhase::Starting | tools::TaskPhase::Running | tools::TaskPhase::Draining => 0,
         tools::TaskPhase::Terminal => {
-            if task.observed.is_none() {
+            if task.delivery.is_none() {
                 1
             } else {
                 2
@@ -5046,7 +5046,7 @@ mod tests {
             log_availability: tools::LogAvailability::Available,
             output_bytes: 0,
             tail_preview: String::new(),
-            observed: None,
+            delivery: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }];
@@ -5054,12 +5054,12 @@ mod tests {
             format_runtime_compaction_reminder(&tasks, &["src/main.rs".into()]).expect("reminder");
         assert!(reminder.starts_with(RUNTIME_COMPACTION_PREFIX));
         assert!(reminder.contains("`b-1` running (`sleep 8`)"));
-        assert!(reminder.contains("detached=false observed=false"));
+        assert!(reminder.contains("detached=false delivered=false"));
         let mut long = tasks[0].clone();
         long.detached = true;
         long.command = "界".repeat(200);
         let summary = task_snapshot_line(&long);
-        assert!(summary.contains("detached=true observed=false"));
+        assert!(summary.contains("detached=true delivered=false"));
         assert!(summary.contains("…") && !summary.contains(&"界".repeat(43)));
         assert!(reminder.contains("- src/main.rs"));
         assert!(format_runtime_compaction_reminder(&[], &[]).is_none());
@@ -5093,7 +5093,7 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 10,
                 tail_preview: String::new(),
-                observed: None,
+                delivery: None,
                 needs_model_delivery: false,
                 origin_branch_active: true,
             });
@@ -5120,7 +5120,7 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 0,
                 tail_preview: String::new(),
-                observed: None,
+                delivery: None,
                 needs_model_delivery: true,
                 origin_branch_active: true,
             });
@@ -5147,7 +5147,7 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 10,
                 tail_preview: String::new(),
-                observed: None,
+                delivery: None,
                 needs_model_delivery: true,
                 origin_branch_active: true,
             });
@@ -5173,7 +5173,7 @@ mod tests {
             log_availability: LogAvailability::Available,
             output_bytes: 10,
             tail_preview: String::new(),
-            observed: None,
+            delivery: None,
             needs_model_delivery: true,
             origin_branch_active: false,
         });

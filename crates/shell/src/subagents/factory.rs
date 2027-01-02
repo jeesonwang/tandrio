@@ -314,7 +314,6 @@ pub struct ChildSessionFactory {
     aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
     host_interaction_mode: agent::InteractionMode,
     host_tool_scope: tools::ToolScope,
-    service_handoff: bool,
     workspace_trust_source: Option<Arc<dyn crate::WorkspaceTrustSource>>,
 }
 
@@ -343,7 +342,6 @@ impl ChildSessionFactory {
             aux_llm_client: None,
             host_interaction_mode: agent::InteractionMode::Interactive,
             host_tool_scope: tools::ToolScope::All,
-            service_handoff: false,
             workspace_trust_source: None,
         }
     }
@@ -443,13 +441,7 @@ impl ChildSessionFactory {
         self
     }
 
-    pub(crate) fn with_service_handoff(mut self, enabled: bool) -> Self {
-        self.service_handoff = enabled;
-        self
-    }
-
     pub(crate) fn enforce_host_constraints(&self, config: &mut ChildSessionConfig) {
-        config.service_handoff = self.service_handoff;
         config.prompt_profile.interaction_mode = self.host_interaction_mode;
         config.effective_tool_scope = config
             .effective_tool_scope
@@ -1627,7 +1619,6 @@ mod tests {
             role,
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
-            service_handoff: false,
             initial_items: None,
             fork_surface: None,
             reload_spec,
@@ -1671,25 +1662,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = parent_config(dir.path(), test_route("model", 256000));
         let summary = build_fork_restrictions_summary(&config).unwrap();
-        assert!(summary.contains("Service handoff is unavailable"));
-        assert!(!summary.contains("a subagent may start the service"));
-        config.service_handoff = true;
-        let summary = build_fork_restrictions_summary(&config).unwrap();
-        assert!(summary.contains("Only the host can authorize a registered service"));
-        assert!(summary.contains("Host commit transfers ownership"));
-        assert!(summary.contains("The receipt only confirms it"));
-        assert!(summary.contains("fresh request after transfer"));
-        assert!(summary.contains("you may start a background service"));
+        assert!(summary.contains("Never submit early"));
+        assert!(summary.contains("hand them off individually"));
+        assert!(summary.contains("until each transfer commits"));
+        assert!(summary.contains("In an isolated workspace"));
+        assert!(summary.contains("Only the interactive root confirms retention"));
+        assert!(!summary.contains("retain_task_ids"));
+        assert!(!summary.contains("host authorization"));
         assert!(summary.contains("overrides inherited background and service instructions"));
         assert!(summary.contains("read-only access by qualified ID"));
         assert!(summary.contains("only task_id"));
         assert!(summary.contains("check terminal status and exit code"));
         assert!(!summary.contains("Only interactive roots"));
-        assert!(!summary.contains("You must diagnose, stop and verify your own tasks."));
         config.reload_spec.can_background_bash = false;
         let restricted = build_fork_restrictions_summary(&config).unwrap();
         assert!(restricted.contains("foreground only"));
-        assert!(!restricted.contains("you may start a background service"));
+        assert!(!restricted.contains("hand them off individually"));
+        assert!(!restricted.contains("get_task_output"));
+        assert!(!restricted.contains("kill_task"));
     }
 
     #[tokio::test]
@@ -1725,21 +1715,17 @@ mod tests {
         history.push(ConversationItem::system_reminder(original.clone()));
         config.fork_surface = Some(surface);
         for enabled in [true, false] {
-            config.service_handoff = enabled;
+            config.can_background_bash = enabled;
             let (raw, projected) =
                 verified_boundary(&config, "/root/child", "child", &history).unwrap();
             assert_eq!(raw, original);
             assert!(projected.contains("keep service"));
             assert!(projected.contains("overrides inherited background and service instructions"));
             assert!(!projected.contains(previous));
-            assert_eq!(
-                projected.contains("you may start a background service"),
-                enabled
-            );
-            assert_eq!(
-                projected.contains("Service handoff is unavailable"),
-                !enabled
-            );
+            assert_eq!(projected.contains("Never submit early"), enabled);
+            assert_eq!(projected.contains("foreground only"), !enabled);
+            assert!(!projected.contains("Service handoff is unavailable"));
+            assert!(!projected.contains("retain_task_ids"));
             assert_eq!(
                 config
                     .fork_surface

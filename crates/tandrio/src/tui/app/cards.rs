@@ -273,6 +273,19 @@ impl TuiView {
             };
             let n = lines.len();
             card_title = "Subagents".to_string();
+            if !invalidated && self.subagent_view_stack.is_empty() {
+                if let Some(id) = state.selected_session_id.as_deref().filter(|id| {
+                    uuid::Uuid::try_parse(id).is_ok()
+                        && self.subagents.iter().any(|agent| {
+                            agent.session_id == *id
+                                && agent.status == tools::AgentStatus::Completed
+                                && agent.resident
+                        })
+                }) {
+                    card_title.push_str(" · ");
+                    card_title.push_str(id);
+                }
+            }
             card_body_lines = lines;
             if invalidated {
                 card_footer_lines = vec![Line::from(Span::styled(

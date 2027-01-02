@@ -49,6 +49,14 @@ impl SlashEntryView {
     fn from_static_for_scope(entry: &SlashEntry, subagent_active: bool) -> Self {
         if subagent_active {
             match entry.command {
+                "/subagents" => {
+                    return Self {
+                        command: entry.command.to_string(),
+                        help: "List subagents".to_string(),
+                        tab: entry.tab.to_string(),
+                        ghost: String::new(),
+                    };
+                }
                 "/mcps" => {
                     return Self {
                         command: entry.command.to_string(),
@@ -175,9 +183,9 @@ const COMMANDS: &[SlashEntry] = &[
     },
     SlashEntry {
         command: "/subagents",
-        help: "List subagents",
+        help: "List subagents or close a completed session by ID",
         tab: "/subagents ",
-        ghost: "",
+        ghost: " [close <session_id>]",
     },
     SlashEntry {
         command: "/agents",
@@ -424,7 +432,7 @@ pub fn slash_argument_ghost_for_scope(
     let command = &buffer[start..end];
     if subagent_active {
         match command {
-            "/mcps" => return String::new(),
+            "/mcps" | "/subagents" => return String::new(),
             "/skills" => return "[<name>]".to_string(),
             _ => {}
         }
@@ -847,7 +855,12 @@ mod tests {
                     "/reload ",
                     ""
                 ),
-                ("/subagents", "List subagents", "/subagents ", ""),
+                (
+                    "/subagents",
+                    "List subagents or close a completed session by ID",
+                    "/subagents ",
+                    " [close <session_id>]",
+                ),
                 ("/agents", "Browse agent roles", "/agents ", ""),
                 ("/copy", "Copy an assistant reply", "/copy ", " [last]"),
                 (
