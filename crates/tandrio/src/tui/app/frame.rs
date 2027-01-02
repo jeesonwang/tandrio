@@ -1,4 +1,4 @@
-use super::super::card::{compact_edit_review, ScreenLayout, EDIT_PREVIEW_ROWS};
+use super::super::card::{compact_edit_review, edit_preview_rows, ScreenLayout, EDIT_PREVIEW_ROWS};
 use super::super::rail::activity::RailGroupKind;
 use super::super::rail::{
     plan_rail, RailBlock, RailChanges, RailControl, RailFrame, RailInput, RailTodoMode,
@@ -58,7 +58,7 @@ impl TuiView {
         // A failed size query returns before draw_for_area can invalidate the frame.
         let size = size.inspect_err(|_| {
             self.painted_slash = None;
-            self.invalidate_approval_entry();
+            self.invalidate_unpainted_approval();
         })?;
         let mut area = Rect::new(0, 0, size.width, size.height);
         let mut retried = false;
@@ -96,6 +96,10 @@ impl TuiView {
             self.width = expected.width;
             self.height = expected.height;
             return Ok(FrameOutcome::Skipped);
+        }
+        // The backend can resize before we receive Event::Resize.
+        if (self.width, self.height) != (expected.width, expected.height) {
+            self.permission_text_selection = None;
         }
         self.width = expected.width;
         self.height = expected.height;
@@ -277,6 +281,7 @@ impl TuiView {
         // the old wrapped line count nor the previous frame's cue allocation.
         let cue_active = self.allocate_follow_cue(&mut pass);
         let FramePass {
+            mut approval,
             mut screen,
             toast_wrap,
             status_line,
@@ -399,18 +404,23 @@ impl TuiView {
         } else {
             self.selection_highlights(&slots)
         };
-        let permission_selection_highlights = permission_overlay::selection_highlights(self);
 
-        let permission_hint = self
-            .permission
-            .as_ref()
-            .and_then(|_| permission_overlay::unavailable_hint(self));
-        let mut card = self.prepare_card(
+        let permission_hint = approval.as_ref().and_then(|plan| {
+            if self.permission.as_ref().is_some_and(|s| s.edit_preview)
+                && !self.has_diff_viewport(screen.transcript.height)
+            {
+                Some("Resize")
+            } else {
+                permission_overlay::layout_hint(self, &plan.layout, &plan.body.action)
+            }
+        });
+        let card = self.prepare_card(
             &screen,
             screen.card.width.saturating_sub(2) as usize,
             slash.as_ref(),
             &slash_entries,
             mention_open,
+            approval.as_ref(),
             permission_hint.is_some(),
         );
 
@@ -438,8 +448,86 @@ impl TuiView {
                 .layout
                 .as_ref()
                 .is_some_and(|layout| !layout.row_hits.is_empty());
-        let mut action_line = if startup.is_some() || screen.footer.height == 0 {
+        let action_area = Rect::new(
+            screen.footer.x,
+            screen
+                .footer
+                .y
+                .saturating_add(u16::from(screen.footer.height >= 2)),
+            screen.footer.width,
+            screen.footer.height.min(1),
+        );
+        let mut approval_hint = None;
+        let mut approval_entry = None;
+        let mut approval_title = String::new();
+        if let (Some(state), Some(plan), Some(layout)) =
+            (&self.permission, approval.as_mut(), card.layout.as_ref())
+        {
+            use super::permission_navigation::{approval_chrome, approval_header_budget};
+            // Keyboard navigation remains available even without a visible label.
+            let target = self
+                .approval_target()
+                .filter(|_| startup.is_none() && !layout.outer.is_empty());
+            let shown = target
+                .as_ref()
+                .filter(|_| self.height >= 7 && self.width >= 20);
+            plan.body_available = permission_hint.is_none();
+            if permission_hint.is_some() {
+                plan.title = self.approval_heading(layout, permission_hint);
+                plan.page_label.clear();
+                plan.budget = approval_header_budget(
+                    &plan.title,
+                    layout.header.width as usize,
+                    shown,
+                    state.pending_count,
+                );
+            }
+            let budget = &plan.budget;
+            let nav = budget.label.filter(|_| budget.footer_nav);
+            let hint = self.approval_hint_text(
+                state,
+                action_area.width as usize,
+                permission_hint.is_some(),
+                Some(plan),
+                nav,
+            );
+            if nav.is_some() && (action_area.is_empty() || !hint.contains("F6 ")) {
+                let fallback =
+                    approval_header_budget(&plan.title, layout.header.width as usize, shown, 0);
+                if !fallback.footer_nav {
+                    plan.page_label.clear();
+                    plan.budget = fallback;
+                }
+            }
+            let title = format!("{}{}", plan.title, plan.page_label);
+            let chrome = approval_chrome(&title, layout.header, &hint, action_area, &plan.budget);
+            plan.finish_selection(&card.permission_footer_rows, &chrome.title);
+            approval_hint = Some(hint);
+            approval_title = chrome.title;
+            approval_entry = target.and_then(|target| self.approval_entry(target, chrome.nav_rect));
+        }
+        // A copy notice can move a released selection with the whole card.
+        // A pending count can reflow the rows even in the same rectangle.
+        if let Some(frozen) = self.permission_text_selection.as_mut() {
+            if let Some(plan) = approval.as_ref().filter(|plan| {
+                let area = plan.layout.outer;
+                frozen.area.x == area.x
+                    && frozen.area.width == area.width
+                    && frozen.area.height == area.height
+                    && (!frozen.held || frozen.area.y == area.y)
+                    && frozen.omissions == plan.omissions
+                    && plan.sync_selection_lines(&mut frozen.lines)
+            }) {
+                frozen.area = plan.layout.outer;
+            } else {
+                self.permission_text_selection = None;
+            }
+        }
+        let permission_selection_highlights = permission_overlay::selection_highlights(self);
+        let action_line = if startup.is_some() || screen.footer.height == 0 {
             None
+        } else if let Some(hint) = approval_hint {
+            Some(super::chrome::paint_action_hint(theme, &hint))
         } else if picker_open && !picker_visible {
             let hint = if card
                 .layout
@@ -470,50 +558,6 @@ impl TuiView {
             ))
         };
 
-        let action_area = Rect::new(
-            screen.footer.x,
-            screen
-                .footer
-                .y
-                .saturating_add(u16::from(screen.footer.height >= 2)),
-            screen.footer.width,
-            screen.footer.height.min(1),
-        );
-        let mut approval_entry = None;
-        let mut approval_title = String::new();
-        if let (Some(state), Some(layout)) = (&self.permission, card.layout.as_ref()) {
-            if state.source_agent_id.is_some() || subagent_active {
-                card.header_lines =
-                    vec![self.approval_tool_line(state, layout.header.width as usize)];
-            }
-            let title = self.approval_heading(layout, permission_hint);
-            // F6 belongs to the reviewed request even when only the safety hints fit.
-            let target = self
-                .approval_target()
-                .filter(|_| startup.is_none() && !layout.outer.is_empty());
-            let hint = action_line
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            let chrome = super::permission_navigation::approval_chrome(
-                &title,
-                layout.header,
-                &hint,
-                action_area,
-                target
-                    .as_ref()
-                    .filter(|_| self.height >= 7 && self.width >= 20),
-                state.pending_count,
-            );
-            if let (Some(line), Some(suffix)) = (&mut action_line, chrome.hint_suffix) {
-                line.spans.push(Span::styled(
-                    suffix,
-                    Style::default().fg(rgb(theme.colors().accent_primary)),
-                ));
-            }
-            approval_title = chrome.title;
-            approval_entry = target.and_then(|target| self.approval_entry(target, chrome.nav_rect));
-        }
         let actions_visible = action_line.is_some();
         let question_visible = self.permission.is_none()
             && startup.is_none()
@@ -1244,6 +1288,7 @@ impl TuiView {
             cue_visible,
             cue_button,
             card_layout,
+            approval_layout: approval.filter(|plan| !plan.layout.outer.is_empty()),
             approval_entry,
             offset,
             page,
@@ -1470,24 +1515,8 @@ impl TuiView {
         if state.edit_preview && !self.has_diff_viewport(pass.screen.transcript.height) {
             return None;
         }
-        let perm_inner = permission_content_width(pass.screen.card.width as usize);
-        let footer_owners = state.footer_row_owners(self.theme, perm_inner);
-        let layout_selected = if state.guidance_active {
-            1
-        } else {
-            state.selected
-        };
-        Some((
-            layout_permission_card(
-                pass.screen.card,
-                pass.request.permission_body_lines,
-                &footer_owners,
-                state.body_scroll,
-                layout_selected,
-                !state.guidance_active,
-            ),
-            pass.permission_action,
-        ))
+        let plan = pass.approval?;
+        Some((plan.layout, plan.body.action))
     }
 
     fn transcript_offsets(&self, page: usize) -> (usize, usize) {
@@ -1541,7 +1570,23 @@ impl TuiView {
         // same pass is used for painting, hit testing and approval validation.
         let preview_rows =
             |screen: &ScreenLayout| screen.card.y.saturating_sub(screen.transcript.y);
-        if preview_rows(&pass.screen) < EDIT_PREVIEW_ROWS
+        // Keep the rows recovered by the combined heading, inline status
+        // and shorter choices available to the diff at the existing split.
+        let recovered = pass.approval.as_ref().map_or(0, |plan| {
+            // Count the legacy guide's marker and number at the old split boundary.
+            const LEGACY_GUIDE_ROW_WIDTH: u16 = 46;
+            let compact_guide = pass.screen.rail.width > 0
+                && edit.can_guide
+                && !edit.guidance_active
+                && plan.layout.footer.width < LEGACY_GUIDE_ROW_WIDTH;
+            u16::from(compact_guide)
+                + u16::from(plan.tool_line.is_none())
+                + u16::from(plan.body.rows.first().is_some_and(|row| {
+                    row.part == permission_overlay::ApprovalPart::Path && !row.omit.is_empty()
+                }))
+        });
+        let preview_budget = EDIT_PREVIEW_ROWS + recovered;
+        if preview_rows(&pass.screen) < preview_budget
             && (pass.screen.rail.width > 0 || pass.screen.todo_list.height > 0)
         {
             pass = self.allocate_frame(&measure, measure.footer_width, 0, 0);
@@ -1558,6 +1603,22 @@ impl TuiView {
         {
             if let Some(compact) = compact_edit_review(&pass.request) {
                 pass.screen = compact;
+                pass.approval = self.plan_approval(pass.screen.card);
+            }
+        } else if !self.has_diff_viewport(pass.screen.transcript.height)
+            && edit.root_edit_visible != Some(true)
+            && !edit.inline_edit.is_empty()
+        {
+            // Keep the composer and panels intact. Page the inline diff in
+            // the remaining card space under the same minimum as compact review.
+            let screen = &mut pass.screen;
+            let available = screen.card.bottom().saturating_sub(screen.transcript.y);
+            if let Some(rows) = edit_preview_rows(&pass.request, available) {
+                let shift = rows - screen.transcript.height;
+                screen.transcript.height = rows;
+                screen.card.y += shift;
+                screen.card.height -= shift;
+                pass.approval = self.plan_approval(screen.card);
             }
         }
         pass
@@ -1636,17 +1697,7 @@ impl TuiView {
         } else {
             1
         };
-        let (permission_body_lines, permission_action) = self
-            .permission
-            .as_ref()
-            .map(|state| {
-                permission_overlay::body_metrics(
-                    self.theme,
-                    state,
-                    permission_content_width(column_width),
-                )
-            })
-            .unwrap_or_default();
+        let permission_metrics = self.measure_approval(permission_content_width(column_width));
         let estimated = self.layout_composer(column_width.saturating_sub(2), 6, measure.ghost);
         // Preserve the transcript height across agents. Only the child's header
         // may pair an activity and elapsed time with the child's stop shortcut.
@@ -1692,11 +1743,11 @@ impl TuiView {
             .filter(|_| measure.expand_toast && self.height >= 10)
             .map(|toast| toast.wrap_error(column_width))
             .unwrap_or_default();
-        let request = LayoutRequest {
+        let mut request = LayoutRequest {
             width: self.width.max(1),
             height: self.height,
             permission: self.permission.is_some(),
-            permission_body_lines,
+            permission_metrics,
             permission_footer_lines,
             reserve_permission_body: self
                 .permission
@@ -1741,14 +1792,27 @@ impl TuiView {
             input_content_rows: estimated.lines.len() as u16,
             rail_cols,
         };
-        let screen = self.allocate_status_and_queue(&request);
+        let mut screen = self.allocate_status_and_queue(&request);
+        let mut approval = self.plan_approval(screen.card);
+        if let Some(plan) = &mut approval {
+            let final_metrics = plan.metrics();
+            if final_metrics.body_lines < permission_metrics.body_lines {
+                // A smaller minimum can restore the rail. Only reuse the trial
+                // rows when their column width still matches the final card.
+                request.permission_metrics = final_metrics;
+                screen = self.allocate_status_and_queue(&request);
+                if screen.card != plan.layout.outer {
+                    approval = self.plan_approval(screen.card);
+                }
+            }
+        }
         FramePass {
             screen,
             toast_wrap,
             request,
             status_line,
             rail_frame: None,
-            permission_action,
+            approval,
             column_width,
             rail_budget_height: 0,
             rail_layout_suppressed: false,
@@ -1769,7 +1833,7 @@ struct FrameMeasure<'a> {
 
 struct FramePass {
     toast_wrap: Vec<String>,
-    permission_action: std::ops::Range<usize>,
+    approval: Option<super::approval_layout::ApprovalLayout>,
     screen: ScreenLayout,
     request: LayoutRequest,
     status_line: Option<Line<'static>>,

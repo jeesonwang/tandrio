@@ -17,20 +17,20 @@
 17|                                                                                        │
 18|                                                                                        │
 19|                                                                                        │
-20|  ╭────────────────────────────────────────────────────────────────────────────────────╮│
-21|  │ Permission required                                                                ││
-22|  │ Edit                                                                               ││
-23|  │ Allow Edit to src/main.rs?                                                         ││
-24|  │ Waiting for approval — changes have not been applied.                              ││
+20|                                                                                        │
+21|                                                                                        │
+22|  ╭────────────────────────────────────────────────────────────────────────────────────╮│
+23|  │ Edit · Permission required                                                         ││
+24|  │ src/main.rs  ·  Not applied                                                        ││
 25|  │                                                                                    ││
-26|  │ (●) 1. Allow once                                                                  ││
-27|  │ (○) 2. Allow for this session                                                      ││
-28|  │ (○) 3. Deny                                                                        ││
-29|  │ (○) 4. Deny and tell it what to do differently                                     ││
+26|  │ (●) 1. Allow once                                                              [y] ││
+27|  │ (○) 2. Allow for this session                                                  [a] ││
+28|  │ (○) 3. Deny                                                                    [n] ││
+29|  │ (○) 4. Deny and guide                                                          [c] ││
 30|  ╰────────────────────────────────────────────────────────────────────────────────────╯│
 31|  ◆ Waiting for approval…                                                       <1s  ⇣7K│
 32|  ╭────────────────────────────────────────────────────────────────────────────────────╮│
 33|  │›                                                                                   ││
 34|  ╰────────────────────────────────────────────────────────────────────────── default ─╯│
 35|  Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · /work/projects/tandrio
-36|  y allow once · a allow for session · n/Esc deny · c deny & guide
+36|  ↑↓ diff · Enter confirm · Esc deny · Ctrl+F details

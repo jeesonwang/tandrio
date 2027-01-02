@@ -669,6 +669,104 @@ fn permission_mouse_submission_requires_visible_context() {
 }
 
 #[tokio::test]
+async fn approval8b_keycap_is_not_copy_text() {
+    let clipboard = MemoryClipboard::new();
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    v.set_permission_ask(Some(("bash", "echo ok")));
+    v.draw().unwrap();
+    let row = find_row(&v, "3. Deny").unwrap();
+    let footer = v.geometry.card_layout.as_ref().unwrap().footer;
+    let x = footer.right() - 3;
+    assert!(buffer_row_in(&v, footer, row).ends_with("[n]"));
+    let now = Instant::now();
+    for expected in [None, Some(InputEvent::Line("n".into()))] {
+        assert_eq!(v.handle_crossterm_at(mouse_down(x, row), now), None);
+        assert_eq!(v.handle_crossterm_at(mouse_up(x, row), now), expected);
+        assert_eq!(v.permission.as_ref().unwrap().selected, 2);
+    }
+    v.draw().unwrap();
+    select_permission_body(&mut v, x, x + 2, row);
+    let copy = || key_mod(KeyCode::Char('c'), KeyModifiers::SUPER);
+    v.handle_crossterm(copy());
+    v.tick(Instant::now());
+    assert!(clipboard.texts().is_empty());
+    v.draw().unwrap();
+    select_permission_body(&mut v, footer.x + 7, x + 2, row);
+    v.draw().unwrap();
+    for col in x..=x + 2 {
+        assert!(!v.test_backend().buffer()[(col, row)]
+            .modifier
+            .contains(Modifier::REVERSED));
+    }
+    assert_eq!(v.handle_crossterm(copy()), None);
+    wait_clipboard(&mut v, &clipboard, 1).await;
+    assert_eq!(clipboard.texts(), ["Deny"]);
+}
+
+#[test]
+fn approval8b_details_follow_expandable_content() {
+    for lines in [30, 6] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_permission_ask(Some(("bash", &"echo ok\n".repeat(lines))));
+        v.draw().unwrap();
+        let footer = buffer_row(&v, footer_row(&v));
+        assert!(footer.contains("Ctrl+F details"));
+        if lines == 30 {
+            assert!(footer.contains("PgUp/PgDn"), "{footer}");
+        }
+        v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        v.draw().unwrap();
+        let footer = buffer_row(&v, footer_row(&v));
+        assert!(footer.contains("Ctrl+F less"), "{footer}");
+        assert_eq!(footer.contains("PgUp/PgDn"), lines == 30, "{footer}");
+    }
+}
+
+#[test]
+fn approval8b_complete_mcp_arguments_need_no_expansion() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let args = format!(r#"{{"q":"{}"}}"#, "x".repeat(66));
+    show_echo_approval(&mut v, &args);
+    v.draw().unwrap();
+    assert!(!card_has(&v, "Ctrl-F to expand"));
+    assert_eq!(
+        buffer_row(&v, footer_row(&v)).trim(),
+        "↑↓ select · Enter confirm · Esc deny"
+    );
+    let long_key = format!(r#"{{"{}":"ok"}}"#, "k".repeat(80));
+    show_echo_approval(&mut v, &long_key);
+    v.draw().unwrap();
+    assert!(card_has(&v, r#""ok""#));
+    assert!(!card_has(&v, "Ctrl-F to expand"));
+    assert_eq!(
+        buffer_row(&v, footer_row(&v)).trim(),
+        "↑↓ select · Enter confirm · Esc deny"
+    );
+    let longer = format!(r#"{{"q":"{}"}}"#, "x".repeat(200));
+    show_echo_approval(&mut v, &longer);
+    v.draw().unwrap();
+    assert!(card_has(&v, "Ctrl-F to expand"));
+    assert!(buffer_row(&v, footer_row(&v)).contains("Ctrl+F details"));
+    v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    v.draw().unwrap();
+    assert!(buffer_row(&v, footer_row(&v)).contains("Ctrl+F less"));
+}
+
+#[test]
+fn approval8b_unavailable_hints() {
+    for (w, h) in [(40, 12), (55, 14)] {
+        let mut v = TuiView::headless_for_test(w, h);
+        show_echo_preview(&mut v, r#"{"q":"     "#, true);
+        v.draw().unwrap();
+        assert!(card_has(&v, "Incomplete arguments"));
+        assert_eq!(buffer_row(&v, footer_row(&v)).trim(), "n/Esc deny");
+        assert_eq!(v.handle_crossterm(key('y')), None);
+        assert!(!card_has(&v, "[y]"));
+    }
+}
+
+#[tokio::test]
 async fn mouse_drag_keeps_permission_selection_until_copy_key() {
     let clipboard = MemoryClipboard::new();
     let mut v = TuiView::headless_for_test(80, 24);
@@ -1006,7 +1104,7 @@ fn permission_edit_preview_is_visible_above_compact_card() {
     let layout = v.geometry.card_layout.as_ref().unwrap();
     let preview_y = find_row(&v, "new_value").expect("pending diff visible");
     assert!(preview_y < layout.outer.y);
-    assert!(buffer_has(&v, "Allow Edit to src/main.rs?"));
+    assert!(buffer_has(&v, "src/main.rs  ·  Not applied"));
     assert!(!buffer_has(&v, "+++ src/main.rs"));
     let text = buffer_row(&v, preview_y);
     let x = UnicodeWidthStr::width(&text[..text.find("new_value").unwrap()]) as u16;
@@ -1024,12 +1122,13 @@ fn permission_edit_preview_is_visible_above_compact_card() {
     let mut v = TuiView::headless_for_test(100, 30);
     v.set_permission_preview("edit_file", &preview);
     v.draw().unwrap();
-    assert!(!buffer_has(&v, "old_value"));
+    assert!(card_has(&v, "old_value"));
+    assert!(find_row_in(&v, v.geometry.transcript_area, "old_value").is_none());
     for _ in 0..10 {
         v.handle_crossterm(key_code(KeyCode::PageUp));
     }
     v.draw().unwrap();
-    assert!(buffer_has(&v, "old_value"));
+    assert!(find_row_in(&v, v.geometry.transcript_area, "old_value").is_some());
     assert!(
         !v.follow,
         "Edit permission must allow inspecting scrollback"
@@ -1223,6 +1322,16 @@ fn permission_edit_preview_jk_scroll_transcript_not_options() {
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
     assert_eq!(v.scroll, scroll_after_j);
+    v.draw().unwrap();
+    for _ in 0..64 {
+        if card_has(&v, "long_diff_59") {
+            break;
+        }
+        assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        v.draw().unwrap();
+        assert_eq!(v.scroll, scroll_after_j);
+    }
+    assert!(card_has(&v, "long_diff_59"));
     assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
     assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
     assert_eq!(
@@ -1476,8 +1585,10 @@ fn approval_boundary_accepts_shortcuts_when_only_diagnostics_fit() {
             terminal_id: None,
             task_id: None,
         }));
-        preview.classifier_reason =
-            Some("structured approval classifier request failed (endpoint-123/model)".into());
+        preview.classifier_reason = Some(format!(
+            "structured approval classifier request failed (endpoint-123/model)\n{}",
+            "Additional warning.\n".repeat(12)
+        ));
         v.set_permission_preview("bash", &preview);
         v.draw().unwrap();
         if expand {
@@ -1486,7 +1597,15 @@ fn approval_boundary_accepts_shortcuts_when_only_diagnostics_fit() {
         }
         let layout = v.geometry.card_layout.as_ref().unwrap();
         assert!(layout.body.height > 0);
-        assert!(!buffer_has(&v, "git status"), "{}", v.test_backend());
+        assert!(card_has(&v, "$ git status --short"), "{}", v.test_backend());
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        assert!(
+            card_has(&v, "Additional warning.") && !card_has(&v, "git status"),
+            "{}",
+            v.test_backend()
+        );
+        let layout = v.geometry.card_layout.as_ref().unwrap();
         let hit = layout.row_hits[0].1;
         assert!(buffer_has(&v, "(●) 1. Allow once"));
         assert_eq!(v.handle_crossterm(mouse_down(hit.x, hit.y)), None);
@@ -1503,10 +1622,10 @@ fn approval_boundary_accepts_shortcuts_when_only_diagnostics_fit() {
             );
         }
         let queued = Instant::now();
-        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.handle_crossterm(key_code(KeyCode::PageUp));
         assert_eq!(v.handle_crossterm(key_enter()), None);
         v.draw().unwrap();
-        assert!(buffer_has(&v, "git status"), "{}", v.test_backend());
+        assert!(card_has(&v, "git status"), "{}", v.test_backend());
         assert!(!buffer_has(&v, "PgDn review"));
         for event in [key_enter(), key('y'), key('1')] {
             assert_eq!(v.handle_crossterm_at(event, queued), None);
@@ -1552,7 +1671,7 @@ fn permission_keeps_draft_until_explicit_review() {
     assert_eq!(v.handle_crossterm(key('y')), None);
     v.draw().unwrap();
     assert_eq!(v.handle_crossterm_at(key('a'), queued), None);
-    assert!(buffer_has(&v, "y allow"));
+    assert!(buffer_has(&v, "↑↓ select · Enter confirm · Esc deny"));
     assert!(!buffer_has(&v, "Tab to review"));
     assert!(!buffer_has(&v, "Tab review approval"));
     assert_eq!(
@@ -2092,8 +2211,8 @@ fn permission_card_keeps_footer_while_body_scrolls() {
     assert!(
         v.permission
             .as_ref()
-            .is_some_and(|state| state.expanded && state.body_scroll == 0),
-        "first PageDown must expand a collapsed bash card without jumping"
+            .is_some_and(|state| !state.expanded && state.body_scroll == 4),
+        "first PageDown must advance one command page without expanding"
     );
     let body = v
         .geometry
@@ -2102,8 +2221,8 @@ fn permission_card_keeps_footer_while_body_scrolls() {
         .expect("permission card")
         .body;
     assert!(
-        in_card_body(&v, body, "perm-body-00"),
-        "expand-in-place must keep the first command line visible\n{}",
+        !in_card_body(&v, body, "perm-body-00"),
+        "second page must start after the four compact rows\n{}",
         v.test_backend()
     );
     assert!(
@@ -2590,7 +2709,7 @@ async fn wrapped_approval_options_have_full_labels_and_shared_hit_targets() {
     let (host, mut asks) = crate::permission_ui::InteractivePermission::pair();
     let mut rt = crate::session_ui_tests::test_runtime();
     rt.permission = host.clone();
-    let mut view = TuiView::headless_for_test(34, 24);
+    let mut view = TuiView::headless_for_test(26, 24);
 
     let owner = protocol::ExecutionOwner {
         session_id: "root".into(),
@@ -2628,17 +2747,17 @@ async fn wrapped_approval_options_have_full_labels_and_shared_hit_targets() {
         "fixed label `Allow once` missing: {screen}"
     );
     assert!(
-        screen.contains("Allow for this") && screen.contains("session"),
-        "full wrapped `Allow for this session` label missing: {screen}"
+        screen.contains("Allow for") && screen.contains("session"),
+        "full wrapped `Allow for session` label missing: {screen}"
     );
     assert!(
-        screen.contains("Deny") && screen.contains("differently"),
-        "full wrapped `Deny and tell it what to do differently` label missing: {screen}"
+        screen.contains("Deny") && screen.contains("guide"),
+        "full wrapped `Deny and guide` label missing: {screen}"
     );
 
     let first_row = (0..24)
-        .find(|&y| buffer_row(&view, y).contains("Allow for this"))
-        .expect("first row of wrapped Allow for this session");
+        .find(|&y| buffer_row(&view, y).contains("Allow for"))
+        .expect("first row of wrapped Allow for session");
     let cont_row = first_row + 1;
     assert!(
         buffer_row(&view, cont_row).contains("session"),
@@ -2646,12 +2765,17 @@ async fn wrapped_approval_options_have_full_labels_and_shared_hit_targets() {
         buffer_row(&view, cont_row)
     );
     let col1 = buffer_row(&view, first_row)
-        .find("Allow for this")
-        .expect("column on first row") as u16;
+        .split_once("Allow for")
+        .unwrap()
+        .0
+        .width() as u16;
     let col2 = buffer_row(&view, cont_row)
-        .find("session")
-        .expect("column on continuation row") as u16;
+        .split_once("session")
+        .unwrap()
+        .0
+        .width() as u16;
 
+    assert_eq!(col1, col2);
     // First click on wrapped line 1 selects option 1; second click on continuation line 2 submits it.
     assert!(view.handle_crossterm(mouse_down(col1, first_row)).is_none());
     assert!(view.handle_crossterm(mouse_up(col1, first_row)).is_none());
@@ -2666,7 +2790,7 @@ async fn wrapped_approval_options_have_full_labels_and_shared_hit_targets() {
     assert_eq!(req1.await, PermissionDecision::AllowSession);
 
     // Verify option area scrolls to keep selected wrapped option visible in tight height.
-    let mut small = TuiView::headless_for_test(34, 10);
+    let mut small = TuiView::headless_for_test(26, 10);
     let grant2 = PermissionGrant::Command {
         command: "echo wrapped-scroll".into(),
     };
@@ -2685,8 +2809,7 @@ async fn wrapped_approval_options_have_full_labels_and_shared_hit_targets() {
         assert!(small.handle_crossterm(key_code(KeyCode::Down)).is_none());
         small.draw().unwrap();
     }
-    let selected_option_is_visible =
-        buffer_has(&small, "Deny and tell") || buffer_has(&small, "differently");
+    let selected_option_is_visible = buffer_has(&small, "Deny and") || buffer_has(&small, "guide");
     assert!(
         selected_option_is_visible,
         "selected bottom option must scroll into view:\n{}",
@@ -3034,6 +3157,7 @@ fn mcp_incomplete_preview_without_a_value_only_allows_denial() {
             }
             v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
         }
+        v.draw().unwrap();
         assert_eq!(
             v.handle_crossterm(key_code(KeyCode::Esc)),
             Some(InputEvent::Line("n".into()))
@@ -3573,7 +3697,7 @@ async fn permission_ask_capabilities_require_grant_and_active_executor() {
     assert!(buffer_has(&view, "Allow once"));
     assert!(!buffer_has(&view, "Allow for this session"));
     assert!(buffer_has(&view, "Deny"));
-    assert!(buffer_has(&view, "Deny and tell it what to do differently"));
+    assert!(buffer_has(&view, "Deny and guide"));
 }
 
 #[tokio::test]
@@ -3649,7 +3773,7 @@ async fn permission_scope_clarity_shows_session_approval_only_when_unclear() {
     queue_permission_ask(&mut rt, &mut view, ask_sym);
     view.draw().unwrap();
     assert!(
-        buffer_has(&view, "Session approval: edit_file /outside/secret.txt"),
+        buffer_has(&view, "Scope: edit_file /outside/secret.txt"),
         "symlink-escaped grant path must be clarified collapsed:\n{}",
         view.test_backend()
     );
@@ -4004,7 +4128,7 @@ async fn space_in_path_respects_scope_boundary_deduplication() {
     queue_permission_ask(&mut rt, &mut view, ask1);
     view.draw().unwrap();
     assert!(
-        !buffer_has(&view, "Session approval:"),
+        !buffer_has(&view, "Scope:"),
         "exact space-containing path in summary must suppress duplicate Session approval line:\n{}",
         view.test_backend()
     );
@@ -4072,13 +4196,13 @@ fn child_permission_card_always_states_subagent_session_only_scope() {
     v.draw().unwrap();
     let rendered = buffer_text(&v);
     assert!(
-        rendered.contains("Applies to: cargo test")
-            && rendered.contains("(subagent /root/worker-1 session only)"),
+        rendered.contains("Scope: cargo test")
+            && rendered.contains("Session grant · /root/worker-1 only"),
         "child ask must explicitly scope session grant to subagent session:\n{rendered}"
     );
     assert!(
         !rendered.contains("Session approval:"),
-        "child ask should use `Applies to:` wording rather than ambiguous root wording:\n{rendered}"
+        "child ask should explicitly name the requesting agent:\n{rendered}"
     );
 }
 
@@ -4098,6 +4222,213 @@ mod rail7b2_tests {
             find_row(v, label).unwrap_or_else(|| panic!("missing {label}: {}", v.test_backend()));
         let line = buffer_row(v, y);
         (line[..line.find(label).unwrap()].width() as u16, y)
+    }
+
+    #[test]
+    fn approval8c_pending_digit_rollover_disarms_click() {
+        let mut rt = test_runtime();
+        let mut v = approval_view(45, 24, None);
+        v.input.set_text("unsent draft");
+        let (ask, mut rx) = approval_ask(Some("reviewer"));
+        let id = ask.prompt_id;
+        queue_permission_ask(&mut rt, &mut v, ask);
+        paint_approval(&rt, &mut v);
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::Tab)), None);
+        paint_approval(&rt, &mut v);
+        for overlap in [false, true] {
+            v.set_pending_approval_count(id, 9);
+            paint_approval(&rt, &mut v);
+            let (left, y) = position(&v, "F6 View agent");
+            let x = if overlap {
+                left + "F6 View agent".width() as u16 - 1
+            } else {
+                left
+            };
+            assert_eq!(v.handle_crossterm(mouse_down(x, y)), None);
+            v.set_pending_approval_count(id, 10);
+            paint_approval(&rt, &mut v);
+            assert!(
+                buffer_has(&v, "+10") && buffer_has(&v, "F6 Agent"),
+                "{}",
+                v.test_backend()
+            );
+            let (new_left, new_y) = position(&v, "F6 Agent");
+            assert_eq!(new_y, y);
+            assert_eq!(
+                (new_left..new_left + "F6 Agent".width() as u16).contains(&x),
+                overlap
+            );
+            assert_eq!(v.handle_crossterm(mouse_up(x, y)), None);
+            assert_eq!(v.active_subagent_path(), None);
+            assert_eq!(v.permission.as_ref().unwrap().prompt_id, Some(id));
+            assert_eq!(v.input.buffer(), "unsent draft");
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        }
+    }
+
+    #[test]
+    fn approval8c_source_matrix() {
+        for (start, case) in [
+            (None, "live"),
+            (Some("/root/reviewer"), "live"),
+            (Some("/root/b"), "live"),
+            (Some("/root/b"), "history"),
+            (Some("/root/b"), "missing"),
+            (Some("/root/b"), "agent"),
+            (Some("/root/b"), "conflict"),
+        ] {
+            let mut rt = test_runtime();
+            let mut v = approval_view(120, 36, start);
+            let (mut ask, mut rx) = approval_ask(Some("reviewer"));
+            let p = ask.preview.as_mut().unwrap();
+            let mut who = "/root/reviewer".to_owned();
+            match case {
+                "missing" => {
+                    p.source_agent_path = Some("  ".into());
+                    who = p.source_session_id.clone().unwrap();
+                }
+                "agent" => {
+                    p.source_agent_path = None;
+                    p.source_session_id = None;
+                    who = "reviewer-id".into();
+                    p.source_agent_id = Some(who.clone());
+                }
+                "history" | "conflict" => {
+                    let mut rows = v.subagents.clone();
+                    if case == "history" {
+                        let b = rows
+                            .iter_mut()
+                            .find(|s| s.canonical_path == "/root/b")
+                            .unwrap();
+                        b.resident = false;
+                        b.status = tools::AgentStatus::Shutdown;
+                    } else {
+                        let mut other = rows
+                            .iter()
+                            .find(|s| s.canonical_path == "/root/reviewer")
+                            .unwrap()
+                            .clone();
+                        other.session_id = "other".into();
+                        rows.push(other);
+                    }
+                    v.set_subagents(&rows);
+                }
+                _ => {}
+            }
+            ask.grant = Some(PermissionGrant::Command {
+                command: "cargo test retry".into(),
+            });
+            queue_permission_ask(&mut rt, &mut v, ask);
+            paint_approval(&rt, &mut v);
+            for label in [
+                format!("Run · {who}"),
+                format!("Session grant · {who} only"),
+                "Allow for agent session".into(),
+                "Scope: cargo test retry".into(),
+            ] {
+                assert!(
+                    card_has(&v, &label),
+                    "{case}: {label}: {}",
+                    v.test_backend()
+                );
+            }
+            assert_eq!(
+                buffer_has(&v, "F6 "),
+                matches!(case, "live" | "history") && start != Some("/root/reviewer"),
+                "{case}: {}",
+                v.test_backend()
+            );
+            answer_key(&mut rt, &mut v, key('a'));
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                ApprovalReply::Decision(PermissionDecision::AllowSession)
+            );
+        }
+    }
+
+    #[test]
+    fn approval8c_header_width_sweep() {
+        for agent in [true, false] {
+            let mut rt = test_runtime();
+            let mut v = approval_view(40, 24, (!agent).then_some("/root/b"));
+            let (ask, _rx) = approval_ask(agent.then_some("reviewer"));
+            let id = ask.prompt_id;
+            queue_permission_ask(&mut rt, &mut v, ask);
+            for n in [2, 0, 12] {
+                v.set_pending_approval_count(id, n);
+                for width in (32..=80).chain(20..32) {
+                    super::super::rail::resize_view(
+                        &mut v,
+                        width
+                            + match width {
+                                20..=31 => 6,
+                                70.. => 38,
+                                _ => 8,
+                            },
+                        24,
+                    );
+                    let header = v.geometry.card_layout.as_ref().unwrap().header;
+                    let title = buffer_row_in(&v, header, header.y);
+                    assert_eq!(header.width, width);
+                    let screen = v.test_backend().to_string();
+                    assert_eq!(screen.matches("F6 ").count(), 1, "{screen}");
+                    assert_eq!(
+                        title.contains(" more") || title.contains(" +"),
+                        n != 0,
+                        "{title}"
+                    );
+                    if agent && n == 2 {
+                        let expected = match width {
+                            31 => "Run · 2 more pending",
+                            32 => "Run · /root/reviewer +2 F6 Agent",
+                            37 => "+2 F6 View agent",
+                            38 | 45 => "· 2 more ",
+                            46 | 50 => "· 2 more pending",
+                            51 => "F6 View agent",
+                            _ => continue,
+                        };
+                        assert!(title.contains(expected), "{width}: {title}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn approval8c_child_scope_and_navigation() {
+        let mut rt = test_runtime();
+        let mut v = approval_view(40, 14, None);
+        let (mut ask, mut rx) = approval_ask(Some("reviewer"));
+        let command = "cargo test -p shell --lib";
+        let Some(tools::ToolDisplayData::Execute(run)) = &mut ask.preview.as_mut().unwrap().display
+        else {
+            unreachable!()
+        };
+        run.command = command.into();
+        ask.grant = Some(PermissionGrant::Command {
+            command: command.into(),
+        });
+        let (b, _b) = approval_ask(Some("b"));
+        let (c, _c) = approval_ask(None);
+        for pending in [ask, b, c] {
+            queue_permission_ask(&mut rt, &mut v, pending);
+        }
+        paint_approval(&rt, &mut v);
+        for label in [
+            "Run · /root/reviewer +2 F6 Agent",
+            "Scope: cargo test -p shell --lib",
+            "Agent: /root/reviewer only",
+        ] {
+            assert!(card_has(&v, label), "{label}: {}", v.test_backend());
+        }
+        super::super::rail::resize_view(&mut v, 55, 16);
+        paint_approval(&rt, &mut v);
+        assert!(card_has(&v, "Session grant · /root/reviewer only"));
+        answer_key(&mut rt, &mut v, key('a'));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ApprovalReply::Decision(PermissionDecision::AllowSession)
+        );
     }
 
     #[test]
@@ -4167,16 +4498,16 @@ mod rail7b2_tests {
                             },
                             if reusable { "3. Deny" } else { "2. Deny" },
                             if reusable {
-                                "4. Deny and tell"
+                                "4. Deny and guide"
                             } else {
-                                "3. Deny and tell"
+                                "3. Deny and guide"
                             },
                         ] {
                             assert!(buffer_has(&v, label), "{label}: {}", v.test_backend());
                         }
-                        assert_eq!(buffer_has(&v, "2. Allow for this session"), reusable);
+                        assert_eq!(buffer_has(&v, "2. Allow for agent session"), reusable);
                         assert_eq!(
-                            buffer_has(&v, "subagent /root/reviewer session only"),
+                            buffer_has(&v, "Session grant · /root/reviewer only"),
                             reusable
                         );
                         assert_eq!(parent(&v), before);
@@ -4416,7 +4747,7 @@ mod rail7b2_tests {
             let header = v.geometry.card_layout.as_ref().unwrap().header;
             assert_eq!(
                 buffer_row_in(&v, header, header.y),
-                "Permission required · 2 more pending    F6 View agent"
+                "Run · /root/reviewer · 2 more pending   F6 View agent"
             );
             let cell = cell_of_text(&v, header.y, "F6");
             assert_eq!(cell.bg, rgb(palette(theme).permission_bg));
@@ -4431,7 +4762,12 @@ mod rail7b2_tests {
         rt.publish_presented_permission(&v);
         let (x, y) = position(&v, "F6 ");
         assert!(
-            v.geometry.footer_area.contains(Position::new(x, y)),
+            v.geometry
+                .card_layout
+                .as_ref()
+                .unwrap()
+                .header
+                .contains(Position::new(x, y)),
             "{}",
             v.test_backend()
         );
@@ -4445,7 +4781,7 @@ mod rail7b2_tests {
     #[test]
     fn rail7b2_hidden_label_is_keyboard_only() {
         let mut rt = test_runtime();
-        let mut v = approval_view(20, 7, None);
+        let mut v = approval_view(20, 6, None);
         let (ask, mut rx) = approval_ask(Some("reviewer"));
         queue_permission_ask(&mut rt, &mut v, ask);
         let stale = Instant::now();
@@ -4464,6 +4800,39 @@ mod rail7b2_tests {
     }
 
     #[test]
+    fn approval8b_footer_navigation_owns_only_its_label() {
+        let mut rt = test_runtime();
+        let mut v = approval_view(26, 24, None);
+        // Permission +2 and F6 Agent cannot share a 20-cell header.
+        let (mut ask, _rx) = approval_ask(Some("reviewer"));
+        ask.name = "read_file".into();
+        ask.preview.as_mut().unwrap().display = None;
+        let id = ask.prompt_id;
+        queue_permission_ask(&mut rt, &mut v, ask);
+        v.set_pending_approval_count(id, 2);
+        paint_approval(&rt, &mut v);
+        assert!(card_has(&v, "Permission · 2 more"), "{}", v.test_backend());
+        let y = footer_row(&v);
+        let line = buffer_row(&v, y);
+        assert_eq!(
+            line.trim(),
+            "Esc deny · F6 View agent",
+            "{}",
+            v.test_backend()
+        );
+        assert!(!card_has(&v, "F6"));
+        let x = line.split_once("F6").unwrap().0.width() as u16;
+        for col in [x - 1, x + "F6 View agent".width() as u16, x] {
+            assert_eq!(v.active_subagent_path(), None);
+            assert_eq!(v.handle_crossterm(mouse_down(col, y)), None);
+            assert_eq!(v.handle_crossterm(mouse_up(col, y)), None);
+        }
+        assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
+        paint_approval(&rt, &mut v);
+        assert!(!buffer_has(&v, "F6"));
+    }
+
+    #[test]
     fn rail7b2_navigation_labels_stop_at_the_named_destination() {
         use crate::tui::app::permission_navigation::{approval_chrome, ApprovalTarget};
         let agent = ApprovalTarget::Agent {
@@ -4479,7 +4848,13 @@ mod rail7b2_tests {
             let max = (title.width() + 1 + full.width()) as u16;
             for width in min - 1..=max {
                 let header = Rect::new(0, 0, width, 1);
-                let chrome = approval_chrome(title, header, "", Rect::default(), Some(&target), 0);
+                let budget = crate::tui::app::permission_navigation::approval_header_budget(
+                    title,
+                    width as usize,
+                    Some(&target),
+                    0,
+                );
+                let chrome = approval_chrome(title, header, "", Rect::default(), &budget);
                 if width < min {
                     assert_eq!(chrome.title, title);
                     assert!(chrome.nav_rect.is_none());
@@ -4504,21 +4879,21 @@ mod rail7b2_tests {
         }
         super::super::rail::resize_view(&mut v, 40, 24);
         assert!(
-            buffer_has(&v, "Permission required +2"),
+            buffer_has(&v, "Run · /root/reviewer +2 F6 Agent"),
             "{}",
             v.test_backend()
         );
-        for width in 45..=58 {
+        for width in 46..=58 {
             super::super::rail::resize_view(&mut v, width, 24);
             rt.publish_presented_permission(&v);
             let header = v.geometry.card_layout.as_ref().unwrap().header;
             let title = buffer_row_in(&v, header, header.y);
             assert!(
-                title.starts_with("Permission required · 2 more"),
+                title.starts_with("Run · /root/reviewer · 2 more"),
                 "{width}: {title}"
             );
             assert_eq!(title.matches("F6 ").count(), 1, "{width}: {title}");
-            if (45..=49).contains(&header.width) {
+            if (46..=50).contains(&header.width) {
                 assert!(
                     title.contains("2 more pending") && title.ends_with("F6 Agent"),
                     "{width}: {title}"
@@ -4571,13 +4946,13 @@ mod rail7b2_tests {
             let text = buffer_text(&v);
             assert_eq!(
                 text.matches("F6 ").count(),
-                usize::from(w >= 40),
+                usize::from(h >= 7),
                 "{w}x{h}: {text}"
             );
             if w >= 40 {
                 let header = v.geometry.card_layout.as_ref().unwrap().header;
                 let title = buffer_row_in(&v, header, header.y);
-                if header.width >= 45 {
+                if header.width >= 46 {
                     assert!(title.contains("2 more pending"), "{text}");
                 } else {
                     // A shorter safety hint can leave room for the longer count.
@@ -4634,10 +5009,16 @@ mod rail7b2_tests {
         assert_eq!(v.active_subagent_path(), None);
         paint_approval(&rt, &mut v);
         let (_, lines) = permission_overlay::selectable_lines(&v).unwrap();
-        assert!(lines
-            .iter()
-            .flatten()
-            .all(|l| !l.text.contains("F6") && !l.text.contains("more pending")));
+        let omissions = v.painted_approval_omissions();
+        for (row, line) in lines.iter().enumerate() {
+            if let Some(line) = line {
+                for token in ["F6", "more pending"] {
+                    if let Some(i) = line.text.find(token) {
+                        assert!(omissions[row].iter().any(|r| r.contains(&i)));
+                    }
+                }
+            }
+        }
         for e in [
             mouse_down(count, y),
             mouse_up(count, y),
@@ -4887,4 +5268,81 @@ mod rail7b2_tests {
             Some(InputEvent::SubagentCancel { agent_path, .. }) if agent_path == "/root/reviewer"
         ));
     }
+}
+
+#[test]
+fn pr19_incomplete_arguments_do_not_page_or_auto_expand() {
+    let mut v = TuiView::headless_for_test(40, 12);
+    show_echo_preview(&mut v, &format!("{{\"{}", "k".repeat(4096)), true);
+    v.draw().unwrap();
+    assert!(card_has(&v, "Incomplete arguments"));
+    let body = v.geometry.card_layout.as_ref().unwrap().body;
+    v.handle_crossterm(key_code(KeyCode::PageDown));
+    v.handle_crossterm(mouse_scroll(MouseEventKind::ScrollDown, body.x, body.y));
+    let s = v.permission.as_ref().unwrap();
+    assert!(!s.expanded);
+    assert_eq!(s.body_scroll, 0);
+    assert_eq!(v.handle_crossterm(key('y')), None);
+    assert_eq!(
+        v.handle_crossterm(key('n')),
+        Some(InputEvent::Line("n".into()))
+    );
+}
+
+#[test]
+fn pr19_header_retries_navigation_when_footer_is_too_small() {
+    use super::subagents::{approval_ask, approval_view, paint_approval};
+    use crate::session_ui::queue_permission_ask;
+    use crate::session_ui_tests::test_runtime;
+    for agent in [true, false] {
+        for n in [2, 12] {
+            let mut rt = test_runtime();
+            let mut v = approval_view(20, 12, (!agent).then_some("/root/b"));
+            let (ask, mut rx) = approval_ask(agent.then_some("reviewer"));
+            let id = ask.prompt_id;
+            queue_permission_ask(&mut rt, &mut v, ask);
+            v.set_pending_approval_count(id, n);
+            for w in (20..=27).rev() {
+                super::rail::resize_view(&mut v, w, 12);
+                let l = v.geometry.card_layout.as_ref().unwrap();
+                let h = buffer_row_in(&v, l.header, l.header.y);
+                let f = buffer_row(&v, footer_row(&v));
+                let short = if agent { "F6 Agent" } else { "F6 Root" };
+                let fits =
+                    3 + short.len() + 1 + format!(" +{n}").len() <= usize::from(l.header.width);
+                let foot_fits = "Esc deny · ".width() + short.len()
+                    <= usize::from(v.geometry.footer_area.width);
+                assert_eq!(
+                    h.matches("F6 ").count() + f.matches("F6 ").count(),
+                    1,
+                    "{w}: {h} | {f}"
+                );
+                if fits || foot_fits {
+                    assert!(h.contains(&format!("+{n}")) || h.contains("more"), "{h}");
+                } else {
+                    assert!(h.contains(short), "{h}");
+                }
+            }
+            paint_approval(&rt, &mut v);
+            v.handle_crossterm(key_code(KeyCode::F(6)));
+            assert_eq!(v.active_subagent_path(), agent.then_some("/root/reviewer"));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn pr19_legacy_title_shrinks_for_agent_without_pending_count() {
+    use super::subagents::{approval_ask, approval_view, paint_approval};
+    use crate::session_ui::queue_permission_ask;
+    use crate::session_ui_tests::test_runtime;
+    let mut rt = test_runtime();
+    let mut v = approval_view(26, 24, None);
+    let (mut ask, _rx) = approval_ask(Some("reviewer"));
+    ask.name = "read_file".into();
+    ask.preview.as_mut().unwrap().display = None;
+    queue_permission_ask(&mut rt, &mut v, ask);
+    paint_approval(&rt, &mut v);
+    assert!(card_has(&v, "F6 Agent"), "{}", v.test_backend());
+    assert!(!buffer_row(&v, footer_row(&v)).contains("F6"));
 }

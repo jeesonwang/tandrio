@@ -3287,14 +3287,12 @@ fn footer_shows_overlay_hints() {
     v.set_model("gpt-5");
     v.set_permission_ask(Some(("bash", "echo")));
     let _ = v.draw();
-    assert!(
-        buffer_has(&v, "y allow once")
-            && buffer_has(&v, "a allow for session")
-            && !buffer_has(&v, "w always allow")
-            && buffer_has(&v, "n/Esc deny"),
-        "{}",
-        v.test_backend()
+    assert_eq!(
+        buffer_row(&v, footer_row(&v)).trim(),
+        "↑↓ select · Enter confirm · Esc deny"
     );
+    assert!(card_has(&v, "[y]") && card_has(&v, "[a]") && card_has(&v, "[n]"));
+    assert!(!buffer_has(&v, "w always allow"));
     v.permission_resolved(false);
     v.handle_crossterm(key('/'));
     let _ = v.draw();
@@ -7509,7 +7507,7 @@ fn delete_rewind_dismiss_all_modals_enforce_draw_input_and_small_screen_permissi
     );
     assert!(v.overlay_open(OverlayKind::Delete));
 
-    // 3. On a tiny terminal (< 20 cols) with modal open underneath, permission card still scrolls on wheel.
+    // 3. A Resize warning consumes the wheel without moving either surface.
     let mut small = TuiView::headless_for_test(18, 10);
     small.overlay(OverlayCommand::Open(OverlayOpen::Help {
         session_id: "s".into(),
@@ -7518,7 +7516,8 @@ fn delete_rewind_dismiss_all_modals_enforce_draw_input_and_small_screen_permissi
         "echo line1 && echo line2 && echo line3 && echo line4 && echo line5 && echo line6";
     small.set_permission_ask(Some(("bash", long_cmd)));
     small.draw().unwrap();
-    // First ScrollDown expands the collapsed permission card; second scrolls its body.
+    assert!(buffer_has(&small, "Resize"));
+    let before = (small.overlay_open(OverlayKind::Help), small.scroll);
     for _ in 0..2 {
         let _ = small.handle_crossterm(Event::Mouse(crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::ScrollDown,
@@ -7527,10 +7526,12 @@ fn delete_rewind_dismiss_all_modals_enforce_draw_input_and_small_screen_permissi
             modifiers: KeyModifiers::NONE,
         }));
     }
-    assert!(
-        small.permission.as_ref().unwrap().expanded
-            && small.permission.as_ref().unwrap().body_scroll > 0,
-        "wheel scroll must expand and scroll permission card on small terminal over open modal"
+    let card = small.permission.as_ref().unwrap();
+    assert!(!card.expanded);
+    assert_eq!(card.body_scroll, 0);
+    assert_eq!(
+        (small.overlay_open(OverlayKind::Help), small.scroll),
+        before
     );
 }
 

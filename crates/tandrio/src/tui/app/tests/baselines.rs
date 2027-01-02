@@ -1,6 +1,8 @@
 //! Characterization of the current screen, including known layout limitations.
 //! See tests/fixtures/tui/README.md before changing an expected frame.
 
+pub(super) mod approval_layout;
+
 use super::rail::{resize_view, running_agent};
 use super::*;
 use crate::ui::{PermissionAction, PermissionCardSnapshot};
@@ -782,17 +784,17 @@ fn edit_review_distinguishes_a_literal_final_question_mark_from_the_prompt() {
         let path = format!("{prefix}{suffix}");
         let mut v = edit_review_with_lines(session_edit(&path));
         resize_view(&mut v, 55, 14);
-        v.handle_crossterm(key_code(KeyCode::PageDown));
-        v.draw().unwrap();
+        assert!(card_has(&v, &prefix));
+        assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
         if !suffix.is_empty() {
-            assert!(card_has(&v, "(●) 1. Allow once"), "{}", v.test_backend());
-            assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
-            v.handle_crossterm(key_code(KeyCode::PageDown));
-            assert_eq!(v.handle_crossterm(key('y')), None);
-            v.draw().unwrap();
-            assert!(card_has(&v, "u{3f}?"), "{}", v.test_backend());
+            if !card_has(&v, "u{3f}") {
+                v.handle_crossterm(key_code(KeyCode::PageDown));
+                assert_eq!(v.handle_crossterm(key('y')), None);
+                v.draw().unwrap();
+            }
+            assert!(card_has(&v, "u{3f}"), "{}", v.test_backend());
         } else {
-            assert!(card_has(&v, &format!("{prefix}?")));
+            assert!(!card_has(&v, "u{3f}"));
         }
         assert!(card_has(&v, "(●) 1. Allow once"));
     }
@@ -824,7 +826,7 @@ fn edit_review_keeps_invisible_filename_characters_out_of_terminal_control_flow(
         v.set_permission_preview("edit_file", &edit_permission_preview(path));
         v.draw().unwrap();
         assert!(
-            card_has(&v, &format!("Allow Edit to {expected}?")),
+            card_has(&v, &format!("{expected}  ·  Not applied")),
             "{path:?}: {}",
             v.test_backend()
         );
@@ -834,10 +836,16 @@ fn edit_review_keeps_invisible_filename_characters_out_of_terminal_control_flow(
             v.test_backend()
         );
         let (_, lines) = permission_overlay::selectable_lines(&v).unwrap();
+        let omissions = v.painted_approval_omissions();
         assert!(lines
             .iter()
-            .flatten()
-            .any(|line| line.text == format!("Allow Edit to {expected}?")));
+            .enumerate()
+            .any(|(i, line)| line
+                .as_ref()
+                .is_some_and(
+                    |line| line.text.strip_prefix(expected) == Some("  ·  Not applied")
+                        && omissions[i].contains(&(expected.len()..line.text.len()))
+                )));
     }
 }
 
@@ -846,48 +854,49 @@ fn wrapped_edit_paths_keep_spaces_visible_before_approval() {
     let prefix = "x".repeat(47);
     let trailing = format!("{}␠", "x".repeat(46));
     for (path, expected) in [
-        (format!("{prefix}Z"), vec!["Allow Edit to", &prefix, "Z?"]),
-        (format!("{prefix} Z"), vec!["Allow Edit to", &prefix, "␠Z?"]),
-        (
-            format!("{prefix}␠Z"),
-            vec!["Allow Edit to", &prefix, r"\u{2420}Z?"],
-        ),
-        (
-            format!("{prefix}  Z"),
-            vec!["Allow Edit to", &prefix, "␠␠Z?"],
-        ),
-        (
-            format!("{} Z", "x".repeat(46)),
-            vec!["Allow Edit to", &trailing, "Z?"],
-        ),
+        (format!("{prefix}Z"), vec![&prefix, "Z"]),
+        (format!("{prefix} Z"), vec![&prefix, "␠Z"]),
+        (format!("{prefix}␠Z"), vec![&prefix, r"\u{2420}Z"]),
+        (format!("{prefix}  Z"), vec![&prefix, "␠␠Z"]),
+        (format!("{} Z", "x".repeat(46)), vec![&trailing, "Z"]),
         (
             format!("项目  资料/日报/{prefix} 中文"),
-            vec!["Allow Edit to 项目  资料/日报/", &prefix, "␠中文?"],
+            vec!["项目  资料/日报/", &prefix, "␠中文"],
         ),
     ] {
         let mut v = edit_review_with_lines(session_edit(&path));
         resize_view(&mut v, 55, 14);
-        for (index, row) in expected.iter().enumerate() {
+        let mut index = 0;
+        for _ in 0..8 {
             let (area, lines) = permission_overlay::selectable_lines(&v).unwrap();
-            let y = v.geometry.card_layout.as_ref().unwrap().body.y;
-            assert!(
-                visual_buffer_row(&v, y).contains(row),
-                "{path}: {}",
-                v.test_backend()
-            );
-            let line = lines[usize::from(y - area.y)].as_ref().unwrap();
-            assert_eq!(line.text, row.replace('␠', " "));
-            if index == 2 || (index == 1 && path.contains('/')) {
-                assert_eq!(line.joiner, SelectionJoiner::Empty);
+            let layout = v.geometry.card_layout.as_ref().unwrap();
+            for (offset, y) in (layout.body.y..layout.body.bottom()).enumerate() {
+                if layout.visible_body.start + offset != index || index >= expected.len() {
+                    continue;
+                }
+                let row = expected[index];
+                assert!(
+                    visual_buffer_row(&v, y).contains(row),
+                    "{path}: {}",
+                    v.test_backend()
+                );
+                let line = lines[usize::from(y - area.y)].as_ref().unwrap();
+                assert_eq!(line.text, row.replace('␠', " "));
+                if index > 0 {
+                    assert_eq!(line.joiner, SelectionJoiner::Empty);
+                }
+                index += 1;
             }
             assert_no_horizontal_overflow(&v);
-            if index + 1 < expected.len() {
-                assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
-                v.handle_crossterm(key_code(KeyCode::PageDown));
-                assert_eq!(v.handle_crossterm(key('a')), None);
-                v.draw().unwrap();
+            if index == expected.len() {
+                break;
             }
+            assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+            v.handle_crossterm(key_code(KeyCode::PageDown));
+            assert_eq!(v.handle_crossterm(key('a')), None);
+            v.draw().unwrap();
         }
+        assert_eq!(index, expected.len());
         assert!(card_has(&v, "(●) 1. Allow once"));
     }
 }
@@ -904,6 +913,9 @@ fn edit_path_stays_pageable_and_actionable_after_reflow() {
         v.set_permission_card(Some(&card));
         v.draw().unwrap();
         for _ in 0..2 {
+            if card_has(&v, "dddd/") {
+                break;
+            }
             v.handle_crossterm(key_code(KeyCode::PageDown));
             v.draw().unwrap();
         }
@@ -922,7 +934,7 @@ fn edit_path_stays_pageable_and_actionable_after_reflow() {
             v.handle_crossterm(key_code(KeyCode::PageDown));
         }
         v.draw().unwrap();
-        assert!(card_has(&v, "Z?"));
+        assert!(card_has(&v, "Z"));
         assert_eq!(
             v.handle_crossterm(key('a')),
             Some(InputEvent::PermissionAction {
@@ -935,7 +947,7 @@ fn edit_path_stays_pageable_and_actionable_after_reflow() {
 
 #[test]
 fn edit_review_can_revisit_the_path_without_moving_the_diff() {
-    let path = "reports/project-very-long-path-to-reproducing-the-problem/actual-target-file.txt";
+    let path = "reports/extra-long-directory-component/another-long-directory-component/before-the-target/one-more-component/project-very-long-path-to-reproducing-the-problem/actual-target-file.txt";
     for mouse in [false, true] {
         let mut v = edit_review_with_lines(session_edit(path));
         resize_view(&mut v, 55, 14);
@@ -976,7 +988,14 @@ fn edit_review_can_revisit_the_path_without_moving_the_diff() {
         v.handle_crossterm(page(true));
         v.draw().unwrap();
         assert!(
-            card_has(&v, "the-problem/"),
+            card_has(
+                &v,
+                if mouse {
+                    "the-problem/"
+                } else {
+                    "reports/extra-long-directory"
+                }
+            ),
             "mouse={mouse}: {}",
             v.test_backend()
         );
@@ -996,7 +1015,7 @@ fn edit_review_can_revisit_the_path_without_moving_the_diff() {
 
 #[test]
 fn page_up_at_the_start_of_an_edit_path_pages_the_diff_without_approving() {
-    let path = format!("reports/{}Z", "x".repeat(47));
+    let path = format!("reports/{}Z", "x".repeat(47 * 4));
     let mut v = edit_review_with_lines(session_edit(&path));
     resize_view(&mut v, 55, 14);
     let bottom = v.scroll;
@@ -1004,34 +1023,37 @@ fn page_up_at_the_start_of_an_edit_path_pages_the_diff_without_approving() {
         assert_eq!(v.handle_crossterm(key_code(code)), None);
         v.draw().unwrap();
     };
-    for _ in 0..2 {
-        page(&mut v, KeyCode::PageDown);
-    }
-    assert!(card_has(&v, "Z?") && card_has(&v, "(●) 1. Allow once"));
-    for _ in 0..2 {
-        page(&mut v, KeyCode::PageUp);
-        assert_eq!(v.scroll, bottom);
-    }
-    assert!(card_has(&v, "Allow Edit to reports/"));
+    page(&mut v, KeyCode::PageDown);
+    assert!(card_has(&v, "Z") && card_has(&v, "(●) 1. Allow once"));
+    page(&mut v, KeyCode::PageUp);
+    assert_eq!(v.scroll, bottom);
+    assert!(card_has(&v, "reports/"));
     let step = v.transcript_page_step() as usize;
     assert!(step > 1);
     page(&mut v, KeyCode::PageUp);
     assert_eq!(v.scroll, bottom - step);
-    assert!(card_has(&v, "Allow Edit to reports/"));
+    assert!(card_has(&v, "reports/"));
     assert!(card_has(&v, "(●) 1. Allow once"));
     assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
     page(&mut v, KeyCode::PageDown);
     assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
-    page(&mut v, KeyCode::PageDown);
-    assert!(card_has(&v, "Z?") && card_has(&v, "(●) 1. Allow once"));
+    assert!(card_has(&v, "Z") && card_has(&v, "(●) 1. Allow once"));
     assert_eq!(v.scroll, bottom - step);
+    for _ in 0..32 {
+        if card_has(&v, "added_line_24") {
+            break;
+        }
+        page(&mut v, KeyCode::PageDown);
+        assert_eq!(v.scroll, bottom - step);
+    }
+    assert!(card_has(&v, "added_line_24"));
     page(&mut v, KeyCode::PageDown);
     assert_eq!(v.scroll, bottom);
 }
 
 #[test]
 fn long_edit_path_can_be_approved_before_the_filename_page() {
-    let path = "reports/project-very-long-path-to-reproducing-the-problem/actual-target-file.txt";
+    let path = "reports/extra-long-directory-component/another-long-directory-component/before-the-target/one-more-component/project-very-long-path-to-reproducing-the-problem/actual-target-file.txt";
     for session in [true, false] {
         let mut card = approval("edit_file", session);
         let mut preview = edit_permission_preview(path);
@@ -1145,7 +1167,7 @@ fn root_and_delegated_edit_previews_preserve_lines_with_control_characters() {
         v.set_permission_card(Some(&card));
         v.draw().unwrap();
         assert!(buffer_has(&v, "1 + head␍tail␉end"), "{}", v.test_backend());
-        assert!(card_has(&v, "Allow Edit to report.rs?"));
+        assert!(card_has(&v, "report.rs  ·  Not applied"));
         assert!(!buffer_has(&v, "\r"));
         assert!(!buffer_has(&v, "\t"));
     }
@@ -1164,11 +1186,11 @@ fn delegated_edit_pages_keep_the_diff_and_target_bound_to_the_prompt() {
     let mut seen = Vec::new();
     for _ in 0..10 {
         for needle in [
-            "Applies to: edit_file src/main.rs",
-            "session only",
+            "src/main.rs  ·  Not applied",
+            "Scope: edit_file src/main.rs",
+            "Session grant · /root/worker only",
             "1 - old_value",
             "1 + new_value",
-            "Allow Edit to src/main.rs?",
         ] {
             if card_has(&v, needle) && !seen.contains(&needle) {
                 seen.push(needle);
@@ -1176,7 +1198,7 @@ fn delegated_edit_pages_keep_the_diff_and_target_bound_to_the_prompt() {
         }
         assert!(card_has(&v, "(●) 1. Allow once"));
         assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
-        if card_has(&v, "Allow Edit to src/main.rs?") {
+        if card_has(&v, "1 + new_value") {
             break;
         }
         v.handle_crossterm(key_code(KeyCode::PageDown));
@@ -1186,11 +1208,11 @@ fn delegated_edit_pages_keep_the_diff_and_target_bound_to_the_prompt() {
     assert_eq!(
         seen,
         [
-            "Applies to: edit_file src/main.rs",
-            "session only",
+            "src/main.rs  ·  Not applied",
+            "Scope: edit_file src/main.rs",
+            "Session grant · /root/worker only",
             "1 - old_value",
             "1 + new_value",
-            "Allow Edit to src/main.rs?"
         ]
     );
     assert_eq!(
@@ -1202,7 +1224,7 @@ fn delegated_edit_pages_keep_the_diff_and_target_bound_to_the_prompt() {
     );
     v.handle_crossterm(key_code(KeyCode::PageUp));
     v.draw().unwrap();
-    assert!(card_has(&v, "1 + new_value"));
+    assert!(card_has(&v, "src/main.rs  ·  Not applied"));
     assert_permission_action(&mut v, key('a'), PermissionAction::AllowSession);
     v.permission_resolved(false);
     v.draw().unwrap();
@@ -1217,36 +1239,33 @@ fn edit_review_does_not_hide_a_distinct_session_target_inside_a_longer_name() {
     let mut v = edit_review_with_lines(card);
     resize_view(&mut v, 55, 14);
     assert!(
-        card_has(&v, "Session approval: edit_file report"),
+        card_has(&v, "Scope: edit_file report"),
         "{}",
         v.test_backend()
     );
     assert_permission_action(&mut v, key('a'), PermissionAction::AllowSession);
-    v.handle_crossterm(key_code(KeyCode::PageDown));
+    assert!(card_has(&v, "report final.txt  ·  Not applied"));
     v.draw().unwrap();
-    assert!(card_has(&v, "Allow Edit to report final.txt?"));
     assert!(card_has(&v, "(●) 2. Allow for this session"));
 }
 
 #[test]
 fn edit_session_scope_preserves_spaces_at_its_own_wrap_boundary() {
     let mut card = session_edit("alias.txt");
-    let prefix = "Session approval: edit_file ";
+    let prefix = "Scope: edit_file ";
     let target = format!("{} Z", "x".repeat(47 - prefix.len()));
     card.grant_label = Some(format!("edit_file {target}"));
     let mut v = edit_review_with_lines(card);
     resize_view(&mut v, 55, 14);
     assert!(card_has(&v, prefix));
-    v.handle_crossterm(key_code(KeyCode::PageDown));
-    v.draw().unwrap();
+    assert!(card_has(&v, "alias.txt  ·  Not applied"));
     assert!(card_has(&v, "␠Z"), "{}", v.test_backend());
     let (area, lines) = permission_overlay::selectable_lines(&v).unwrap();
-    let y = v.geometry.card_layout.as_ref().unwrap().body.y;
+    let y = find_row_in(&v, v.geometry.card_layout.as_ref().unwrap().body, "␠Z").unwrap();
     assert_eq!(lines[usize::from(y - area.y)].as_ref().unwrap().text, " Z");
     assert_permission_action(&mut v, key('a'), PermissionAction::AllowSession);
-    v.handle_crossterm(key_code(KeyCode::PageDown));
     v.draw().unwrap();
-    assert!(card_has(&v, "Allow Edit to alias.txt?"));
+    assert!(card_has(&v, "alias.txt  ·  Not applied"));
     assert!(card_has(&v, "(●) 2. Allow for this session"));
 }
 
@@ -1254,10 +1273,18 @@ fn edit_session_scope_preserves_spaces_at_its_own_wrap_boundary() {
 fn edit_approval_cannot_submit_when_the_card_covers_the_entire_diff() {
     let card = session_edit("a");
     let mut v = edit_review_with_lines(card.clone());
-    for (w, h) in [(55, 13), (27, 8), (22, 14)] {
+    for (w, h) in [(55, 12), (27, 8), (22, 13)] {
         resize_view(&mut v, w, h);
         assert_eq!(v.geometry.transcript_area.height, 0, "{}", v.test_backend());
-        assert!(card_has(&v, "Allow Edit to a?"), "{}", v.test_backend());
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        assert_eq!(
+            buffer_row_in(&v, body, body.y).trim_end(),
+            if body.width >= 17 {
+                "a  ·  Not applied"
+            } else {
+                "a"
+            }
+        );
         let option = v.geometry.card_layout.as_ref().unwrap().footer;
         for event in [
             key_enter(),
@@ -1303,7 +1330,7 @@ fn edit_approval_cannot_submit_when_the_card_covers_the_entire_diff() {
             })
         );
     }
-    resize_view(&mut v, 55, 13);
+    resize_view(&mut v, 55, 12);
     assert_eq!(
         v.handle_crossterm(key_code(KeyCode::Esc)),
         Some(InputEvent::PermissionAction {
@@ -1311,6 +1338,35 @@ fn edit_approval_cannot_submit_when_the_card_covers_the_entire_diff() {
             action: PermissionAction::Deny,
         })
     );
+}
+
+#[test]
+fn approval8a_edit_rail_survives_compact_choices_with_room_for_diff() {
+    for session in [false, true] {
+        let mut v = view(80, 36);
+        v.echo_user("Inspect the output");
+        v.begin_turn();
+        todos(&mut v);
+        v.set_permission_card(Some(&approval("edit_file", session)));
+        for height in [36, 25, 24, 25, 36] {
+            resize_view(&mut v, 80, height);
+            let card = v.geometry.card_layout.as_ref().unwrap();
+            let transcript = v.geometry.transcript_area;
+            for needle in ["1 - old_value", "1 + new_value"] {
+                assert!(find_row_in(&v, transcript, needle).is_some_and(|y| y < card.outer.y));
+            }
+            if height >= 25 {
+                assert_eq!(v.geometry.rail_area.width, 30, "{}", v.test_backend());
+                assert!(buffer_has(&v, "Todos 1/3"));
+                assert_eq!(card.body.width, 42);
+                assert_eq!(card.footer.height as usize, if session { 4 } else { 3 });
+            } else {
+                assert!(v.geometry.rail_area.is_empty(), "{}", v.test_backend());
+                assert_eq!(card.body.width, 72);
+            }
+            assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+        }
+    }
 }
 
 #[test]
@@ -1617,66 +1673,84 @@ fn provider_error_replaces_the_busy_indicator_and_leaves_the_prompt_editable() {
 fn displayed_numbers_shortcuts_and_mouse_agree_on_each_approval_action() {
     use PermissionAction::{AllowOnce, AllowSession, Deny, EditGuidance};
 
-    for tool in ["bash", "edit_file"] {
-        for session in [false, true] {
-            let card = approval(tool, session);
-            let mut v = view(80, 24);
-            v.set_permission_card(Some(&card));
-            v.draw().unwrap();
-            let event = |action| {
-                Some(InputEvent::PermissionAction {
-                    prompt_id: card.prompt_id,
-                    action,
-                })
-            };
-            assert_eq!(v.handle_crossterm(key_enter()), event(AllowOnce));
-            if !session {
-                assert!(!buffer_has(&v, "Allow for this session"));
-                assert_eq!(v.handle_crossterm(key('a')), None);
-                assert_eq!(v.handle_crossterm(key('4')), None);
-            }
+    for (tool, child) in [
+        ("bash", false),
+        ("edit_file", false),
+        ("bash", true),
+        ("edit_file", true),
+    ] {
+        for (session, guide) in [(false, false), (false, true), (true, false), (true, true)] {
+            let fresh = || approval_layout::choice_view(tool, session, guide, child);
             let mut actions = vec![('y', "Allow once", AllowOnce)];
             if session {
-                actions.push(('a', "Allow for this session", AllowSession));
+                actions.push((
+                    'a',
+                    if child {
+                        "Allow for agent session"
+                    } else {
+                        "Allow for this session"
+                    },
+                    AllowSession,
+                ));
             }
-            actions.extend([('n', "Deny", Deny), ('c', "Deny and tell", EditGuidance)]);
+            actions.push(('n', "Deny", Deny));
+            if guide {
+                actions.push(('c', "Deny and guide", EditGuidance));
+            }
+            let mut v = fresh();
+            assert_permission_action(&mut v, key_enter(), AllowOnce);
+            if actions.len() < 4 {
+                assert_eq!(v.handle_crossterm(key('4')), None);
+            }
             for (idx, (shortcut, label, action)) in actions.into_iter().enumerate() {
                 let number = idx + 1;
                 let needle = format!("{number}. {label}");
-                let y = find_row(&v, &needle)
-                    .unwrap_or_else(|| panic!("missing {needle} in {}", v.test_backend()));
                 let digit = char::from_digit(number as u32, 10).unwrap();
                 for ch in [shortcut, digit] {
-                    assert_eq!(
-                        v.handle_crossterm(key(ch)),
-                        event(action.clone()),
-                        "{tool} {session} {ch}"
-                    );
+                    assert_permission_action(&mut fresh(), key(ch), action.clone());
                 }
-                // Click the painted text, independently of the internal hit map.
-                let line = visual_buffer_row(&v, y);
-                let x = UnicodeWidthStr::width(line.split_once(&needle).unwrap().0) as u16;
-                let now = Instant::now();
-                assert_eq!(v.handle_crossterm_at(mouse_down(x, y), now), None);
-                assert_eq!(v.handle_crossterm_at(mouse_up(x, y), now), None);
-                assert_eq!(v.handle_crossterm_at(mouse_down(x, y), now), None);
-                assert_eq!(v.handle_crossterm_at(mouse_up(x, y), now), event(action));
+                for double in [false, true] {
+                    let mut v = fresh();
+                    // Click the painted label, independently of the internal hit map.
+                    let y = find_row(&v, &needle)
+                        .unwrap_or_else(|| panic!("missing {needle} in {}", v.test_backend()));
+                    let line = visual_buffer_row(&v, y);
+                    let x = UnicodeWidthStr::width(line.split_once(&needle).unwrap().0) as u16;
+                    let now = Instant::now();
+                    assert_eq!(v.handle_crossterm_at(mouse_down(x, y), now), None);
+                    assert_eq!(v.handle_crossterm_at(mouse_up(x, y), now), None);
+                    assert_eq!(v.permission.as_ref().unwrap().selected, idx);
+                    if double {
+                        assert_eq!(v.handle_crossterm_at(mouse_down(x, y), now), None);
+                        let prompt_id = v.permission.as_ref().unwrap().prompt_id.unwrap();
+                        assert_eq!(
+                            v.handle_crossterm_at(mouse_up(x, y), now),
+                            Some(InputEvent::PermissionAction {
+                                prompt_id,
+                                action: action.clone()
+                            })
+                        );
+                    } else {
+                        v.draw().unwrap();
+                        assert_permission_action(&mut v, key_enter(), action.clone());
+                    }
+                }
             }
         }
     }
 }
 
 #[test]
-fn approval_options_stay_active_when_the_command_is_below_the_fold() {
+fn approval_options_stay_active_on_the_first_command_page() {
     let mut v = view(55, 14);
     let card = approval("bash", false);
     v.begin_turn();
     v.set_permission_card(Some(&card));
     v.draw().unwrap();
-    assert!(!card_has(&v, "printf approval-probe"));
+    assert!(card_has(&v, "$ printf approval-probe"));
     assert!(card_has(&v, "(●) 1. Allow once"));
     assert!(card_has(&v, "(○) 2. Deny"));
-    assert!(card_has(&v, "(○) 3. Deny and tell"));
+    assert!(card_has(&v, "(○) 3. Deny and guide"));
     let y = find_row(&v, "Allow once").unwrap();
     let x = v.geometry.card_layout.as_ref().unwrap().footer.x + 7;
     v.handle_crossterm(mouse_move(x, y));
@@ -1687,17 +1761,12 @@ fn approval_options_stay_active_when_the_command_is_below_the_fold() {
     assert_eq!(v.handle_crossterm(mouse_up(x, y)), None);
     assert_eq!(v.handle_crossterm(mouse_down(x, y)), None);
     assert_permission_action(&mut v, mouse_up(x, y), PermissionAction::AllowOnce);
-    for _ in 0..8 {
-        if card_has(&v, "printf approval-probe") {
-            break;
-        }
-        assert_permission_action(&mut v, key_enter(), PermissionAction::AllowOnce);
-        assert_eq!(v.handle_crossterm(key_code(KeyCode::PageDown)), None);
-        assert_eq!(v.handle_crossterm(key('y')), None);
-        v.draw().unwrap();
-    }
+    assert_permission_action(&mut v, key_enter(), PermissionAction::AllowOnce);
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::PageDown)), None);
+    assert_eq!(v.handle_crossterm(key('y')), None);
+    v.draw().unwrap();
     assert!(
-        card_has(&v, "printf approval-probe"),
+        card_has(&v, "$ printf approval-probe"),
         "{}",
         v.test_backend()
     );

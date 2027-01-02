@@ -71,6 +71,15 @@ impl TuiView {
         mouse: MouseEvent,
         captured_at: Instant,
     ) -> Option<InputEvent> {
+        if self.permission.is_some()
+            && (self.approval_layout.is_none() || self.stale_approval_layout(captured_at))
+        {
+            // Finish capture from the previous surface without activating it.
+            if mouse.kind == MouseEventKind::Up(MouseButton::Left) {
+                self.cancel_pointer_capture();
+            }
+            return None;
+        }
         if self.approval_mouse(mouse, captured_at) {
             return None;
         }
@@ -108,9 +117,12 @@ impl TuiView {
                 }
                 if let Some(card) = self.geometry.card_layout.as_ref() {
                     if card.body.contains(position)
-                        && self.permission.as_ref().is_some_and(|s| s.edit_preview)
+                        && self
+                            .permission
+                            .as_ref()
+                            .is_some_and(|s| s.edit_preview || s.uses_approval_layout())
                     {
-                        // A one-row path viewport must not skip components.
+                        // Advance one physical row, even in a one-row viewport.
                         permission_overlay::scroll(self, dir);
                         return None;
                     }

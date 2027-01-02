@@ -11,6 +11,7 @@ pub(super) struct FrameCommit {
     pub(super) cue_visible: bool,
     pub(super) cue_button: Rect,
     pub(super) card_layout: Option<CardLayout>,
+    pub(super) approval_layout: Option<super::approval_layout::ApprovalLayout>,
     pub(super) approval_entry: Option<super::permission_navigation::ApprovalEntry>,
     pub(super) offset: usize,
     pub(super) page: u16,
@@ -68,6 +69,25 @@ impl TuiView {
         }
     }
 
+    // Guidance transitions keep the active prompt bound to the editor so
+    // queued typing is safe, but its previous page and mouse map are stale.
+    pub(crate) fn invalidate_approval_layout(&mut self) {
+        self.invalidate_permission_input();
+        self.approval_layout = None;
+        self.permission_text_selection = None;
+        if let Some(state) = &mut self.permission {
+            state.hovered = None;
+            self.note_approval_reflow();
+            self.geometry.card_layout = None;
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn invalidate_unpainted_approval(&mut self) {
+        self.invalidate_approval_layout();
+        self.permission_frame_drawn = false;
+    }
+
     pub(super) fn invalidate_unpainted_frame(&mut self) {
         self.painted_slash = None;
         if let Some(picker) = self.overlays.permissions.as_mut() {
@@ -79,8 +99,7 @@ impl TuiView {
         self.invalidate_rail_frame();
         self.geometry.queue_selection = None;
         self.note_confirmation_frame(false, false);
-        self.invalidate_permission_input();
-        self.permission_frame_drawn = false;
+        self.invalidate_unpainted_approval();
         self.queue_interrupt = None;
         self.overlays.modal_chrome.resume_delete_target = None;
         self.overlays.modal_chrome.resume_delete_presented_at = None;
@@ -101,6 +120,7 @@ impl TuiView {
             cue_visible,
             cue_button,
             card_layout,
+            approval_layout,
             approval_entry,
             offset,
             page,
@@ -225,6 +245,13 @@ impl TuiView {
         } else {
             Rect::default()
         };
+        if let (Some(state), Some(plan)) = (&mut self.permission, &approval_layout) {
+            if !plan.layout.visible_body.is_empty() {
+                state.body_anchor = plan.reading_anchor;
+                state.body_scroll = plan.layout.visible_body.start;
+            }
+        }
+        self.approval_layout = approval_layout;
         self.commit_approval_navigation(approval_entry);
         self.geometry.card_layout = card_layout;
         self.permission_frame_drawn = self.permission.is_some();

@@ -20208,24 +20208,19 @@ async fn effective_permission_mode_renders_default_when_untrusted_and_downgrades
     )
     .await
     .expect("post-lock trust check must re-resolve workspace trust after barrier release");
+    // As with /status above, let the UI task acquire the shared lock to
+    // apply both updates before drawing the frame under that lock.
     timeout(Duration::from_secs(3), async {
         loop {
-            let (rendered, is_once) = {
-                let mut guard = tui2.lock().unwrap();
-                let _ = guard.draw();
-                let rendered = guard.test_backend().to_string();
-                let is_once = guard
-                    .permission
-                    .as_ref()
-                    .is_some_and(|card| card.requirement == tools::PermissionRequirement::Once);
-                (rendered, is_once)
+            let ready = {
+                let guard = tui2.lock().unwrap();
+                guard.permission_mode_flags() == (false, false, false)
+                    && guard
+                        .permission
+                        .as_ref()
+                        .is_some_and(|card| card.requirement == tools::PermissionRequirement::Once)
             };
-            if is_once
-                && rendered.contains("default")
-                && !rendered.contains("Allow for session")
-                && !rendered.contains("Allow for this session")
-                && !rendered.contains("a allow for session")
-            {
+            if ready {
                 break;
             }
             tokio::task::yield_now().await;
@@ -20233,6 +20228,19 @@ async fn effective_permission_mode_renders_default_when_untrusted_and_downgrades
     })
     .await
     .expect("revoked trust after barrier must update TuiView status bar and once card");
+    let rendered = {
+        let mut guard = tui2.lock().unwrap();
+        guard.draw().unwrap();
+        guard.test_backend().to_string()
+    };
+    assert!(
+        rendered.contains("default")
+            && !rendered.contains("always-approve")
+            && !rendered.contains("Allow for session")
+            && !rendered.contains("Allow for this session")
+            && !rendered.contains("a allow for session"),
+        "expected default mode and a once-only card after trust revocation: {rendered}"
+    );
 
     // Pressing `a` on the once-only card must be rejected (card stays open), then `y` confirms once.
     input_tx2.send(perm2_input.capture_line("a")).unwrap();
@@ -21477,6 +21485,13 @@ async fn legacy_terminal_guidance_typing_bypasses_and_does_not_poison_shortcuts(
     assert_eq!(permission.guidance_prompt(), None);
     assert!(rt.active_ask.is_some());
 
+    // A queued character from the editor cannot become a decision before
+    // the review layout has been painted again. It must not bind the next key.
+    let queued = terminal.capture_with_guidance(press(KeyCode::Char('n')), Some(p3), true);
+    assert!(queued.route(&rt, &mut view).is_none());
+    assert!(rt.active_ask.is_some());
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
     let deny3 = terminal
         .capture_with_guidance(
             press(KeyCode::Char('n')),

@@ -30,16 +30,102 @@ enum ViewTransition {
 pub(super) struct ApprovalNavigation {
     entry: Option<(ApprovalEntry, Instant)>,
     switched: ViewTransition,
+    // Layout changes invalidate page and pointer input but keep the same editor.
+    layout: ViewTransition,
     // Keep ownership of the release even when an intervening event disarms the press.
     captured: bool,
     armed: bool,
     last_click: Option<(Rect, Instant)>,
 }
 
-#[derive(Default)]
+pub(super) struct HeaderBudget {
+    pub(super) count: String,
+    pub(super) label: Option<&'static str>,
+    pub(super) footer_nav: bool,
+    pub(super) remaining: usize,
+}
+
+pub(super) fn full_navigation_label(short: &str) -> &str {
+    match short {
+        "F6 Agent" => "F6 View agent",
+        "F6 Root" => "F6 View root",
+        _ => short,
+    }
+}
+
+impl HeaderBudget {
+    // Only spend the space left by the operation, notice and page number.
+    pub(super) fn upgrade(&mut self, pending: usize) {
+        if !self.count.is_empty() {
+            let available = self.remaining + self.count.width();
+            for text in [
+                format!(" · {pending} more pending"),
+                format!(" · {pending} more"),
+            ] {
+                if text.width() <= available {
+                    self.remaining = available - text.width();
+                    self.count = text;
+                    break;
+                }
+            }
+        }
+        if let Some(short) = self.label.filter(|_| !self.footer_nav) {
+            let long = full_navigation_label(short);
+            let extra = long.width() - short.width();
+            if extra <= self.remaining {
+                self.remaining -= extra;
+                self.label = Some(long);
+            }
+        }
+    }
+}
+
+pub(super) fn reserve_header(
+    subject: &str,
+    width: usize,
+    target: Option<&ApprovalTarget>,
+    pending: usize,
+) -> HeaderBudget {
+    let label = target.map(|target| match target {
+        ApprovalTarget::Root => "F6 Root",
+        ApprovalTarget::Agent { .. } => "F6 Agent",
+    });
+    let mut remaining = width.saturating_sub(subject.width());
+    let mut count = if pending > 0 {
+        format!(" +{pending}")
+    } else {
+        String::new()
+    };
+    let nav = label.map_or(0, |short| short.width() + 1);
+    let footer_nav = label.is_some() && nav + count.width() > remaining;
+    if !footer_nav {
+        remaining = remaining.saturating_sub(nav);
+    }
+    if count.width() > remaining {
+        count.clear();
+    }
+    remaining -= count.width();
+    HeaderBudget {
+        count,
+        label,
+        footer_nav,
+        remaining,
+    }
+}
+
+pub(super) fn approval_header_budget(
+    subject: &str,
+    width: usize,
+    target: Option<&ApprovalTarget>,
+    pending: usize,
+) -> HeaderBudget {
+    let mut budget = reserve_header(subject, width, target, pending);
+    budget.upgrade(pending);
+    budget
+}
+
 pub(super) struct ApprovalChrome {
     pub(super) title: String,
-    pub(super) hint_suffix: Option<String>,
     pub(super) nav_rect: Option<Rect>,
 }
 
@@ -48,66 +134,29 @@ pub(super) fn approval_chrome(
     header: Rect,
     hint: &str,
     hint_area: Rect,
-    target: Option<&ApprovalTarget>,
-    pending: usize,
+    budget: &HeaderBudget,
 ) -> ApprovalChrome {
-    let mut result = ApprovalChrome::default();
-    let mut title_label = None;
-    let mut title_budget = header.width as usize;
-    let mut left = title.to_owned();
-    let labels = target.map(|target| match target {
-        ApprovalTarget::Root => ["F6 View root", "F6 Root"],
-        ApprovalTarget::Agent { .. } => ["F6 View agent", "F6 Agent"],
-    });
-    if pending > 0 {
-        // Reserve a whole count before choosing how much of the F6 label fits.
-        let available = title_budget.saturating_sub(title.width());
-        let short = format!(" +{pending}");
-        let minimum_nav = labels.map_or(0, |[_, short]| 1 + short.width());
-        let budget = available.saturating_sub(minimum_nav);
-        if let Some(count) = [
-            format!(" · {pending} more pending"),
-            format!(" · {pending} more"),
-        ]
-        .into_iter()
-        .find(|count| count.width() <= budget)
-        {
-            left.push_str(&count);
-        } else if short.width() <= available {
-            left.push_str(&short);
-        }
-    }
-    if let Some(labels) = labels {
-        for (area, used, in_title) in [
-            (header, left.width(), true),
-            (hint_area, hint.width(), false),
-        ] {
-            if area.is_empty() {
-                continue;
-            }
-            if let Some(label) = labels
-                .iter()
-                .find(|label| used + 1 + label.width() <= area.width as usize)
-            {
-                let x = area.right() - label.width() as u16;
-                result.nav_rect = Some(Rect::new(x, area.y, label.width() as u16, 1));
-                if in_title {
-                    title_budget = (x - area.x - 1) as usize;
-                    title_label = Some(*label);
-                } else {
-                    let gap = (x - area.x) as usize - used;
-                    result.hint_suffix = Some(format!("{}{label}", " ".repeat(gap)));
+    let mut title = format!("{title}{}", budget.count);
+    let mut nav_rect = None;
+    if let Some(label) = budget.label {
+        if budget.footer_nav {
+            if !hint_area.is_empty() && hint.width() <= usize::from(hint_area.width) {
+                if let Some((prefix, nav)) = hint
+                    .rsplit_once(" · ")
+                    .filter(|(_, s)| s.starts_with("F6 "))
+                {
+                    let x = hint_area.x + (prefix.width() + " · ".width()) as u16;
+                    nav_rect = Some(Rect::new(x, hint_area.y, nav.width() as u16, 1));
                 }
-                break;
             }
+        } else if !header.is_empty() && title.width() + label.width() < usize::from(header.width) {
+            let x = header.right() - label.width() as u16;
+            nav_rect = Some(Rect::new(x, header.y, label.width() as u16, 1));
+            title.push_str(&" ".repeat(header.width as usize - title.width() - label.width()));
+            title.push_str(label);
         }
     }
-    if let Some(label) = title_label {
-        left.push_str(&" ".repeat(title_budget + 1 - left.width()));
-        left.push_str(label);
-    }
-    result.title = left;
-    result
+    ApprovalChrome { title, nav_rect }
 }
 
 impl TuiView {
@@ -230,13 +279,16 @@ impl TuiView {
         }
         // Even a committed frame without card space ends the transition. The
         // layout guard still blocks approval, but fresh denial must work.
-        if matches!(nav.switched, ViewTransition::AwaitingPaint(_)) {
-            nav.switched = ViewTransition::Presented(Instant::now());
+        for transition in [&mut nav.switched, &mut nav.layout] {
+            if matches!(transition, ViewTransition::AwaitingPaint(_)) {
+                *transition = ViewTransition::Presented(Instant::now());
+            }
         }
     }
 
     pub(crate) fn clear_approval_navigation(&mut self) {
         // Both the captured gesture and double-click window belong to this request.
+        self.approval_layout = None;
         self.approval_navigation = ApprovalNavigation::default();
     }
 
@@ -267,14 +319,30 @@ impl TuiView {
         matches!(self.approval_navigation.switched, ViewTransition::AwaitingPaint(at) if captured_at >= at)
     }
 
+    pub(super) fn note_approval_reflow(&mut self) {
+        self.approval_navigation.layout = ViewTransition::AwaitingPaint(Instant::now());
+    }
+
+    pub(crate) fn stale_approval_layout(&self, captured_at: Instant) -> bool {
+        self.approval_navigation.layout.stale(captured_at)
+    }
+
     pub(super) fn stale_approval_input(&self, captured_at: Instant) -> bool {
-        match self.approval_navigation.switched {
+        self.approval_navigation.switched.stale(captured_at)
+    }
+}
+
+impl ViewTransition {
+    fn stale(&self, captured_at: Instant) -> bool {
+        match *self {
             ViewTransition::Unchanged => false,
             ViewTransition::AwaitingPaint(_) => true,
             ViewTransition::Presented(at) => captured_at < at,
         }
     }
+}
 
+impl TuiView {
     pub(crate) fn activate_approval_navigation(&mut self, captured_at: Instant) -> bool {
         let Some((entry, at)) = &self.approval_navigation.entry else {
             return false;
@@ -306,6 +374,7 @@ impl TuiView {
         self.cancel_pointer_capture();
         self.permission_text_selection = None;
         self.pointer_position = None;
+        self.approval_layout = None;
         self.geometry.card_layout = None;
         self.permission_frame_drawn = false;
         let at_root = self.active_subagent_view().is_none();
@@ -376,5 +445,40 @@ impl TuiView {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn approval8c_header_budget_boundaries() {
+        let subject = "Run · /root/reviewer";
+        let agent = ApprovalTarget::Agent {
+            session_id: "a".into(),
+            path: "/root/reviewer".into(),
+        };
+        for (target, short, long) in [
+            (&agent, "F6 Agent", "F6 View agent"),
+            (&ApprovalTarget::Root, "F6 Root", "F6 View root"),
+        ] {
+            for n in [0, 2, 12] {
+                for width in 20..=80 {
+                    let b = approval_header_budget(subject, width, Some(target), n);
+                    let min_count = if n == 0 { 0 } else { format!(" +{n}").width() };
+                    let fits = width >= 20 + short.width() + 1 + min_count;
+                    assert_eq!(b.footer_nav, !fits);
+                    if fits {
+                        assert_eq!(b.count.is_empty(), n == 0);
+                        let room = width - 20 - b.count.width();
+                        assert_eq!(
+                            b.label,
+                            Some(if room > long.width() { long } else { short })
+                        );
+                        assert_eq!(b.remaining + b.label.unwrap().width() + 1, room);
+                    }
+                }
+            }
+        }
     }
 }

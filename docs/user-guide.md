@@ -193,10 +193,20 @@ apply once the card has focus. With an empty composer, the card takes focus
 immediately. The available choices depend on the requested action and
 workspace policy.
 
-You can answer the active request from any conversation. The tool line identifies
-the requester. A subagent's session grant applies only to that subagent.
+You can answer the active request from any conversation. Look for the
+requester in the title or on a separate line. A subagent's session grant
+applies only to that subagent. Check the full command or path next to
+`Scope:` before allowing reuse. A root request can omit this line when
+the entire operation is visible and matches the grant exactly. If display
+sanitization changes the command, the card keeps a separate, sanitized
+scope line. Expand details to check the grant. `Scope unavailable` means the request did
+not supply a label for the grant.
 `N more pending` counts other requests still waiting, excluding the current one.
-On narrow screens the count shortens to `N more` or `+N`.
+On narrow screens the count shortens to `N more` or `+N`. A restriction
+or page number takes priority over a longer count or navigation label.
+When a requester name is too long, a short `#` tag helps distinguish
+similar names. Page through the card to check the full source path.
+Only the full identity determines where an approval applies.
 
 Press `F6` or click its label to go to the conversation that requested
 approval. `F6 View agent` opens the requesting subagent. `F6 View root`
@@ -207,7 +217,9 @@ are resolved, use the sidebar or `/subagents` to navigate elsewhere.
 On narrow screens the labels shorten to `F6 Agent` and `F6 Root`. When
 neither the header nor the footer has room for the label, you can still
 press `F6` to reach the requester, including from a historical conversation.
-Only visible labels are clickable.
+Only visible labels are clickable. When the terminal resizes, details change
+or you enter or leave guidance, wait for the refreshed card before paging,
+scrolling or clicking. The old layout no longer accepts those actions.
 
 Switching conversations keeps the request open and preserves your place
 in the card as far as the new layout allows. Keystrokes and clicks from
@@ -232,16 +244,36 @@ interrupt the current conversation while the new view is waiting to draw.
 | `Esc` | Deny the request, or leave the guidance editor |
 | `Ctrl+C` | Cancel the request |
 
-You can allow a command or edit from the first page. On a small screen,
-the first page may show only a warning or explanation. Use `PageUp` and
-`PageDown` to inspect the full command or edit.
-Paging and switching conversations do not change the available choices.
-Keyboard shortcuts work even when a choice is outside the visible area.
+The first page starts with the command or edit path. You can decide
+immediately. `↑↓ select` moves between choices and `↑↓ diff` scrolls the
+edit in the conversation. With very little room, the card may show only
+one line of the operation and some choices. Choice shortcuts still work
+when their rows are out of view.
+
+When leading whitespace would hide the command, the card shows one marker
+for the prefix (␠ for spaces, ⇥ for tabs, ↵ for line breaks). Select the
+marker to include the original whitespace when copying, or expand details
+with Ctrl+F to inspect the full command.
+
+Use `PageDown` and `PageUp` to read a long command. The title shows the
+current page and total when space permits, and a trailing `…` indicates
+more command text, even on a blank line. The wheel moves one line at a time.
+Page keys then move relative to the displayed page number. Keep paging to
+see any remaining warnings and scope. Copying the first visible character
+of a command line also preserves any leading zero-width characters.
+For edits, paging reaches the end of the card before the next key scrolls
+the conversation. Use `Ctrl+F` for optional details, including the full
+automatic check. Page keys stay in the expanded card until you collapse
+it, which returns you to your previous position. The same paging rules apply
+while you type guidance. Press `Ctrl+F` once per toggle. Wait for the
+guidance editor to appear before pressing `Enter` to send a draft.
+For a command ending in a newline, select through the final `↵` to copy it.
 
 If the card says `Resize`, enlarge the terminal to show the request.
 `Incomplete arguments` means the MCP request lacks displayable argument
 values. You can still deny either request with `n` or `Esc`, but you
-cannot allow it while that warning is shown.
+cannot allow it while that warning is shown. Page keys and the mouse wheel
+over the card leave your reading position unchanged during either warning.
 
 While editing guidance, use `Backspace`, `Delete`, `←`, `→`, `Home` and
 `End` to edit the text. Press `Enter` to submit non-empty guidance and

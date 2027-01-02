@@ -1502,6 +1502,11 @@ impl TuiView {
         let mut state = PermissionCardState::new(name, summary);
         state.focus = focus;
         state.prompt_id = prompt_id;
+        state.plain_ask = prompt_id.is_none() && preview.is_none();
+        if !state.plain_ask {
+            // A snapshot summary alone does not establish a shell command.
+            state.command = None;
+        }
         state.root_session_id.clone_from(&self.root_session_id);
         state.can_allow_session = can_allow_session;
         state.can_guide = can_guide;
@@ -1509,12 +1514,19 @@ impl TuiView {
 
         let mut source_agent = None;
         if let Some(preview) = preview {
-            source_agent = preview
-                .source_agent_path
-                .as_ref()
-                .or(preview.source_session_id.as_ref())
-                .or(preview.source_agent_id.as_ref())
-                .cloned();
+            // Presence marks a child request even if none of its identifiers
+            // can be displayed. Navigation still needs the actual session and path.
+            let sources = [
+                &preview.source_agent_path,
+                &preview.source_session_id,
+                &preview.source_agent_id,
+            ];
+            source_agent = sources
+                .into_iter()
+                .flatten()
+                .find(|s| !s.trim().is_empty())
+                .cloned()
+                .or_else(|| sources.iter().any(|id| id.is_some()).then(String::new));
             // Child calls can share IDs with parent calls. Never bind a child
             // preview to a parent entry, even if the IDs match.
             if source_agent.is_none() {
@@ -1522,7 +1534,10 @@ impl TuiView {
             }
             state.requirement = preview.requirement;
             state.source_agent_id = source_agent.clone();
-            state.source_agent_path = preview.source_agent_path.clone();
+            state.source_agent_path = preview
+                .source_agent_path
+                .clone()
+                .filter(|path| !path.trim().is_empty());
             state
                 .source_session_id
                 .clone_from(&preview.source_session_id);
@@ -1555,7 +1570,10 @@ impl TuiView {
             if let Some(tools::ToolDisplayData::Edit(edit)) = &preview.display {
                 state.edit_preview = true;
                 state.summary = tools::terminal_file_path(Some(&self.cwd), &edit.path);
-                if source_agent.is_some() || self.active_subagent_view().is_some() {
+                if name == "edit_file"
+                    || source_agent.is_some()
+                    || self.active_subagent_view().is_some()
+                {
                     // Child mirrors receive the prepared call, not the diff from
                     // preflight. Render the latter once for this prompt only.
                     state.inline_edit = crate::tui::tool_renderers::edit_lines(edit);
@@ -1580,6 +1598,10 @@ impl TuiView {
                                     }
                                     _ => None,
                                 });
+                        if self.active_subagent_view().is_none() && state.root_edit_entry.is_some()
+                        {
+                            state.root_edit_visible = Some(false);
+                        }
                     }
                 }
             }

@@ -423,11 +423,11 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
-                self.invalidate_permission_input();
-                if let Some(state) = self.permission.as_mut() {
-                    state.expanded = !state.expanded;
-                    state.body_scroll = 0;
-                    self.permission_text_selection = None;
+                if key.kind != KeyEventKind::Press || self.stale_approval_layout(captured_at) {
+                    return None;
+                }
+                if let Some(state) = self.permission.as_ref() {
+                    permission_overlay::set_approval_expanded(self, !state.expanded);
                 }
                 None
             }
@@ -554,7 +554,7 @@ impl TuiView {
                 self.invalidate_rail_frame();
                 self.geometry.queue_selection = None;
                 self.note_confirmation_frame(false, false);
-                self.invalidate_permission_input();
+                self.invalidate_unpainted_approval();
                 self.width = w;
                 self.height = h;
                 self.text_selection = None;

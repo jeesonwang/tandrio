@@ -5641,7 +5641,7 @@ fn delegated_edit_review_shows_its_own_diff_without_touching_parent_calls() {
         tool_summary(&v, &preview.call_id).as_deref(),
         Some("parent.rs")
     );
-    for needle in ["1 - old_value", "1 + new_value", "Allow Edit to child.rs?"] {
+    for needle in ["1 - old_value", "1 + new_value", "child.rs  ·  Not applied"] {
         assert!(
             buffer_has(&v, needle),
             "missing {needle}: {}",
