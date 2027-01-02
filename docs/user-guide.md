@@ -265,7 +265,9 @@ For edits, paging reaches the end of the card before the next key scrolls
 the conversation. Use `Ctrl+F` for optional details, including the full
 automatic check. Page keys stay in the expanded card until you collapse
 it, which returns you to your previous position. The same paging rules apply
-while you type guidance. Press `Ctrl+F` once per toggle.
+while you type guidance. Press `Ctrl+F` once per toggle. Wait for the
+guidance editor to appear before pressing `Enter` to send a draft.
+For a command ending in a newline, select through the final `↵` to copy it.
 
 If the card says `Resize`, enlarge the terminal to show the request.
 `Incomplete arguments` means the MCP request lacks displayable argument

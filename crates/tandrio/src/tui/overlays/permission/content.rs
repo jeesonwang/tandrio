@@ -353,6 +353,18 @@ pub(crate) fn command_rows(
     ranges
         .into_iter()
         .map(|(mut source, joiner)| {
+            // A trailing newline has no following character to drag to.
+            // Paint one selectable cell and let that cell own the newline.
+            if source.is_empty() && source.start == command.len() {
+                let mut row = ApprovalRow::new(
+                    (Line::styled("↵", style(prompt)), SelectionJoiner::Empty),
+                    ApprovalPart::Command,
+                );
+                row.text = "\n".to_owned();
+                // Keep the EOF anchor distinct from any preceding blank line.
+                row.source = Some(source);
+                return row;
+            }
             let mut line = Line::default();
             let prefix = if width < 4 || source.is_empty() {
                 ""

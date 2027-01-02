@@ -1252,3 +1252,26 @@ async fn pr19_copy_over_blank_tail_keeps_newline_without_ellipsis() {
     wait_clipboard(&mut v, &clipboard, 1).await;
     assert_eq!(clipboard.texts(), ["echo 0\necho 1\n\nScope: first"]);
 }
+
+#[tokio::test]
+async fn pr19_copy_through_final_blank_line_keeps_command_newlines() {
+    for cmd in ["printf ok\n", "printf '↵'\n\n", "\necho next\n"] {
+        let card = super::baselines::approval_layout::command_card(cmd, None);
+        let mut v = TuiView::headless_for_test(55, 24);
+        let clipboard = MemoryClipboard::new();
+        v.set_clipboard(clipboard.clone());
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        // A leading newline may already be folded into the command marker.
+        let rows = v.approval_layout.as_ref().unwrap().body.action.len();
+        let last = body.y + rows as u16 - 1;
+        assert_eq!(buffer_row_in(&v, body, last).trim(), "↵");
+        v.handle_crossterm(mouse_down(body.x, body.y));
+        v.handle_crossterm(mouse_drag(body.right() - 1, last));
+        v.handle_crossterm(mouse_up(body.right() - 1, last));
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        assert_eq!(clipboard.texts(), [cmd]);
+    }
+}

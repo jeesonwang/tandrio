@@ -182,8 +182,11 @@ pub(crate) fn handle_key(
         view.clear_permission_shortcut_hint();
     }
     let card = view.permission.as_ref()?;
-    let editor_key =
-        card.guidance_active && !matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
+    let editor_key = card.guidance_active
+        && !matches!(
+            key.code,
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Enter
+        );
     if !editor_key && view.stale_approval_layout(captured_at) {
         return None;
     }

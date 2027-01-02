@@ -463,3 +463,48 @@ fn pr19_mcp_requester_follows_all_argument_rows() {
         .unwrap();
     assert!(source > last, "source={source} last={last}");
 }
+
+#[test]
+fn pr19_reentering_guidance_cannot_submit_a_draft_with_queued_enter() {
+    let card = long_request();
+    let mut v = show(55, 18, &card);
+    v.set_permission_guidance(card.prompt_id, true);
+    v.draw().unwrap();
+    v.handle_crossterm(key('a'));
+    v.set_permission_guidance(card.prompt_id, false);
+    v.draw().unwrap();
+    assert_permission_action(&mut v, key('c'), PermissionAction::EditGuidance);
+    let queued = Instant::now();
+    v.set_permission_guidance(card.prompt_id, true);
+    assert_eq!(v.handle_crossterm_at(key_enter(), queued), None);
+    v.handle_crossterm(key('b'));
+    v.draw().unwrap();
+    assert_eq!(v.handle_crossterm_at(key_enter(), queued), None);
+    assert_eq!(v.permission.as_ref().unwrap().guidance_editor.buffer, "ab");
+    assert_permission_action(
+        &mut v,
+        key_enter(),
+        PermissionAction::SubmitGuidance("ab".into()),
+    );
+}
+
+#[test]
+fn pr19_command_final_newline_has_a_distinct_reading_anchor() {
+    let mut v = show(55, 14, &command_card("printf ok\n\n", None));
+    for page in ["1/3", "2/3"] {
+        assert!(card_has(&v, page), "{}", v.test_backend());
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+    }
+    for _ in 0..3 {
+        assert!(
+            card_has(&v, "3/3") && card_has(&v, "↵"),
+            "{}",
+            v.test_backend()
+        );
+        v.draw().unwrap();
+    }
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    v.draw().unwrap();
+    assert!(card_has(&v, "2/3"));
+}
