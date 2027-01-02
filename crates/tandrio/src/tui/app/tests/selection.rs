@@ -1138,3 +1138,36 @@ async fn approval8_leading_whitespace_keeps_page_offsets_and_literal_markers() {
     }
     assert_eq!(clipboard.texts().concat(), cmd);
 }
+
+#[tokio::test]
+async fn approval8_expanded_command_copies_leading_line_breaks() {
+    for cmd in [
+        "\nprintf probe",
+        "\n\nprintf '↵'  probe",
+        "\t printf probe",
+        "\n  \n\tprintf probe",
+    ] {
+        let card = super::baselines::approval_layout::command_card(cmd, None);
+        let mut v = TuiView::headless_for_test(55, 24);
+        let clipboard = MemoryClipboard::new();
+        v.set_clipboard(clipboard.clone());
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        v.draw().unwrap();
+        assert!(v.permission.as_ref().unwrap().expanded);
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        let end = (body.y..body.bottom())
+            .find(|&y| visual_buffer_row(&v, y).contains("printf"))
+            .unwrap();
+        assert_eq!(usize::from(end - body.y), cmd.matches('\n').count());
+        v.handle_crossterm(mouse_down(body.x, body.y));
+        v.handle_crossterm(mouse_drag(body.right() - 1, end));
+        v.handle_crossterm(mouse_up(body.right() - 1, end));
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .is_none());
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        assert_eq!(clipboard.texts(), [cmd]);
+    }
+}

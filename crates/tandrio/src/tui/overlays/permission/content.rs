@@ -421,6 +421,19 @@ pub(crate) fn approval_content(
             usize::MAX,
             body.command_indent.as_deref().unwrap_or_default(),
         );
+        // An empty first row has no cell to start a drag. Give the first
+        // newline a selectable marker and keep the line break on screen.
+        // Skip the next joiner to avoid copying the newline twice.
+        if state.expanded && command.starts_with('\n') {
+            if let [first, next, ..] = body.rows.as_mut_slice() {
+                body.command_indent = Some("\n".to_owned());
+                first.line = Line::styled("$ ↵", Style::default().fg(accent));
+                first.text = first.line.to_string();
+                first.omit.push(0.."$ ".len());
+                first.source = Some(0..1);
+                next.joiner = SelectionJoiner::Empty;
+            }
+        }
         body.action = 0..body.rows.len();
     } else {
         let text = state.details.as_deref().unwrap_or(&state.summary);
