@@ -1,3 +1,58 @@
+//! Migration checks for removed 0.1.x embedding calls.
+//! Each example must fail independently so a stale method cannot be hidden by another error.
+//!
+//! ```compile_fail,E0599
+//! fn legacy(w: shell::SessionWiring) { let _ = w.with_service_handoff(true); }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! fn legacy(h: &shell::SessionHandle) { let _ = h.authorize_retained_service("worker", "b-42", true); }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! let _ = shell::SessionHandle::revoke_retained_service;
+//! ```
+//!
+//! ```compile_fail,E0599
+//! let _ = shell::SessionHandle::authorize_supervised_stop;
+//! ```
+//!
+//! ```compile_fail,E0599
+//! let _ = shell::SessionHandle::revoke_supervised_stop;
+//! ```
+//!
+//! ```compile_fail,E0599
+//! let _ = shell::AgentTreeManager::authorize_retained_service;
+//! ```
+//!
+//! ```compile_fail,E0599
+//! let _ = shell::AgentTreeManager::revoke_retained_service;
+//! ```
+//!
+//! ```compile_fail,E0599
+//! let _ = shell::AgentTreeManager::authorize_supervised_stop;
+//! ```
+//!
+//! ```compile_fail,E0599
+//! let _ = shell::AgentTreeManager::revoke_supervised_stop;
+//! ```
+//!
+//! ```compile_fail,E0599
+//! let _ = tools::TaskDirectory::authorize_service;
+//! ```
+//!
+//! ```compile_fail,E0599
+//! let _ = tools::TaskDirectory::revoke_service;
+//! ```
+//!
+//! ```compile_fail,E0599
+//! let _ = tools::TaskDirectory::authorize_supervision;
+//! ```
+//!
+//! ```compile_fail,E0599
+//! let _ = tools::TaskDirectory::revoke_supervision;
+//! ```
+
 mod agents_md;
 pub mod aux_model;
 mod discovery_backend;
@@ -33,20 +88,20 @@ pub use session::{
     AgentEventCorrelation, AgentInboxDrainer, Breakdown, CacheUsageSnapshot, ChangesError,
     ChangesLedger, ChildCompletionAdmission, ClientPromptReceipts, ClientSubmission,
     ClientTurnCancel, CommittedConfig, CompactPolicy, CompactionSummaryOp, CompactionTerminal,
-    ContextReport, DeleteError, DeliveryProof, DeliveryProofKind, DeliveryState,
-    EventDeliveryPolicy, EventPresentation, EventProcessingAdmission, EventProcessingEstimate,
-    EventRetainedOwner, EventWriteToken, ExtensionOperationKind, ExtensionOps,
-    ExtensionServerStatus, ExtensionSnapshot, FinalizedTurn, FollowUpRoute, ForkSnapshot,
-    FrozenTurn, GuidanceHandoff, InboxProbe, NextAgentTurn, OutputBarrierReceipt,
-    PendingApprovalGuidance, PendingTurnTransition, PermissionMode, PresentationAssociation,
-    PresentationSource, PromptRow, QueuePreviews, QueuedKind, QueuedPromptView, RestoredQueueItem,
-    RewindPreview, RewindReport, RewindState, RoleOutput, RouteChange, RouteSnapshot, RunningTurn,
-    SessionCommand, SessionConfigChange, SessionEvent, SessionEventReceiver, SessionEventSender,
-    SessionHandle, SessionOperation, SessionTaskCoordinator, SessionTaskRecord,
-    SharedSamplerEvents, SourceRow, Space, SteerLease, SteerPayload, SteerResolveReason, StopCause,
-    SubagentHostHandle, SubagentWriteReceipt, SubagentWriteStatus, SubmittedOperation,
-    SubmittedResourcesReload, SubmittedSkill, SubscribeError, TreeCleanupCoordinator, TurnCtx,
-    TurnKey, TurnOutcome, TurnPreparation, TurnRequest, COMPACTION_TERMINAL_UNDELIVERED,
+    ContextReport, DeleteError, DeliverySource, DeliveryState, EventDeliveryPolicy,
+    EventPresentation, EventProcessingAdmission, EventProcessingEstimate, EventRetainedOwner,
+    EventWriteToken, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus,
+    ExtensionSnapshot, FinalizedTurn, FollowUpRoute, ForkSnapshot, FrozenTurn, GuidanceHandoff,
+    InboxProbe, NextAgentTurn, OutputBarrierReceipt, PendingApprovalGuidance,
+    PendingTurnTransition, PermissionMode, PresentationAssociation, PresentationSource, PromptRow,
+    QueuePreviews, QueuedKind, QueuedPromptView, RestoredQueueItem, RewindPreview, RewindReport,
+    RewindState, RoleOutput, RouteChange, RouteSnapshot, RunningTurn, SessionCommand,
+    SessionConfigChange, SessionEvent, SessionEventReceiver, SessionEventSender, SessionHandle,
+    SessionOperation, SessionTaskCoordinator, SessionTaskRecord, SharedSamplerEvents, SourceRow,
+    Space, SteerLease, SteerPayload, SteerResolveReason, StopCause, SubagentHostHandle,
+    SubagentWriteReceipt, SubagentWriteStatus, SubmittedOperation, SubmittedResourcesReload,
+    SubmittedSkill, SubscribeError, TerminalDelivery, TreeCleanupCoordinator, TurnCtx, TurnKey,
+    TurnOutcome, TurnPreparation, TurnRequest, COMPACTION_TERMINAL_UNDELIVERED,
     CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED, CONTEXT_UNAVAILABLE, INTERJECTION_NOTE,
     SUBAGENT_FOLLOWUP_NOTE, SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
 };

@@ -14,7 +14,6 @@ use crate::tasks::{display_status, TaskRegistry, TaskSnapshot};
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
 pub const MAX_MULTI_WAIT_IDS: usize = 20;
-const MAX_WAIT_MS: u64 = 300_000;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -25,17 +24,17 @@ pub struct TaskOutputArgs {
         deserialize_with = "crate::serde_lenient::deserialize_lenient_string_list"
     )]
     #[schemars(
-        description = "Bash task IDs to get output from, at most 20. This does not accept subagent ids. Pass one or more; for a single task use a one-element array. With a positive timeout, multiple ids wait until all of those bash tasks complete. Omit timeout or pass 0 for a non-blocking snapshot."
+        description = "Array of 1 to 20 Bash task IDs. On suspected_stall, other running tasks without alerts report peer_stalled."
     )]
     pub task_ids: Vec<String>,
     #[serde(
         default,
         alias = "timeout_ms",
-        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_u64"
+        deserialize_with = "super::bash::deserialize_timeout_ms"
     )]
     #[schemars(
         with = "IntegerSchema",
-        description = "Max wait in milliseconds for those bash tasks, up to 300000. The default is 0. A positive value waits until the bash tasks finish; omit or pass 0 for a non-blocking status poll. This does not wait on subagents."
+        description = "Query wait in ms, capped at 300000. Omit or pass 0 for a snapshot."
     )]
     pub timeout: Option<u64>,
 }
@@ -80,7 +79,7 @@ fn snapshot_text(
     snap: &TaskSnapshot,
     rec: Option<&crate::TaskRecordSnapshot>,
     max_bytes: usize,
-) -> String {
+) -> (String, bool) {
     let output_file = task_output_file(tasks, id, rec);
     let has_persistent_store = tasks.log_store().is_some_and(|store| store.is_persistent());
     let effective_avail = rec.map(|r| {
@@ -123,7 +122,7 @@ fn snapshot_text(
     };
 
     if !already_truncated && plain.len() <= max_bytes {
-        return plain;
+        return (plain, true);
     }
 
     let notice = match (effective_avail.as_ref(), output_file.is_some()) {
@@ -151,7 +150,10 @@ fn snapshot_text(
     };
     let footer = format!("{notice}\n\n{meta}");
     if footer.len() >= max_bytes {
-        return footer[..crate::paths::floor_char_boundary(&footer, max_bytes)].to_string();
+        return (
+            footer[..crate::paths::floor_char_boundary(&footer, max_bytes)].to_string(),
+            footer.len() == max_bytes && output_file.is_some(),
+        );
     }
     let content_budget = max_bytes.saturating_sub(footer.len() + 1);
     let trimmed = trim_output_tail_for_budget(&snap.output, content_budget);
@@ -166,7 +168,7 @@ fn snapshot_text(
         let end = crate::paths::floor_char_boundary(&out, max_bytes);
         out.truncate(end);
     }
-    out
+    (out, !trimmed.is_empty() || output_file.is_some())
 }
 
 fn task_item(id: &str, snap: Option<&TaskSnapshot>, not_found: String) -> TaskItem {
@@ -218,11 +220,11 @@ impl Tool for TaskOutputTool {
     }
 
     fn description(&self) -> &'static str {
-        "Get status and output snapshots from background bash tasks.\n\n\
-         Usage notes:\n\
-         - Pass 1 to at most 20 ids via task_ids for bash tasks (does not wait on subagents). Returns current output, status, termination_reason, log_availability, and output_file when a persistent log exists.\n\
-         - timeout defaults to 0 (non-blocking snapshot); positive timeout (up to 300000 ms) waits until all of those bash tasks complete.\n\
-         - Output is capped at 16KB (16384 bytes); when truncated and output_file is reported, use read_file with offset/limit to inspect it (check log_availability for whether the log is full or partial)."
+        "Check background bash tasks. peer_stalled means another task in this query raised an alert, ending the wait. This task still runs without its own alert.\n\
+         Pass at most 20 ids in task_ids (does not wait on subagents). A snapshot (default timeout 0) preserves pending alerts. \
+         Positive waits (cap 300000 ms) end when all of those bash tasks complete, an alert arrives or the query expires. Expiry never kills tasks. \
+         On suspected_stall inspect logs, output or code. Direct child IDs (/root/worker:b-42) are read-only with timeout 0. \
+         Beyond 16KB (16384 bytes), check log_availability and use read_file on output_file if available."
     }
 
     fn should_defer(&self) -> bool {
@@ -253,14 +255,41 @@ impl Tool for TaskOutputTool {
         }
 
         let waits = args.timeout.is_some_and(|ms| ms > 0);
-        let timeout = args.timeout.unwrap_or(0).min(MAX_WAIT_MS);
-        let results = self
-            .tasks
-            .wait_all_with_reason(&ids, timeout, &ctx.cancel)
+        let timeout = args.timeout.unwrap_or(0).min(super::bash::MAX_TIMEOUT_MS);
+        let child = if ids.iter().any(|id| id.starts_with("/root/")) {
+            if waits || ids.len() != 1 {
+                return ToolRunResult::new(
+                    false,
+                    "Use one direct child task ID with timeout 0.",
+                    "invalid child task query",
+                );
+            }
+            let Some(target) = self.tasks.child_task(&ids[0]) else {
+                return ToolRunResult::new(
+                    false,
+                    "Direct child task not found.",
+                    "unknown child task",
+                );
+            };
+            Some(target)
+        } else {
+            None
+        };
+        let (registry, selected) = match &child {
+            Some((owner, id)) => (owner, vec![id.to_string()]),
+            None => (&self.tasks, ids.clone()),
+        };
+        let results = registry
+            .wait_for_output(
+                &selected,
+                timeout,
+                &ctx.cancel,
+                ctx.sampling_request_id.is_some(),
+            )
             .await
             .items;
 
-        if let Some(store) = self.tasks.log_store() {
+        if let Some(store) = registry.log_store() {
             if store.is_persistent() {
                 let _ = tokio::time::timeout(std::time::Duration::from_millis(500), store.flush())
                     .await;
@@ -280,6 +309,7 @@ impl Tool for TaskOutputTool {
         let summary_line = format!("{completed}/{total} tasks completed ({mode})");
         let mut text = String::new();
         let mut observations = Vec::with_capacity(total);
+        let mut stalls = Vec::new();
         let mut tasks = Vec::with_capacity(results.len());
         // Reserve room for headers, separators, and summary so every task fits in 16 KiB.
         let fixed_overhead = total * 80 + summary_line.len() + 32;
@@ -323,14 +353,74 @@ impl Tool for TaskOutputTool {
                         item.record.as_ref(),
                         budget,
                     );
-                    let remaining = budget - (text.len() - start);
-                    text.push_str(&snapshot_text(
-                        &self.tasks,
-                        id,
-                        &snap,
-                        item.record.as_ref(),
-                        remaining,
-                    ));
+                    let mut diagnostic = None;
+                    if let Some(progress) = item.progress {
+                        let mut info = format!(
+                            "background_ms: {} output_bytes: {} stall_count: {} stalled: {}\n",
+                            progress.elapsed_ms,
+                            progress.output_bytes,
+                            progress.stall_count,
+                            progress.stalled
+                        );
+                        if !progress.progress_known {
+                            info.push_str("progress_unknown: live output unavailable. Do not infer a stall.\n");
+                        } else {
+                            info.push_str(&format!("idle_ms: {}\n", progress.idle_ms));
+                        }
+                        if progress.stalled && child.is_none() {
+                            info.push_str("No new output for 120s. Inspect output and relevant code. Silence alone does not prove a hang. For a confirmed hang or normal service shutdown, use kill_task with only task_id and verify final status and cleanup.\n");
+                        }
+                        let available = budget.saturating_sub(text.len() - start);
+                        let alert =
+                            child.is_none() && item.reason == crate::WaitReason::SuspectedStall;
+                        let id_line = alert.then(|| crate::TaskVisibleProof {
+                            offset: text.len(),
+                            line: format!("task_id: {id}\n"),
+                        });
+                        if let Some(label) = &id_line {
+                            info.insert_str(0, &label.line);
+                        }
+                        text.push_str(&clamp_display_text(&info, available));
+                        if let Some(label) = id_line {
+                            // Use the wait snapshot even if activity changed during log
+                            // flush. The session needs the original range to retract it.
+                            if let Some(owner) = item
+                                .record
+                                .as_ref()
+                                .and_then(|r| r.owner_session_id.clone())
+                            {
+                                let evidence = crate::StallEvidence {
+                                    task_id: id.clone(),
+                                    owner_session_id: owner,
+                                    stall_count: progress.stall_count,
+                                    progress_version: progress.progress_version,
+                                };
+                                diagnostic = Some((evidence, label, info.len() <= available));
+                            }
+                        }
+                    }
+                    let remaining = budget.saturating_sub(text.len() - start);
+                    let (snapshot, complete) =
+                        snapshot_text(registry, id, &snap, item.record.as_ref(), remaining);
+                    if let Some((e, label, full_header)) = diagnostic {
+                        let alert = crate::TaskVisibleProof {
+                            offset: start,
+                            line: text[start..].into(),
+                        };
+                        let material = (complete && full_header).then(|| crate::TaskVisibleProof {
+                            offset: text.len(),
+                            line: snapshot.clone(),
+                        });
+                        stalls.push((
+                            e,
+                            crate::StallDiagnostic {
+                                task_id_line: Some(label),
+                                alert,
+                                material,
+                            },
+                        ));
+                    }
+                    text.push_str(&snapshot);
                     tasks.push(task_item(id, Some(&snap), String::new()));
                 }
                 None => {
@@ -348,7 +438,10 @@ impl Tool for TaskOutputTool {
                     tasks.push(task_item(&label, None, message));
                 }
             }
-            observations.push(observation);
+            // A read-only child snapshot cannot discharge the owner's delivery obligation.
+            if child.is_none() {
+                observations.push(observation);
+            }
         }
         if total > 1 {
             text.push_str("\n\n");
@@ -356,6 +449,7 @@ impl Tool for TaskOutputTool {
         }
         let mut result = with_task_display(ToolRunResult::new(ok, text, summary), tasks);
         result.task_observations = observations;
+        result.stalls = stalls;
         result
     }
 }
@@ -414,6 +508,342 @@ mod tests {
         let bounded = bound_task_display(vec![task]);
         assert_eq!(bounded.tasks[0].output, "small\n");
         assert!(!bounded.tasks[0].output_truncated);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_clock_task_output_clamps_only_the_query() {
+        use std::time::Duration;
+        use tokio::time::{sleep, Instant};
+
+        let tasks = Arc::new(TaskRegistry::new());
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "compile".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        let tool = TaskOutputTool {
+            tasks: tasks.clone(),
+        };
+        let context = ctx();
+        for timeout in [None, Some(0), Some(300_001), Some(u64::MAX)] {
+            let mut raw = serde_json::json!({"task_ids": [&id]});
+            if let Some(ms) = timeout {
+                raw["timeout"] = serde_json::json!(ms);
+            }
+            let args: TaskOutputArgs = serde_json::from_value(raw).unwrap();
+            let start = Instant::now();
+            let waiting = timeout.is_some_and(|ms| ms > 0);
+            let result = if waiting {
+                // Real output prevents a stall from ending the wait before the cap.
+                let (result, ()) = tokio::join!(tool.run(&context, args), async {
+                    for _ in 0..5 {
+                        sleep(Duration::from_secs(50)).await;
+                        tasks.append_log_chunk(&id, b"progress");
+                    }
+                });
+                result
+            } else {
+                tool.run(&context, args).await
+            };
+            assert!(result.ok && result.stalls.is_empty());
+            let observation = &result.task_observations[0];
+            let elapsed = if waiting { 300_000 } else { 0 };
+            assert_eq!(start.elapsed(), Duration::from_millis(elapsed));
+            assert_eq!(observation.timeout_ms, elapsed);
+            assert_eq!(observation.wait_timed_out, waiting);
+            assert_eq!(
+                observation.reason,
+                if waiting {
+                    crate::WaitReason::DeadlineWithOutput
+                } else {
+                    crate::WaitReason::Snapshot
+                }
+            );
+            assert!(observation.terminal.is_none());
+            assert_eq!(
+                tasks.snapshot(&id).unwrap().status,
+                crate::TaskStatus::Running
+            );
+        }
+        tasks.commit_terminal(&id, crate::TerminationReason::Exited(7), false, false, None);
+        let result = tool
+            .run(
+                &context,
+                TaskOutputArgs {
+                    task_ids: vec![id],
+                    timeout: None,
+                },
+            )
+            .await;
+        assert_eq!(result.task_observations[0].exit_code, Some(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_clock_snapshots_preserve_alert_and_peer_stalled_is_not_an_alert() {
+        use std::time::Duration;
+        use tokio::time::{sleep, Instant};
+
+        let tasks = Arc::new(TaskRegistry::new());
+        tasks.set_owner_session_id("s");
+        let ids = ["quiet", "active", "done"].map(|name| {
+            tasks.register_reserved(
+                tasks.reserve_capacity().unwrap(),
+                name.into(),
+                1,
+                Default::default(),
+                None,
+            )
+        });
+        tasks.commit_terminal(
+            &ids[2],
+            crate::TerminationReason::Exited(7),
+            false,
+            false,
+            None,
+        );
+        let tool = TaskOutputTool {
+            tasks: tasks.clone(),
+        };
+        let mut host = ctx();
+        host.sampling_request_id = Some("sample".into());
+        let args = |timeout| TaskOutputArgs {
+            task_ids: ids.to_vec(),
+            timeout,
+        };
+        sleep(Duration::from_secs(90)).await;
+        tasks.append_log_chunk(&ids[1], b"progress");
+        sleep(Duration::from_secs(31)).await;
+        for timeout in [None, Some(0)] {
+            let snapshot = tool.run(&host, args(timeout)).await;
+            assert!(snapshot.prompt_text.contains("stalled: true"));
+            assert!(snapshot.stalls.is_empty());
+            assert_eq!(
+                snapshot.task_observations[0].reason,
+                crate::WaitReason::Snapshot
+            );
+            assert!(tasks.stall(&ids[0]).unwrap().2);
+        }
+        let start = Instant::now();
+        let result = tool.run(&host, args(Some(15_000))).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        for line in [
+            "wait_reason: suspected_stall",
+            "wait_reason: peer_stalled",
+            "background_ms: ",
+            "output_bytes: 0 stall_count: 1 stalled: true",
+            "output_bytes: 8 stall_count: 0 stalled: false",
+            "idle_ms: ",
+        ] {
+            assert!(result.prompt_text.contains(line), "{}", result.prompt_text);
+        }
+        assert_eq!(
+            result.task_observations[0].reason,
+            crate::WaitReason::SuspectedStall
+        );
+        assert_eq!(
+            result.task_observations[1].reason,
+            crate::WaitReason::PeerStalled
+        );
+        assert_eq!(
+            result.task_observations[2].reason,
+            crate::WaitReason::Completed
+        );
+        assert_eq!(result.task_observations[2].exit_code, Some(7));
+        assert!(result
+            .task_observations
+            .iter()
+            .all(|obs| !obs.wait_timed_out));
+        assert_eq!(result.stalls.len(), 1);
+        let (event, diagnostic) = &result.stalls[0];
+        assert_eq!(event.task_id, ids[0]);
+        assert!(diagnostic.visible_in(&result.prompt_text));
+        assert!(tasks.confirm_stall(event));
+        assert!(!tasks.stall(&ids[0]).unwrap().2);
+        assert!(tasks.stall(&ids[1]).is_none());
+        let repeat = tool.run(&host, args(Some(15_000))).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(15));
+        assert!(repeat.stalls.is_empty());
+        assert_eq!(
+            repeat.task_observations[0].reason,
+            crate::WaitReason::Deadline
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_stall_id_query_single_and_mixed() {
+        let tasks = Arc::new(TaskRegistry::new());
+        tasks.set_owner_session_id("s");
+        let ids: Vec<_> = (0..2)
+            .map(|_| {
+                tasks.register_reserved(
+                    tasks.reserve_capacity().unwrap(),
+                    "build".into(),
+                    1,
+                    Default::default(),
+                    None,
+                )
+            })
+            .collect();
+        let tool = TaskOutputTool {
+            tasks: tasks.clone(),
+        };
+        let mut host = ctx();
+        host.sampling_request_id = Some("sample".into());
+        tokio::time::sleep(std::time::Duration::from_secs(121)).await;
+        for count in [1, 2] {
+            let result = tool
+                .run(
+                    &host,
+                    TaskOutputArgs {
+                        task_ids: ids[..count].to_vec(),
+                        timeout: Some(15000),
+                    },
+                )
+                .await;
+            assert_eq!(result.stalls.len(), count);
+            let mut cropped = result.prompt_text;
+            for (e, proof) in &result.stalls {
+                let label = proof.task_id_line.as_ref().unwrap();
+                assert_eq!(label.line, format!("task_id: {}\n", e.task_id));
+                assert!(label.visible_in(&cropped));
+                assert!(proof.visible_in(&cropped));
+            }
+            let line = format!("task_id: {}\n", ids[0]);
+            let start = cropped.find(&line).unwrap();
+            cropped.replace_range(start..start + line.len(), &" ".repeat(line.len()));
+            for (e, proof) in &result.stalls {
+                assert_eq!(proof.visible_in(&cropped), e.task_id != ids[0]);
+            }
+            assert!(tasks.stall(&ids[0]).unwrap().2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_stall_diagnostic_tail_required() {
+        let tasks = Arc::new(TaskRegistry::new());
+        tasks.set_owner_session_id("s");
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "build".into(),
+            1,
+            Arc::new(std::sync::Mutex::new("worker blocked here".into())),
+            None,
+        );
+        let tool = TaskOutputTool {
+            tasks: tasks.clone(),
+        };
+        let mut host = ctx();
+        host.sampling_request_id = Some("sample".into());
+        let args = |timeout| TaskOutputArgs {
+            task_ids: vec![id.clone()],
+            timeout: Some(timeout),
+        };
+        let first = tool.run(&host, args(150000)).await;
+        let (e, p) = &first.stalls[0];
+        let trimmed = &first.prompt_text[..first.prompt_text.rfind("worker blocked here").unwrap()];
+        if p.visible_in(trimmed) {
+            tasks.confirm_stall(e);
+        }
+        let retry = tool.run(&host, args(15000)).await;
+        assert_eq!(
+            retry.task_observations[0].reason,
+            crate::WaitReason::SuspectedStall
+        );
+        assert!(retry.stalls[0]
+            .1
+            .material
+            .as_ref()
+            .unwrap()
+            .line
+            .contains("worker blocked here"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_stall_delivery_query_retry() {
+        let tasks = Arc::new(TaskRegistry::new());
+        tasks.set_owner_session_id("s");
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "build".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        let tool = TaskOutputTool {
+            tasks: tasks.clone(),
+        };
+        let args = |timeout| TaskOutputArgs {
+            task_ids: vec![id.clone()],
+            timeout: Some(timeout),
+        };
+        let mut host = ctx();
+        host.sampling_request_id = Some("req".into());
+        let first = tool.run(&host, args(300_000)).await;
+        let o = &first.task_observations[0];
+        assert_eq!(o.reason, crate::WaitReason::SuspectedStall);
+        assert!(!o.wait_timed_out && o.terminal.is_none());
+        assert_eq!(
+            tasks.snapshot(&id).unwrap().status,
+            crate::TaskStatus::Running
+        );
+        // No submission (cropped or rejected). Polling cannot consume it either.
+        assert_eq!(
+            tool.run(&host, args(0)).await.task_observations[0].reason,
+            crate::WaitReason::Snapshot
+        );
+        let retry = tool.run(&host, args(15_000)).await;
+        assert_eq!(
+            retry.task_observations[0].reason,
+            crate::WaitReason::SuspectedStall
+        );
+        assert!(tasks.confirm_stall(&retry.stalls[0].0));
+        assert_eq!(
+            tool.run(&host, args(15000)).await.task_observations[0].reason,
+            crate::WaitReason::Deadline
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_task_interrupts_long_wait_without_terminal_proof() {
+        let tasks = Arc::new(TaskRegistry::new());
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "test".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        let tool = TaskOutputTool {
+            tasks: tasks.clone(),
+        };
+        let args = |timeout| TaskOutputArgs {
+            task_ids: vec![id.clone()],
+            timeout: Some(timeout),
+        };
+        let start = tokio::time::Instant::now();
+        let result = tool.run(&ctx(), args(300_000)).await;
+        assert!(
+            result.prompt_text.contains("suspected_stall"),
+            "{}",
+            result.prompt_text
+        );
+        assert!(!result.prompt_text.contains("progress_version"));
+        assert!(!tool
+            .run(&ctx(), args(0))
+            .await
+            .prompt_text
+            .contains("progress_version"));
+        assert_eq!(start.elapsed().as_secs(), 120);
+        assert!(result.task_observations[0].terminal.is_none());
+        assert_eq!(tasks.undelivered_count(), 1);
+        let next = tool.run(&ctx(), args(300_000)).await;
+        assert_eq!(start.elapsed().as_secs(), 240);
+        assert!(next.prompt_text.contains("stall_count: 2"));
+        tasks.commit_terminal(&id, crate::TerminationReason::Exited(7), false, false, None);
+        let done = tool.run(&ctx(), args(0)).await;
+        assert_eq!(done.task_observations[0].exit_code, Some(7));
     }
 
     #[test]
@@ -634,6 +1064,7 @@ mod tests {
                 .unwrap(),
         );
         let tasks = Arc::new(TaskRegistry::new().with_log_store(Arc::clone(&store)));
+        tasks.set_owner_session_id("s");
         let large_a = (1..=600)
             .map(|i| format!("line-{i:04}-payload-0123456789"))
             .collect::<Vec<_>>()
@@ -770,7 +1201,7 @@ mod tests {
         // Evicted log omits output_file and explains eviction.
         tasks.mark_delivered(&id_b);
         assert!(!store.evict_delivered_log(&id_b));
-        tasks.mark_observed(crate::ObservationProof::for_test(&id_b));
+        tasks.confirm_delivery(crate::TerminalDelivery::for_test(&id_b));
         assert!(store.evict_delivered_log(&id_b));
         let evicted = tool
             .run(

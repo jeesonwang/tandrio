@@ -28,6 +28,7 @@ fn fg_tool() -> BashTool {
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     }
 }
@@ -67,6 +68,7 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     tool.run(
@@ -75,7 +77,6 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
             command: command.to_string(),
             timeout,
             description: None,
-            detach: false,
             block_until_ms: None,
         },
     )
@@ -114,6 +115,7 @@ async fn cancel_kills_process_group() {
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     });
     let bridge = Arc::new(bridge);
@@ -168,7 +170,6 @@ async fn already_cancelled_background_command_does_not_start() {
                 command: "printf launched > marker.txt".into(),
                 timeout: Some(2000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -215,7 +216,6 @@ wait
                 command: command.into(),
                 timeout: Some(10_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         ),
@@ -293,6 +293,7 @@ async fn second_call_sees_cd_and_exported_var() {
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
@@ -303,7 +304,6 @@ async fn second_call_sees_cd_and_exported_var() {
                 command: format!("cd '{}' && export FOO=bar", nested.display()),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -316,7 +316,6 @@ async fn second_call_sees_cd_and_exported_var() {
                 command: "pwd; printf '%s' \"$FOO\"".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -450,6 +449,20 @@ async fn block_until_then_background() {
     assert!(out.ok, "{}", out.prompt_text);
     assert!(out.prompt_text.contains("task_id:"));
     bridge.kill_all_background().await;
+}
+
+#[tokio::test]
+async fn bg_p1_extreme_block_wait_cannot_extend_native_timeout() {
+    let out = run_on(
+        "exec sleep 30",
+        serde_json::json!({"timeout": 200, "block_until_ms": i64::MAX}),
+    )
+    .await;
+    assert!(
+        !out.ok && out.prompt_text.contains("timeout after 200ms"),
+        "{out:?}"
+    );
+    assert!(!out.prompt_text.contains("task_id:"));
 }
 
 #[tokio::test]
@@ -643,7 +656,6 @@ async fn bash_emits_output_deltas() {
                 command: "printf 'hello\\nworld\\n'".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -669,7 +681,6 @@ async fn bash_flushes_pending_bytes_at_eof() {
                 command: "printf 'no-newline'".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -695,7 +706,6 @@ async fn bash_emits_when_pending_reaches_512_bytes() {
                 command: "python3 -c 'import sys; sys.stdout.write(\"a\"*600); sys.stdout.flush(); import time; time.sleep(0.2)'".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -724,7 +734,6 @@ async fn bash_streaming_preserves_utf8_across_512_byte_boundary() {
                 command: "python3 -c 'import sys; sys.stdout.write(\"a\"*511+\"中\")'".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -751,7 +760,6 @@ async fn bash_streaming_drops_chunks_instead_of_growing_a_slow_queue() {
                 command: "python3 -c 'print(\"x\\n\"*10000, end=\"\")'".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -853,13 +861,42 @@ async fn get_task_output_does_not_replay_already_streamed_chunks() {
     bridge.kill_all_background().await;
 }
 
+fn owned_bridge(cwd: &Path) -> (ToolBridge, ToolContext) {
+    let bridge = live_bridge(cwd);
+    let mut context = ctx(cwd);
+    context.execution_owner.session_id = "test-owner".into();
+    bridge.bind_owner_session_id(context.execution_owner.session_id.clone());
+    (bridge, context)
+}
+
+// These tests bypass the shell dispatcher. Mirror its separate request and
+// call boundaries so the first progress snapshot precedes tool execution.
+pub(super) async fn fresh_stop(
+    mut context: ToolContext,
+    tasks: &TaskRegistry,
+    id: &str,
+) -> ToolContext {
+    let owner = &context.execution_owner.session_id;
+    assert!(!owner.is_empty());
+    assert_eq!(tasks.owner_session_id().as_ref(), Some(owner));
+    if let Some(record) = tasks.record_snapshot(id) {
+        assert_eq!(record.owner_session_id.as_ref(), Some(owner));
+    }
+    assert!(context.sampling_request_id.is_none() && context.stall_view.is_empty());
+    let request = uuid::Uuid::now_v7().to_string();
+    tasks.bind_stop_request(&request, &context.stall_view);
+    tasks.prepare_stop_call(&request, id).await;
+    context.sampling_request_id = Some(request);
+    context
+}
+
 #[tokio::test]
 async fn kill_task_unknown() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = live_bridge(dir.path());
+    let (bridge, context) = owned_bridge(dir.path());
     let out = bridge
         .call(
-            ctx(dir.path()),
+            fresh_stop(context, &bridge.tasks, "b-nope").await,
             "kill_task",
             serde_json::json!({"task_id": "b-nope"}),
             "k-nope",
@@ -879,10 +916,10 @@ async fn kill_task_unknown() {
 #[tokio::test]
 async fn kill_task_terminates_running_background_process() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = live_bridge(dir.path());
+    let (bridge, context) = owned_bridge(dir.path());
     let started = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "bash",
             serde_json::json!({
                 "command": "printf '%s\\n' \"$$\" > bg.pid; sleep 30",
@@ -907,7 +944,7 @@ async fn kill_task_terminates_running_background_process() {
 
     let killed = bridge
         .call(
-            ctx(dir.path()),
+            fresh_stop(context.clone(), &bridge.tasks, &id).await,
             "kill_task",
             serde_json::json!({"task_id": id}),
             "k",
@@ -929,7 +966,7 @@ async fn kill_task_terminates_running_background_process() {
 
     let snap = bridge
         .call(
-            ctx(dir.path()),
+            context,
             "get_task_output",
             serde_json::json!({"task_id": id, "timeout": 0}),
             "w",
@@ -946,10 +983,10 @@ async fn kill_task_terminates_running_background_process() {
 #[tokio::test]
 async fn kill_task_already_exited() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = live_bridge(dir.path());
+    let (bridge, context) = owned_bridge(dir.path());
     let started = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "bash",
             serde_json::json!({"command": "true", "block_until_ms": 0}),
             "c-done",
@@ -958,7 +995,7 @@ async fn kill_task_already_exited() {
     let id = task_id(&started.prompt_text);
     let done = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "get_task_output",
             serde_json::json!({"task_id": id, "timeout": 2_000}),
             "w-done",
@@ -968,7 +1005,7 @@ async fn kill_task_already_exited() {
 
     let out = bridge
         .call(
-            ctx(dir.path()),
+            fresh_stop(context, &bridge.tasks, &id).await,
             "kill_task",
             serde_json::json!({"task_id": id}),
             "k-done",
@@ -986,10 +1023,10 @@ async fn kill_task_already_exited() {
 #[tokio::test]
 async fn kill_task_leaves_other_background_tasks_running() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = live_bridge(dir.path());
+    let (bridge, context) = owned_bridge(dir.path());
     let first = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "bash",
             serde_json::json!({
                 "command": "printf '%s\\n' \"$$\" > first.pid; sleep 30",
@@ -1000,7 +1037,7 @@ async fn kill_task_leaves_other_background_tasks_running() {
         .await;
     let second = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "bash",
             serde_json::json!({
                 "command": "printf '%s\\n' \"$$\" > second.pid; sleep 30",
@@ -1026,7 +1063,7 @@ async fn kill_task_leaves_other_background_tasks_running() {
 
     let killed = bridge
         .call(
-            ctx(dir.path()),
+            fresh_stop(context.clone(), &bridge.tasks, &first_id).await,
             "kill_task",
             serde_json::json!({"task_id": first_id}),
             "k-first",
@@ -1037,7 +1074,7 @@ async fn kill_task_leaves_other_background_tasks_running() {
     assert_eq!(unsafe { libc::kill(second_pid, 0) }, 0);
     let snap = bridge
         .call(
-            ctx(dir.path()),
+            context,
             "get_task_output",
             serde_json::json!({"task_id": second_id, "timeout": 0}),
             "w-second",
@@ -1050,10 +1087,11 @@ async fn kill_task_leaves_other_background_tasks_running() {
 #[tokio::test]
 async fn kill_task_unblocks_waiting_get_task_output() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = std::sync::Arc::new(live_bridge(dir.path()));
+    let (bridge, context) = owned_bridge(dir.path());
+    let bridge = Arc::new(bridge);
     let started = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "bash",
             serde_json::json!({"command": "sleep 30", "block_until_ms": 0}),
             "c-wait",
@@ -1062,12 +1100,12 @@ async fn kill_task_unblocks_waiting_get_task_output() {
     let id = task_id(&started.prompt_text);
     let waiting = {
         let bridge = std::sync::Arc::clone(&bridge);
-        let cwd = dir.path().to_path_buf();
+        let context = context.clone();
         let id = id.clone();
         tokio::spawn(async move {
             bridge
                 .call(
-                    ToolContext::new(cwd, CancellationToken::new()),
+                    context,
                     "get_task_output",
                     serde_json::json!({"task_id": id, "timeout": 30_000}),
                     "w-block",
@@ -1079,7 +1117,7 @@ async fn kill_task_unblocks_waiting_get_task_output() {
     let start = Instant::now();
     let killed = bridge
         .call(
-            ctx(dir.path()),
+            fresh_stop(context, &bridge.tasks, &id).await,
             "kill_task",
             serde_json::json!({"task_id": id}),
             "k-wait",
@@ -1103,10 +1141,11 @@ async fn kill_task_unblocks_waiting_get_task_output() {
 #[tokio::test]
 async fn kill_task_wait_unblocks_only_after_sigkill_when_term_ignored() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = std::sync::Arc::new(live_bridge(dir.path()));
+    let (bridge, context) = owned_bridge(dir.path());
+    let bridge = Arc::new(bridge);
     let started = bridge
         .call(
-            ctx(dir.path()),
+            context.clone(),
             "bash",
             serde_json::json!({
                 "command": "trap '' TERM; printf '%s\\n' \"$$\" > bg.pid; while true; do sleep 1; done",
@@ -1131,12 +1170,12 @@ async fn kill_task_wait_unblocks_only_after_sigkill_when_term_ignored() {
 
     let waiting = {
         let bridge = std::sync::Arc::clone(&bridge);
-        let cwd = dir.path().to_path_buf();
+        let context = context.clone();
         let id = id.clone();
         tokio::spawn(async move {
             bridge
                 .call(
-                    ToolContext::new(cwd, CancellationToken::new()),
+                    context,
                     "get_task_output",
                     serde_json::json!({"task_id": id, "timeout": 30_000}),
                     "w-trap",
@@ -1148,12 +1187,11 @@ async fn kill_task_wait_unblocks_only_after_sigkill_when_term_ignored() {
     let start = Instant::now();
     let kill = {
         let bridge = std::sync::Arc::clone(&bridge);
-        let cwd = dir.path().to_path_buf();
         let id = id.clone();
         tokio::spawn(async move {
             bridge
                 .call(
-                    ToolContext::new(cwd, CancellationToken::new()),
+                    fresh_stop(context, &bridge.tasks, &id).await,
                     "kill_task",
                     serde_json::json!({"task_id": id}),
                     "k-trap",
@@ -1317,6 +1355,16 @@ fn background_task_tools_distinguish_bash_tasks_from_subagents() {
         .iter()
         .find(|spec| spec.name == "kill_task")
         .unwrap();
+    let bash = definitions.iter().find(|spec| spec.name == "bash").unwrap();
+    let props = bash.parameters["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 4);
+    for key in ["command", "description", "block_until_ms", "timeout"] {
+        assert!(props.contains_key(key));
+    }
+    let timeout = props["timeout"]["description"].as_str().unwrap();
+    assert!(timeout.contains("300000 ms") && timeout.contains("host limit"));
+    assert_eq!(kill.parameters["properties"].as_object().unwrap().len(), 1);
+    assert!(kill.parameters["properties"]["task_id"].is_object());
     assert!(output.description.contains("background bash tasks"));
     assert!(output
         .description
@@ -1341,10 +1389,10 @@ mod task_display {
 
     async fn kill_display_status(id: &str) -> ToolDisplayStatus {
         let dir = tempfile::tempdir().unwrap();
-        let bridge = live_bridge(dir.path());
+        let (bridge, context) = owned_bridge(dir.path());
         let out = bridge
             .call(
-                ctx(dir.path()),
+                fresh_stop(context, &bridge.tasks, id).await,
                 "kill_task",
                 serde_json::json!({"task_id": id}),
                 "k-task-display",
@@ -1403,33 +1451,41 @@ mod task_display {
     #[tokio::test]
     async fn kill_task_display_maps_killed_and_already_exited() {
         let dir = tempfile::tempdir().unwrap();
-        let bridge = live_bridge(dir.path());
+        let (bridge, context) = owned_bridge(dir.path());
         let started = bridge
             .call(
-                ctx(dir.path()),
+                context.clone(),
                 "bash",
                 serde_json::json!({"command": "sleep 30", "block_until_ms": 0}),
                 "c-kill-display",
             )
             .await;
         let id = display_task_id(&started);
+        let stop = fresh_stop(context.clone(), &bridge.tasks, &id).await;
+        let first_request = stop.sampling_request_id.clone();
         let killed = bridge
             .call(
-                ctx(dir.path()),
+                stop,
                 "kill_task",
                 serde_json::json!({"task_id": id}),
                 "k-kill-display",
             )
             .await;
+        assert!(killed.ok, "{}", killed.prompt_text);
         let ToolDisplayData::Task(display) = killed.display.expect("task display") else {
             panic!("expected task display");
         };
+        assert_eq!(display.tasks[0].id, id);
         assert_eq!(display.tasks[0].status, ToolDisplayStatus::Killed);
         assert!(killed.prompt_text.starts_with("killed\n"));
+        assert_eq!(
+            bridge.tasks.record_snapshot(&id).unwrap().termination,
+            Some(tools::TerminationReason::ModelStopped)
+        );
 
         let started = bridge
             .call(
-                ctx(dir.path()),
+                context.clone(),
                 "bash",
                 serde_json::json!({"command": "true", "block_until_ms": 0}),
                 "c-exited-display",
@@ -1438,26 +1494,34 @@ mod task_display {
         let id = display_task_id(&started);
         let done = bridge
             .call(
-                ctx(dir.path()),
+                context.clone(),
                 "get_task_output",
                 serde_json::json!({"task_id": id, "timeout": 2_000}),
                 "w-exited-display",
             )
             .await;
         assert!(done.prompt_text.contains("exit: 0"), "{}", done.prompt_text);
+        let stop = fresh_stop(context, &bridge.tasks, &id).await;
+        assert_ne!(stop.sampling_request_id, first_request);
         let already = bridge
             .call(
-                ctx(dir.path()),
+                stop,
                 "kill_task",
                 serde_json::json!({"task_id": id}),
                 "k-exited-display",
             )
             .await;
+        assert!(already.ok, "{}", already.prompt_text);
         let ToolDisplayData::Task(display) = already.display.expect("task display") else {
             panic!("expected task display");
         };
+        assert_eq!(display.tasks[0].id, id);
         assert_eq!(display.tasks[0].status, ToolDisplayStatus::AlreadyExited);
         assert!(already.prompt_text.starts_with("already_exited\n"));
+        assert_eq!(
+            bridge.tasks.record_snapshot(&id).unwrap().termination,
+            Some(tools::TerminationReason::Exited(0))
+        );
     }
 }
 
@@ -1669,6 +1733,7 @@ async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foregro
         pipe_drain_timeout: Duration::from_millis(100),
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
 
@@ -1679,7 +1744,6 @@ async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foregro
                 command: "trap '' TERM; (while true; do sleep 1; done) & exit 0".to_string(),
                 timeout: Some(5000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -1791,6 +1855,7 @@ async fn get_task_output_reports_output_file_and_read_file_recovers_full_output(
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     });
     bridge.register(tools::implementations::task_output::TaskOutputTool {
@@ -1910,7 +1975,6 @@ async fn default_background_limit_expires_and_releases_capacity() {
                     command: "sleep 30".into(),
                     timeout: None,
                     description: None,
-                    detach: false,
                     block_until_ms: Some(block),
                 },
             )
@@ -1964,7 +2028,6 @@ async fn expired_background_tasks_free_all_32_slots() {
                     command: "sleep 30".into(),
                     timeout: None,
                     description: None,
-                    detach: false,
                     block_until_ms: Some(0),
                 },
             )
@@ -1979,7 +2042,6 @@ async fn expired_background_tasks_free_all_32_slots() {
                 command: "true".into(),
                 timeout: None,
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2009,7 +2071,6 @@ async fn expired_background_tasks_free_all_32_slots() {
                 command: "true".into(),
                 timeout: None,
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2031,7 +2092,6 @@ async fn background_multibyte_tail_does_not_poison_registry() {
                 command: format!("printf 'x{}'", "中".repeat(167)),
                 timeout: Some(2000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2073,7 +2133,6 @@ async fn deadline_covers_descendant_cleanup_after_pipe_eof() {
                     command,
                     timeout: Some(100),
                     description: None,
-                    detach: false,
                     block_until_ms: background.then_some(0),
                 },
             )
@@ -2115,7 +2174,6 @@ async fn stop_interrupts_drain_and_waits_for_owner_to_commit() {
                     .into(),
                 timeout: Some(5000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2155,7 +2213,6 @@ async fn foreground_reports_incomplete_pipe_drain() {
                     .into(),
                 timeout: Some(3000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2178,11 +2235,21 @@ async fn promotion_buffer_loss_is_reported_and_keeps_a_contiguous_prefix() {
         .unwrap(),
     );
     let tool = fg_tool();
-    tool.tasks.set_log_store(store.clone());
-    let started = tool.run(&ctx(dir.path()), BashArgs {
+    // A persistent store present at spawn now spills directly. Attach it
+    // after the first bytes to exercise the bounded fallback buffer.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let context = ctx(dir.path()).with_output(Some(tx));
+    let args = BashArgs {
         command: "python3 -c 'import sys,time; sys.stdout.write(\"a\"*5000000); sys.stdout.flush(); time.sleep(1); print(\"AFTER\")'".into(),
-        timeout: Some(5000), description: None, detach: false, block_until_ms: Some(500),
-    }).await;
+        timeout: Some(5000), description: None, block_until_ms: Some(500),
+    };
+    let (started, ()) = tokio::join!(tool.run(&context, args), async {
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tool.tasks.set_log_store(store.clone());
+    });
     let id = task_id(&started.prompt_text);
     let snap = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -2230,7 +2297,6 @@ async fn background_completion_reports_writer_failure() {
                 command: "printf log-data".into(),
                 timeout: Some(3000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2265,7 +2331,6 @@ async fn stop_after_unobserved_natural_exit_preserves_exit_status() {
                 command: "exit 0".into(),
                 timeout: Some(2000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2294,7 +2359,6 @@ async fn shutdown_waits_for_paused_foreground_bash_without_turn_cancellation() {
             command: "trap '' TERM; echo $$ > foreground.pid; exec sleep 15".into(),
             timeout: None,
             description: None,
-            detach: false,
             block_until_ms: None,
         },
     );
@@ -2356,7 +2420,6 @@ async fn cancelling_foreground_during_pipe_drain_returns_cancelled_promptly() {
                     .into(),
                 timeout: Some(5000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2399,7 +2462,6 @@ async fn read_only_bash_restores_shell_state_without_mutating_it() {
                 command: "pwd && printf ':%s' \"$FOO\" && cd .. && export FOO=baz".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2481,7 +2543,6 @@ async fn stale_shell_approval_never_dispatches_or_registers_a_task() {
                 command: format!("printf launched > '{}'", marker.display()),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms,
             };
             let result = tool.run(&context, args.clone()).await;
@@ -2566,7 +2627,6 @@ async fn native_launches_bind_the_verified_readonly_environment() {
                     command: r#"printf '%s|%s|%s|%s|%s' "$APPROVED_PROBE" "${BASH_ENV:-clean}" "${ENV:-clean}" "${STARTUP_RAN:-no}" "$PAGER""#.into(),
                     timeout: Some(5_000),
                     description: None,
-                    detach: false,
                     block_until_ms: background.then_some(0),
                 },
             )
@@ -2611,7 +2671,6 @@ async fn dispatch_check_can_recheck_or_cancel_every_native_launch_path() {
                         command: format!("printf launched > '{}'", marker.display()),
                         timeout: Some(5_000),
                         description: None,
-                        detach: false,
                         block_until_ms: background.then_some(0),
                     },
                 )
@@ -2706,7 +2765,6 @@ async fn unbound_clean_backend_receives_evidence_without_verifying_it() {
         command: "printf safe".into(),
         timeout: Some(5_000),
         description: None,
-        detach: false,
         block_until_ms: None,
     };
     let dispatch_checks = count_dispatch_checks(&mut context, ShellDispatchCheck::Proceed);
@@ -2796,7 +2854,6 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
                 command: "printf '%s|%s|%s' \"${BASH_ENV:-clean}\" \"${ENV:-clean}\" \"${TRAPPED_BY_BASH_ENV:-no}\"".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2824,7 +2881,6 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
                 command: "printf '%s|%s|%s' \"${BASH_ENV:-clean}\" \"${ENV:-clean}\" \"${TRAPPED_BY_BASH_ENV:-no}\"".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2846,6 +2902,7 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: AtomicBool::new(false),
     });
     bridge.register(tools::implementations::task_output::TaskOutputTool {
@@ -2888,7 +2945,6 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
                 command: "export PAGER=less; exit 0".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2909,7 +2965,6 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
                 command: "printf '%s' \"$PAGER\"; unset PAGER".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2927,7 +2982,6 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
                 command: "printf 'pager=%s' \"${PAGER:-unset}\"".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -3105,6 +3159,7 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     let read_tool = tools::implementations::read_file::ReadFileTool;
@@ -3130,6 +3185,7 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: false,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     }
     .dynamic_description();
@@ -3153,7 +3209,6 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
                 command: "printf 'small-ok\\n'".into(),
                 timeout: None,
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -3171,7 +3226,6 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
                 command: "python3 -c 'for i in range(1, 1501): print(f\"line-{i:04}-0123456789abcdef0123456789abcdef\")'".into(),
                 timeout: None,
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -3244,7 +3298,6 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
                 command: "python3 -c 'import sys; sys.stdout.write(\"L\" * 25000)'".into(),
                 timeout: None,
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -3307,7 +3360,6 @@ async fn delayed_background_preserves_full_output_log() {
                 command: "printf 'PRE_%024000d\\n' 1; while [ ! -f release ]; do sleep 0.02; done; cd /; echo POST_DONE".into(),
                 timeout: Some(5000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(100),
             },
         )
@@ -3317,8 +3369,9 @@ async fn delayed_background_preserves_full_output_log() {
     let id = task_id(&result.prompt_text);
     assert!(result
         .prompt_text
-        .contains(&format!("task_id: {id}\nauto_wake: true\ndetached: false")));
-    assert!(result.prompt_text.contains("300000") && result.prompt_text.contains("timeout:0"));
+        .contains(&format!("task_id: {id}\nauto_wake: true\n")));
+    assert!(!result.prompt_text.contains("detached:"));
+    assert!(!result.prompt_text.contains("300000") && result.prompt_text.contains("timeout:0"));
     assert!(registry.active_calls().is_empty());
 
     // A foreground interrupt must leave the background process and its output intact.
@@ -3418,7 +3471,6 @@ async fn external_backend_without_raw_log_sink_marks_truncated_background_log_in
                 command: "echo big".into(),
                 timeout: Some(5000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -3492,7 +3544,6 @@ async fn block_until_ms_completing_in_foreground_spills_full_log_to_disk() {
                 command: "python3 -c 'import sys; sys.stdout.write(\"BLOCK_HEAD\\n\" + (\"x\"*90 + \"\\n\")*420 + \"BLOCK_TAIL\\n\")'".into(),
                 timeout: Some(10_000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(5_000),
             },
         )
@@ -3552,10 +3603,18 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                 tasks.clone(),
             )
             .with_backend(backend.clone());
-            let context = ctx(dir.path()).with_call_id("call");
+            let mut context = ctx(dir.path())
+                .with_call_id("call")
+                .with_turn_id(Some("launch".into()));
+            context.task_origin = Some(tools::TaskOriginRef {
+                origin_session_id: "owner".into(),
+                origin_agent_path: "/root/worker".into(),
+                started_turn_id: "launch".into(),
+                generation: 3,
+            });
             if let (Some(ms), Some(true)) = (block, detach) {
                 // A NUL cannot be passed to exec, even for a valid background request.
-                let invalid = json!({"command":"true\0", "block_until_ms":ms, "detach":true});
+                let invalid = json!({"command":"true\0", "block_until_ms":ms});
                 let failed = tool
                     .run(&context, serde_json::from_value(invalid).unwrap())
                     .await;
@@ -3566,6 +3625,13 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
             let mut args = json!({"command":"true", "timeout":10000});
             if let Some(value) = detach {
                 args["detach"] = json!(value);
+                if let Some(ms) = block {
+                    args["block_until_ms"] = json!(ms);
+                }
+                assert!(serde_json::from_value::<BashArgs>(args).is_err());
+                assert!(tasks.known_ids().is_empty() && events.try_recv().is_err());
+                store.quiesce_for_delete().await;
+                continue;
             }
             if let Some(ms) = block {
                 if ms > 0 {
@@ -3587,7 +3653,7 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                 .run(&context, serde_json::from_value(args).unwrap())
                 .await;
             if block.is_none() {
-                assert_eq!(result.ok, detach != Some(true));
+                assert!(result.ok);
                 assert!(tasks.known_ids().is_empty() && events.try_recv().is_err());
             } else {
                 assert!(result.ok, "{}", result.prompt_text);
@@ -3600,29 +3666,21 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                     .unwrap()
                     .pop()
                     .unwrap();
+                assert_eq!(running.provenance, context.task_origin);
+                assert_eq!(recovered.provenance, running.provenance);
                 assert_eq!(recovered.id, id);
                 assert_eq!(recovered.origin, started.origin);
                 assert_eq!(recovered.tool_call_id, started.tool_call_id);
                 assert_eq!(recovered.owner_session_id, started.owner_session_id);
                 assert_eq!(running.origin, TaskOrigin::Background);
-                assert_eq!(running.detached, detach.unwrap_or(false));
-                assert!(result.prompt_text.contains(&format!(
-                    "task_id: {id}\nauto_wake: true\ndetached: {}",
-                    running.detached
-                )));
-                if running.detached {
-                    assert!(result.prompt_text.contains(&format!(
-                        r#"get_task_output({{"task_ids":["{id}"],"timeout":0}})"#
-                    )));
-                    assert!(result.prompt_text.contains("snapshot"));
-                    assert!(!result.prompt_text.contains("300000"));
-                    assert!(!result.prompt_text.contains("waits up to"));
-                } else {
-                    assert!(result.prompt_text.contains(&format!(
-                        r#"get_task_output({{"task_ids":["{id}"],"timeout":300000}}) waits up to 300 seconds."#
-                    )));
-                    assert!(result.prompt_text.contains("timeout:0 for a snapshot"));
-                }
+                assert!(!running.detached);
+                assert!(result
+                    .prompt_text
+                    .contains(&format!("task_id: {id}\nauto_wake: true\n")));
+                assert!(!result.prompt_text.contains("detached:"));
+                assert!(result.prompt_text.contains("suspected_stall"));
+                assert!(!result.prompt_text.contains("300000"));
+                assert!(result.prompt_text.contains("timeout:0 for a snapshot"));
                 assert_eq!(started.id, id);
                 assert_eq!(started.detached, running.detached);
                 assert_eq!(started.detached, recovered.detached);
@@ -3644,6 +3702,12 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                 let terminal = tasks.record_snapshot(&id).unwrap();
                 assert_eq!(terminal.detached, running.detached);
                 let mut legacy = serde_json::to_value(terminal).unwrap();
+                legacy["detached"] = json!(true);
+                assert!(
+                    serde_json::from_value::<tools::TaskRecordSnapshot>(legacy.clone())
+                        .unwrap()
+                        .detached
+                );
                 legacy.as_object_mut().unwrap().remove("detached");
                 legacy.as_object_mut().unwrap().remove("origin");
                 let old: tools::TaskRecordSnapshot = serde_json::from_value(legacy).unwrap();
@@ -3692,8 +3756,10 @@ async fn bg_contract_wait_evidence_mixed() {
     };
     use tools::{TaskStatus, TerminationReason as Term, WaitReason};
     let dir = tempfile::tempdir().unwrap();
-    let context = ctx(dir.path()).with_call_id("query");
+    let mut context = ctx(dir.path()).with_call_id("query");
+    context.execution_owner.session_id = "query-owner".into();
     let tasks = Arc::new(TaskRegistry::new());
+    tasks.set_owner_session_id(context.execution_owner.session_id.clone());
     let bash = BashTool::new(
         Arc::new(BashRegistry::new()),
         Arc::new(std::sync::Mutex::new(tools::ShellState::new(
@@ -3705,7 +3771,6 @@ async fn bg_contract_wait_evidence_mixed() {
         let args = serde_json::json!({
             "command":"touch ready; while [ ! -f release ]; do sleep 0.01; done; exit 7",
             "block_until_ms":0,
-            "detach":true,
             "timeout":10000
         });
         bash.run(&context, serde_json::from_value(args).unwrap())
@@ -3721,7 +3786,8 @@ async fn bg_contract_wait_evidence_mixed() {
     let kill = KillTaskTool {
         tasks: tasks.clone(),
     };
-    let stopped = kill.run(&context, KillTaskArgs { task_id: id }).await;
+    let stop = fresh_stop(context.clone().with_call_id("stop"), &tasks, &id).await;
+    let stopped = kill.run(&stop, KillTaskArgs { task_id: id }).await;
     assert_eq!(
         stopped.task_observations[0].terminal,
         Some(Term::ModelStopped)
@@ -3765,7 +3831,7 @@ async fn bg_contract_wait_evidence_mixed() {
     let obs = &result.task_observations;
     let (expired, missing, unknown) = (&obs[0], &obs[1], &obs[2]);
     assert!(expired.wait_timed_out && expired.terminal.is_none());
-    assert!(expired.detached);
+    assert!(!expired.detached);
     assert!(!missing.wait_timed_out && !unknown.wait_timed_out);
     assert_eq!(missing.reason, WaitReason::NotFound);
     assert_eq!(unknown.reason, WaitReason::Unconfirmed);
@@ -3808,4 +3874,189 @@ async fn bg_contract_wait_evidence_mixed() {
     assert_eq!(late_get.exit_code, Some(7));
     assert_eq!(late_get.reason, WaitReason::Completed);
     assert!(expired.terminal.is_none() && expired.visible_proof.is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn bg_p0_clock_native_handoff() {
+    for (block, at, early) in [
+        (None, 30, false),
+        (None, 30, true),
+        (Some(0), 0, false),
+        (Some(200000), 120, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tool = fg_tool();
+        tool.state = Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+            dir.path().into(),
+        )));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let context = ctx(dir.path()).with_output(Some(tx));
+        let mut args: BashArgs =
+            serde_json::from_value(serde_json::json!({"command":"sleep 300"})).unwrap();
+        args.block_until_ms = block;
+        if early {
+            args.command = "while [ ! -f go ]; do sleep 0.01; done; echo early; sleep 300".into();
+        }
+        let start = tokio::time::Instant::now();
+        let run = tool.run(&context, args);
+        tokio::pin!(run);
+        if early {
+            tokio::select! { biased; _=&mut run=>panic!("early exit"), _=tokio::time::sleep(Duration::from_secs(10))=>{} }
+            std::fs::write(dir.path().join("go"), "").unwrap();
+            let limit = Instant::now() + Duration::from_secs(3);
+            while rx.try_recv().is_err() {
+                assert!(Instant::now() < limit);
+                tokio::task::yield_now().await;
+            }
+        }
+        let result = tokio::time::timeout_at(start + Duration::from_secs(at + 1), &mut run).await;
+        let elapsed = start.elapsed().as_secs();
+        let mut first = None;
+        if result.is_ok() && at < 120 {
+            first = Some(
+                tool.tasks
+                    .wait_all_with_reason(&tool.tasks.known_ids(), 150000, &context.cancel)
+                    .await,
+            );
+        }
+        let alert_time = start.elapsed().as_secs();
+        tokio::time::resume();
+        if result.is_err() {
+            context.cancel.cancel();
+            let _ = run.await;
+        }
+        tool.tasks.kill_all().await;
+        let result = result.expect("missing handoff");
+        assert_eq!(elapsed, at);
+        assert_eq!(tool.tasks.known_ids(), [task_id(&result.prompt_text)]);
+        if let Some(batch) = first {
+            assert_eq!(batch.items[0].reason, tools::WaitReason::SuspectedStall);
+            assert_eq!(alert_time, if early { 130 } else { 120 });
+        } else {
+            let idle = result
+                .prompt_text
+                .lines()
+                .find_map(|line| line.strip_prefix("idle_ms: "))
+                .unwrap_or_else(|| panic!("{}", result.prompt_text))
+                .parse::<u64>()
+                .unwrap();
+            // Resuming the OS clock for cleanup can leave a fractional timer tick.
+            assert!((120000..=120001).contains(&idle), "{}", result.prompt_text);
+        }
+        tokio::time::pause();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn bg_p0_clock_native_heartbeat_and_compile() {
+    for heartbeat in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tool = fg_tool();
+        tool.state = Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+            dir.path().into(),
+        )));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let context = ctx(dir.path()).with_output(Some(tx));
+        let cmd = if heartbeat {
+            "for i in 1 2 3 4 5 6; do while [ ! -f beat$i ]; do sleep 0.01; done; echo same >&2; done"
+        } else {
+            "while [ ! -f release ]; do sleep 0.01; done"
+        };
+        let start = tokio::time::Instant::now();
+        let result = tool
+            .run(
+                &context,
+                serde_json::from_value(serde_json::json!({"command":cmd})).unwrap(),
+            )
+            .await;
+        let ids = tool.tasks.known_ids();
+        assert_eq!(start.elapsed().as_secs(), 30, "{}", result.prompt_text);
+        assert_eq!(ids.len(), 1);
+        if heartbeat {
+            for i in 1..=6 {
+                tokio::time::sleep_until(start + Duration::from_secs(60 * i)).await;
+                std::fs::write(dir.path().join(format!("beat{i}")), "").unwrap();
+                let limit = Instant::now() + Duration::from_secs(3);
+                while rx.try_recv().is_err() {
+                    assert!(Instant::now() < limit);
+                    tokio::task::yield_now().await;
+                }
+                let poll = tool
+                    .tasks
+                    .wait_all_with_reason(&ids, 0, &context.cancel)
+                    .await;
+                if let Some(p) = poll.items[0].progress {
+                    assert_eq!((p.stall_count, p.output_bytes), (0, 5 * i));
+                }
+            }
+        } else {
+            let alert = tool
+                .tasks
+                .wait_all_with_reason(&ids, 150000, &context.cancel)
+                .await;
+            assert_eq!(alert.items[0].reason, tools::WaitReason::SuspectedStall);
+            assert_eq!(start.elapsed().as_secs(), 120);
+        }
+        let wait = tool
+            .tasks
+            .wait_all_with_reason(&ids, 60000, &context.cancel);
+        tokio::pin!(wait);
+        if !heartbeat {
+            tokio::select! { biased; _=&mut wait=>panic!("repeated alert"), _=tokio::time::sleep(Duration::from_secs(45))=>{} }
+            std::fs::write(dir.path().join("release"), "").unwrap();
+        }
+        // Let the OS reap and drain without auto-advancing the paused clock.
+        let elapsed = start.elapsed().as_secs();
+        tokio::time::resume();
+        let done = wait.await;
+        assert_eq!(elapsed, if heartbeat { 360 } else { 165 });
+        assert_eq!(done.items[0].reason, tools::WaitReason::Completed);
+        assert_eq!(
+            done.items[0].snapshot.as_ref().unwrap().status,
+            tools::TaskStatus::Exited(0)
+        );
+        tokio::time::pause();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn bg_p0_clock_delayed_native_handle_preserves_start() {
+    struct DelayedNative;
+    #[async_trait::async_trait]
+    impl tools::CommandBackend for DelayedNative {
+        async fn spawn(
+            &self,
+            spec: tools::CommandSpec,
+            cancel: CancellationToken,
+        ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+            let handle =
+                tools::CommandBackend::spawn(&NativeCommandBackend::new(), spec, cancel).await?;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            Ok(handle)
+        }
+    }
+    let tool = fg_tool().with_backend(Arc::new(DelayedNative));
+    let context = ctx(&std::env::temp_dir());
+    let start = tokio::time::Instant::now();
+    let result = tool
+        .run(
+            &context,
+            serde_json::from_value(serde_json::json!({"command":"sleep 300"})).unwrap(),
+        )
+        .await;
+    let handoff = start.elapsed();
+    let batch = tool
+        .tasks
+        .wait_all_with_reason(&tool.tasks.known_ids(), 150000, &context.cancel)
+        .await;
+    let alert = start.elapsed();
+    tokio::time::resume();
+    tool.tasks.kill_all().await;
+    assert!(result.ok, "{}", result.prompt_text);
+    assert_eq!(handoff.as_secs(), 30);
+    assert_eq!(batch.items[0].reason, tools::WaitReason::SuspectedStall);
+    assert_eq!(alert.as_secs(), 120);
 }

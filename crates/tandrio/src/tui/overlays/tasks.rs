@@ -738,17 +738,29 @@ fn render_list_view(
             } else {
                 "verification required"
             };
-            let observation = if task.observed.is_some() {
-                "observed"
+            let observation = if task.delivery.is_some() {
+                "delivered"
             } else {
-                "unobserved"
+                "undelivered"
             };
             content.height -= 2;
             let mut footer = Rect::new(content.x, content.bottom(), content.width, 1);
-            Line::from(format!("{:?} · {exemption} · {observation}", task.phase))
-                .render(footer, buf);
+            let received = task.phase != TaskPhase::Terminal
+                && matches!((&task.provenance, &task.owner_session_id),
+                    (Some(origin), Some(owner)) if &origin.origin_session_id != owner);
+            let prefix = if received { "result " } else { "" };
+            Line::from(format!(
+                "{:?} · {exemption} · {prefix}{observation}",
+                task.phase
+            ))
+            .render(footer, buf);
             footer.y += 1;
-            Line::from("Wait for completion before relying on task writes.").render(footer, buf);
+            if received {
+                Line::from(format!("Received · get_task_output · {}", task.id)).render(footer, buf);
+            } else {
+                Line::from("Wait for completion before relying on task writes.")
+                    .render(footer, buf);
+            }
         }
     }
     let visible_rows = content.height as usize;
@@ -980,6 +992,7 @@ mod regression_tests {
 
     fn task_snap(id: &str, phase: TaskPhase) -> TaskRecordSnapshot {
         TaskRecordSnapshot {
+            provenance: None,
             origin: tools::TaskOrigin::Background,
             detached: false,
             id: id.into(),
@@ -998,7 +1011,7 @@ mod regression_tests {
             log_availability: LogAvailability::Available,
             output_bytes: 128,
             tail_preview: String::new(),
-            observed: None,
+            delivery: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }
@@ -1041,6 +1054,86 @@ mod regression_tests {
         );
     }
 
+    #[tokio::test]
+    async fn bg_p1_b04_handoff_notice_failure_keeps_task_status_and_query_visible() {
+        let child = Arc::new(tools::TaskRegistry::new());
+        let parent = Arc::new(tools::TaskRegistry::new());
+        child.set_owner_session_id("child");
+        parent.set_owner_session_id("parent");
+        let directory = Arc::new(tools::TaskDirectory::default());
+        let from = tools::OwnerKey {
+            session_id: "child".into(),
+            generation: 1,
+        };
+        let to = tools::OwnerKey {
+            session_id: "parent".into(),
+            generation: 1,
+        };
+        directory.bind(from.clone(), Some(to.session_id.clone()), &child);
+        directory.bind(to.clone(), None, &parent);
+        let id = child.register_reserved(
+            child
+                .reserve_capacity()
+                .unwrap()
+                .with_origin(tools::TaskOriginRef {
+                    origin_session_id: "child".into(),
+                    origin_agent_path: "/root/child".into(),
+                    started_turn_id: "launch".into(),
+                    generation: 1,
+                }),
+            "service".into(),
+            0,
+            Default::default(),
+            None,
+        );
+        let transfer = directory
+            .reserve_transfer(std::slice::from_ref(&id), &from, &to)
+            .unwrap();
+        transfer.prepare().await.unwrap();
+        transfer
+            .commit_at(&child, child.versioned_records().0, || true)
+            .unwrap();
+        let receipt = parent.pending_handoff_notices("parent").pop().unwrap();
+        assert!(parent.try_handoff_notice(&receipt, || false));
+        assert!(!parent.try_handoff_notice(&receipt, || false));
+        let state = TasksState::new(parent.record_snapshots());
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
+        let mut chrome = ModalWindowState::new();
+        let mut hits = Vec::new();
+        terminal
+            .draw(|frame| {
+                render(
+                    ThemePreference::Oscura,
+                    frame,
+                    &mut chrome,
+                    &mut hits,
+                    &state,
+                )
+            })
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        for expected in [
+            "Handoff notice failed",
+            "Running",
+            "result undelivered",
+            "get_task_output",
+            &id,
+            "x stop",
+        ] {
+            assert!(screen.contains(expected), "{expected}: {screen}");
+        }
+        parent
+            .commit_terminal(&id, TerminationReason::Exited(0), false, false, None)
+            .unwrap();
+    }
+
     #[test]
     fn tasks_list_shortcut_hides_stop_on_terminal_and_records_row_hits() {
         let mut terminal =
@@ -1065,7 +1158,7 @@ mod regression_tests {
             .collect();
         assert!(screen.contains("x stop"), "{screen}");
         assert!(
-            screen.contains("verification required") && screen.contains("unobserved"),
+            screen.contains("verification required") && screen.contains("undelivered"),
             "{screen}"
         );
         assert_eq!(hits.len(), 2);

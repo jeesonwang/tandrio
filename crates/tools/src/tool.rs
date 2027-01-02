@@ -140,6 +140,10 @@ pub struct ToolContext {
     pub terminal_observer: Option<Arc<dyn crate::TerminalObserver>>,
     pub call_id: Option<String>,
     pub turn_id: Option<String>,
+    /// Original submitted request, retained across approval and execution retries.
+    pub sampling_request_id: Option<String>,
+    pub stall_view: Arc<crate::StallView>,
+    pub task_origin: Option<crate::TaskOriginRef>,
     pub output_pump_slot: Option<Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
     pub tool_snapshot: Option<crate::ToolSnapshot>,
     pub read_only_bash: bool,
@@ -208,6 +212,9 @@ impl ToolContext {
             terminal_observer: None,
             call_id: None,
             turn_id: None,
+            sampling_request_id: None,
+            stall_view: Arc::default(),
+            task_origin: None,
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
@@ -1305,7 +1312,12 @@ impl TaskObservation {
             task_id: id.to_owned(),
             timeout_ms,
             reason,
-            wait_timed_out: reason == crate::WaitReason::Deadline,
+            wait_timed_out: matches!(
+                reason,
+                crate::WaitReason::Deadline
+                    | crate::WaitReason::DeadlineWithOutput
+                    | crate::WaitReason::ProgressUnknown
+            ),
             detached: record.is_some_and(|r| r.detached),
             cleanup_unconfirmed: record.is_some_and(|r| r.cleanup_unconfirmed),
             output_drain_incomplete: record.is_some_and(|r| r.output_drain_incomplete),
@@ -1322,8 +1334,38 @@ impl TaskObservation {
     }
 }
 
+/// Separate host status from tail/log bytes so a stale alert can be
+/// withdrawn without changing command output or a sibling observation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StallDiagnostic {
+    /// Host-rendered identity required for delivery, independent of withdrawal.
+    pub task_id_line: Option<TaskVisibleProof>,
+    pub alert: TaskVisibleProof,
+    pub material: Option<TaskVisibleProof>,
+}
+
+impl TaskVisibleProof {
+    pub fn visible_in(&self, text: &str) -> bool {
+        !self.line.is_empty()
+            && text.get(self.offset..self.offset.saturating_add(self.line.len()))
+                == Some(self.line.as_str())
+    }
+}
+
+impl StallDiagnostic {
+    pub fn visible_in(&self, text: &str) -> bool {
+        self.task_id_line
+            .as_ref()
+            .is_some_and(|id| id.visible_in(text))
+            && self.alert.visible_in(text)
+            && self.material.as_ref().is_some_and(|m| m.visible_in(text))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolRunResult {
+    /// Host-rendered diagnostics, kept separate from terminal proofs.
+    pub stalls: Vec<(crate::StallEvidence, StallDiagnostic)>,
     pub task_observations: Vec<TaskObservation>,
     /// Applied by the session only when it accepts this successful result.
     pub file_read_evidence: Option<crate::FileReadEvidence>,
@@ -1362,6 +1404,7 @@ impl ToolRunResult {
             summary: summary.into(),
             display: None,
             file_read_evidence: None,
+            stalls: Vec::new(),
             task_observations: Vec::new(),
             outcome: if ok {
                 InvocationOutcome::Succeeded
@@ -1403,6 +1446,7 @@ impl ToolRunResult {
             summary: summary.into(),
             display: None,
             file_read_evidence: None,
+            stalls: Vec::new(),
             task_observations: Vec::new(),
             outcome,
             todo_list: None,

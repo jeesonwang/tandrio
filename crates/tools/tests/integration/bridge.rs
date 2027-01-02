@@ -207,7 +207,6 @@ async fn foreground_bash_timeout_and_cancel_unregister_the_process() {
                     command: "sleep 30".into(),
                     description: None,
                     timeout: None,
-                    detach: false,
                     block_until_ms: None,
                 },
             )
@@ -237,7 +236,6 @@ async fn foreground_bash_timeout_and_cancel_unregister_the_process() {
                 command: "sleep 30".into(),
                 description: None,
                 timeout: Some(50),
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -309,18 +307,26 @@ async fn bg_contract_detach_matrix_preflight_and_deferred() {
     let snapshot = bridge.snapshot();
     let registered = snapshot.get("bash").unwrap();
     let ctx = test_ctx().with_tool_snapshot(snapshot.clone());
-    for value in [json!(1), json!("true"), json!(null), json!([]), json!({})] {
+    for value in [
+        json!(true),
+        json!(false),
+        json!(1),
+        json!("true"),
+        json!(null),
+        json!([]),
+        json!({}),
+    ] {
         let args = json!({"command":"true","detach":value,"block_until_ms":0});
         assert!(registered.prepare_access(&ctx.cwd, args.clone()).is_err());
         assert!(!bridge.call(ctx.clone(), "bash", args, "invalid").await.ok);
     }
-    for ms in [json!(null), json!(-1), json!("bad"), json!(true)] {
-        let args = json!({"command":"true","detach":true,"block_until_ms":ms});
+    for ms in [json!(-1), json!("bad"), json!(true)] {
+        let args = json!({"command":"true","block_until_ms":ms});
         assert!(registered.prepare_access(&ctx.cwd, args).is_err());
     }
-    let invalid = json!({"command":"true","detach":true});
+    let invalid = json!({"command":"true","detach":true,"block_until_ms":null});
     assert!(registered.prepare_access(&ctx.cwd, invalid).is_err());
-    let args = json!({"command":"true","detach":true,"block_until_ms":0});
+    let args = json!({"command":"true","block_until_ms":0});
     let search = bridge
         .call(
             ctx.clone(),
@@ -356,7 +362,7 @@ async fn bg_contract_detach_matrix_preflight_and_deferred() {
     assert_eq!(rebuilt, args);
     let projection: serde_json::Value =
         serde_json::from_str(&registered.tool.classifier_input(&rebuilt)).unwrap();
-    assert_eq!(projection["detach"], true);
+    assert!(projection.get("detach").is_none());
     let restricted = ToolBridge::mvp().with_can_background_bash(false);
     assert!(restricted
         .snapshot()
@@ -376,6 +382,101 @@ async fn bg_contract_detach_matrix_preflight_and_deferred() {
         .call(ctx.with_call_id("deferred"), rebuilt)
         .await;
     assert!(result.ok, "{}", result.prompt_text);
-    assert!(bridge.tasks.record_snapshots()[0].detached);
+    assert!(!bridge.tasks.record_snapshots()[0].detached);
     bridge.kill_all_background().await;
+}
+
+#[test]
+fn bg_p0_clock_preflight_default_matches_approval() {
+    use tools::implementations::bash::BashArgs;
+    let args = serde_json::json!({"command":"true"});
+    let allowed = BashArgs::parse_for_role(&args, true).unwrap();
+    assert_eq!(allowed.block_until_ms, Some(30_000));
+    assert_eq!(
+        BashArgs::parse_for_role(&args, false)
+            .unwrap()
+            .block_until_ms,
+        None
+    );
+    let snapshot = ToolBridge::mvp().snapshot();
+    let bash = snapshot.get("bash").unwrap().tool.definition();
+    assert_eq!(
+        bash.parameters["properties"]["block_until_ms"]["default"],
+        30_000
+    );
+    assert!(bash.description.contains("10 hours"));
+}
+
+#[tokio::test]
+async fn bg_p0_tool_contract_direct_and_deferred() {
+    use serde_json::json;
+
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    struct Counter(AtomicUsize);
+    #[async_trait::async_trait]
+    impl tools::CommandBackend for Counter {
+        async fn spawn(
+            &self,
+            _: tools::CommandSpec,
+            _: tokio_util::sync::CancellationToken,
+        ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(tools::BackendError::io("unexpected spawn"))
+        }
+    }
+    let backend = Arc::new(Counter(AtomicUsize::new(0)));
+
+    let bridge = ToolBridge::mvp_with(None, backend.clone(), tools::FileOpLock::new())
+        .with_tools_config(tools::ToolsConfig::default().with_eager(["tool_call", "tool_search"]));
+    let snapshot = bridge.snapshot();
+    let ctx = test_ctx().with_tool_snapshot(snapshot.clone());
+    assert!(
+        bridge
+            .call(
+                ctx.clone(),
+                "tool_search",
+                json!({"query":"select:bash"}),
+                "search"
+            )
+            .await
+            .ok
+    );
+    for value in [true, false] {
+        let args = json!({"command":"true","block_until_ms":0,"detach":value});
+        assert!(
+            !bridge
+                .call(ctx.clone(), "bash", args.clone(), "direct")
+                .await
+                .ok
+        );
+        let projected =
+            snapshot.project_tool_call_classifier_input(&json!({"name":"bash","arguments":args}));
+        assert!(projected.text.is_empty());
+        let call = tools::resolve_deferred_tool_call(
+            &snapshot,
+            bridge.reviewed_declarations(),
+            &json!({"name":"bash","arguments":args}),
+        )
+        .unwrap();
+        assert!(
+            !call
+                .registered
+                .tool
+                .call(ctx.clone().with_call_id("deferred"), call.arguments)
+                .await
+                .ok
+        );
+    }
+    assert_eq!(backend.0.load(Ordering::SeqCst), 0);
+    assert!(!snapshot
+        .get("bash")
+        .unwrap()
+        .tool
+        .definition()
+        .parameters
+        .to_string()
+        .contains("detach"));
 }

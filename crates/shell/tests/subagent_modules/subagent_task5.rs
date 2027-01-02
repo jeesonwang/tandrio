@@ -925,8 +925,8 @@ async fn dropped_session_shutdown_still_collects() {
 async fn subagent_taint_refuses_without_stopping_children() {
     let fixture =
         ParentFixture::boot_with_scripts(1, vec![vec![ScriptedResponse::HangUntilCancel]]).await;
-    fixture.open_checkpoint().await;
     let manager = fixture.manager();
+    fixture.open_checkpoint().await;
     let target = spawn_ok(&manager, "keep_running").await;
     wait_status(&manager, &target, AgentStatus::Running).await;
     let taints = fixture.finish_turn().await;
@@ -1001,8 +1001,8 @@ async fn subagent_taint_refuses_without_stopping_children() {
 
 async fn clean_rewind_keeps_files_usage_and_resumable_children() {
     let fixture = ParentFixture::boot_with_turns(3).await;
-    fixture.open_checkpoint().await;
     let manager = fixture.manager();
+    fixture.open_checkpoint().await;
     let target = spawn_ok(&manager, "unload_me").await;
     wait_status(&manager, &target, AgentStatus::Completed).await;
     let child_path = lookup_by_path(&manager, &target)
@@ -1069,6 +1069,8 @@ async fn other_taints_still_rewind_conversation_and_usage() {
     ];
     for taint in samples {
         let fixture = ParentFixture::boot().await;
+        // The inbox slot holds a weak tree reference even for a childless turn.
+        let _manager = fixture.manager();
         fixture.open_checkpoint().await;
         fixture.finish_turn().await;
         let points = load_points(&rewind_points_path(&fixture.handle.session_path()))
@@ -1093,8 +1095,8 @@ async fn recheck_mark_refuses_and_restores_admission() {
         ],
     )
     .await;
-    fixture.open_checkpoint().await;
     let manager = fixture.manager();
+    fixture.open_checkpoint().await;
     let id = spawn_ok(&manager, "before_clean").await;
     wait_status(&manager, &id, AgentStatus::Running).await;
     let child_path = lookup_by_path(&manager, &id).await.session_path.unwrap();
@@ -1147,8 +1149,8 @@ async fn recheck_mark_refuses_and_restores_admission() {
 
 async fn uncommitted_reservation_without_mark_is_cancelled() {
     let fixture = ParentFixture::boot_with_turns(2).await;
-    fixture.open_checkpoint().await;
     let manager = fixture.manager();
+    fixture.open_checkpoint().await;
     let pause = gate(SpawnPause::BeforeFactoryReturn);
     fixture.factory.set_return_gate(Some(pause.clone()));
     let worker = manager.clone();
@@ -1203,8 +1205,8 @@ async fn uncommitted_reservation_without_mark_is_cancelled() {
 async fn open_agents_taint_new_turns_until_unload() {
     let fixture =
         ParentFixture::boot_with_scripts(3, vec![vec![ScriptedResponse::HangUntilCancel]]).await;
-    fixture.open_checkpoint().await;
     let manager = fixture.manager();
+    fixture.open_checkpoint().await;
     let id = spawn_ok(&manager, "resident").await;
     wait_status(&manager, &id, AgentStatus::Running).await;
     fixture.finish_turn().await;
@@ -1272,7 +1274,8 @@ async fn open_agents_taint_new_turns_until_unload() {
 }
 
 async fn failed_close_barrier_survives_rewind() {
-    let fixture = ParentFixture::boot_with_turns(3).await;
+    let fixture = ParentFixture::boot_with_turns(2).await;
+    let manager = fixture.manager();
     fixture.open_checkpoint().await;
     fixture.finish_turn().await;
     let points = load_points(&rewind_points_path(&fixture.handle.session_path()))
@@ -1281,18 +1284,18 @@ async fn failed_close_barrier_survives_rewind() {
     let target = points[0].prompt_index;
     fixture.open_checkpoint().await;
     arm_failed_shutdown(&fixture);
-    let manager = fixture.manager();
     let id = spawn_ok(&manager, "fails_stop").await;
     wait_status(&manager, &id, AgentStatus::Completed).await;
+    // Permanent shutdown closes turn admission, including the final inbox check.
+    fixture.finish_turn().await;
     let report = manager.on_host_shutdown_flush().await.expect("report");
     assert!(report.unconfirmed_agent_paths.contains(&id), "{report:?}");
     assert!(lookup_by_path(&manager, &id).await.resident);
-    fixture.finish_turn().await;
     strip_subagent_taints(&fixture.handle.session_path()).await;
     let rw = rewind(&fixture.handle, target).await;
     assert_eq!(rw.message, "rewound", "rewind must finish");
     assert!(lookup_by_path(&manager, &id).await.resident);
-    fixture.open_checkpoint().await;
+    fixture.open_idle_checkpoint();
     let denied = spawn_raw(&manager, "after_rewind", &CancellationToken::new())
         .await
         .expect_err("permanent flush barrier stays");

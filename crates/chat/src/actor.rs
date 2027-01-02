@@ -1017,7 +1017,7 @@ pub(crate) async fn run(
                 if let Some(path) = persistence.session_path() {
                     crate::lease::pause_native_append_result(path).await;
                 }
-                record_user_cuts(
+                persist_user_metadata(
                     append_start,
                     &persistence,
                     &items,
@@ -1042,7 +1042,7 @@ pub(crate) async fn run(
                     item,
                 )
                 .await;
-                record_user_cuts(
+                persist_user_metadata(
                     append_start,
                     &persistence,
                     &items,
@@ -1141,7 +1141,7 @@ pub(crate) async fn run(
                     meta,
                 )
                 .await;
-                record_user_cuts(
+                persist_user_metadata(
                     append_start,
                     &persistence,
                     &items,
@@ -1246,7 +1246,7 @@ pub(crate) async fn run(
                         }
                     }
                 });
-                record_user_cuts(
+                persist_user_metadata(
                     append_start,
                     &persistence,
                     &items,
@@ -1457,7 +1457,7 @@ pub(crate) async fn run(
                 let result = snapshot(&failed, || ())
                     .and_then(|()| ensure_archive())
                     .and_then(|()| rewind_history.task_history_snapshot(&items, &notices))
-                    .map(|history| (history, notices.observations.clone().unwrap_or_default()));
+                    .map(|history| (history, notices.task_branch.clone().unwrap_or_default()));
                 let _ = reply.send(result);
             }
             ChatCommand::RewindHistory { reply } => {
@@ -1956,35 +1956,6 @@ pub(crate) async fn run(
                 }
                 let _ = reply.send(result);
             }
-            ChatCommand::RecordObservation {
-                batch,
-                lookup_only,
-                mut reply,
-                #[cfg(any(test, feature = "test-support"))]
-                gate,
-            } => {
-                let state = rewind_blocked(&rewind_pause).and_then(|()| snapshot(&failed, || ()));
-                let result = match state {
-                    Err(error) => Err(error),
-                    Ok(()) => {
-                        record_observation(
-                            persistence.session_path().map(meta_path_for),
-                            &mut notices,
-                            (&items, &rewind_history),
-                            &mut meta_state,
-                            SessionMeta::new(next_prompt_index, items.len() as u64, ledger.clone()),
-                            history_epoch,
-                            batch,
-                            lookup_only,
-                            &mut reply,
-                            #[cfg(any(test, feature = "test-support"))]
-                            gate,
-                        )
-                        .await
-                    }
-                };
-                let _ = reply.send(result);
-            }
             ChatCommand::LookupBackgroundTaskNotice {
                 delivery_id,
                 task_ids,
@@ -2281,9 +2252,9 @@ pub(crate) async fn run(
 }
 
 // Called on the serial writer before acknowledging a real user append.
-// Failed writes keep the dirty flag. A missing cut on disk revokes observations.
+// Failed writes keep the dirty flag.
 #[allow(clippy::too_many_arguments)]
-fn record_user_cuts(
+fn persist_user_metadata(
     start: usize,
     persistence: &ChatPersistence,
     items: &HistoryItems,
@@ -2293,19 +2264,7 @@ fn record_user_cuts(
     history_epoch: u64,
     notices: &mut NoticeBook,
 ) {
-    let mut changed = false;
-    for user_id in items.iter().skip(start).filter_map(user_identity) {
-        let book = notices.observations.get_or_insert_default();
-        let cut = crate::usage::ObservationCut {
-            branch_id: book.branch_id,
-            user_id: user_id.clone(),
-            submit_seq: book.high_water,
-        };
-        // Identical legacy rows are ambiguous. Never advance a cut on a collision.
-        book.cuts.entry(user_id).or_insert(cut);
-        changed = true;
-    }
-    if changed {
+    if items.iter().skip(start).any(starts_prompt_user) {
         let _ = persist_meta(
             persistence,
             items,
@@ -3812,18 +3771,6 @@ fn sanitize_identities(dest: &mut HistoryItems) -> ChatResult<()> {
     Ok(())
 }
 
-fn user_identity(item: &ConversationItem) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    if !starts_prompt_user(item) {
-        return None;
-    }
-    // Include the persisted timestamp and client identity, not the row's position.
-    Some(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(item).ok()?)
-    ))
-}
-
 fn launch_calls(
     items: &[ConversationItem],
 ) -> (
@@ -3854,10 +3801,6 @@ fn launch_calls(
     (calls, tasks)
 }
 
-fn legacy_delivery(item: &ConversationItem, id: &str, task: &str) -> bool {
-    matches!(item,ConversationItem::ToolResult(r) if r.tool_call_id==id && crate::usage::legacy_task_exit(r).is_some_and(|(found,_)|found==task))
-}
-
 fn rewind_notices(
     current: &NoticeBook,
     history: &[ConversationItem],
@@ -3865,28 +3808,7 @@ fn rewind_notices(
     origins: Vec<(String, String)>,
 ) -> ChatResult<NoticeBook> {
     let mut next = current.clone();
-    let book = next.observations.get_or_insert_default();
-    let mut users = history.iter().filter_map(user_identity);
-    let mut retained = std::collections::HashSet::new();
-    let prefix = kept
-        .iter()
-        .filter_map(user_identity)
-        .all(|id| users.next().as_ref() == Some(&id) && retained.insert(id));
-    let cut = users.next().and_then(|id| {
-        book.cuts
-            .get(&id)
-            .filter(|cut| {
-                prefix
-                    && cut.user_id == id
-                    && cut.branch_id <= book.branch_id
-                    && cut.submit_seq <= book.high_water
-            })
-            .map(|c| c.submit_seq)
-    });
-    if cut.is_none() && !book.submissions.is_empty() {
-        tracing::warn!("missing trustworthy rewind cut, revoking task observations");
-    }
-    book.cuts.retain(|id, _| retained.contains(id));
+    let book = next.task_branch.get_or_insert_default();
     let (before, launched) = launch_calls(history);
     let (after, surviving) = launch_calls(kept);
     book.discarded_tasks
@@ -3900,51 +3822,16 @@ fn rewind_notices(
             book.discarded_tasks.insert(id);
         }
     }
-    let mut notices = std::collections::HashSet::new();
-    let mut builtins = Vec::new();
-    for item in kept {
-        match item {
-            ConversationItem::BackgroundTaskNotice(n) => {
-                for entry in &n.entries {
-                    notices.insert((&n.delivery_id, n.notice_seq, &entry.task_id));
-                }
+    let notices: std::collections::HashSet<_> = kept
+        .iter()
+        .filter_map(|item| {
+            if let ConversationItem::BackgroundTaskNotice(n) = item {
+                Some(n.notice_seq)
+            } else {
+                None
             }
-            ConversationItem::ToolResult(r) => {
-                if let Some(rows) = r.display.as_ref().and_then(|v| v.get("task_delivery")) {
-                    builtins.extend(
-                        serde_json::from_value::<Vec<tools::DeliveryProof>>(rows.clone())
-                            .unwrap_or_default(),
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-    book.submissions.retain(|id, batch| {
-        let a = &batch.anchor;
-        if a.request_id != *id
-            || a.branch_id > book.branch_id
-            || a.submit_seq == 0
-            || a.submit_seq > cut.unwrap_or(0)
-        {
-            return false;
-        }
-        batch.deliveries.retain(|p| {
-            !book.discarded_tasks.contains(&p.task_id)
-                && match &p.kind {
-                    tools::DeliveryProofKind::Notice {
-                        delivery_id,
-                        notice_seq,
-                    } => notices.contains(&(delivery_id, *notice_seq, &p.task_id)),
-                    tools::DeliveryProofKind::Builtin { .. } => builtins.contains(p),
-                    tools::DeliveryProofKind::ToolResultCallId(id) => {
-                        kept.iter().any(|i| legacy_delivery(i, id, &p.task_id))
-                    }
-                    _ => false,
-                }
-        });
-        !batch.deliveries.is_empty()
-    });
+        })
+        .collect();
     book.branch_id = book
         .branch_id
         .checked_add(1)
@@ -3958,8 +3845,7 @@ fn rewind_notices(
         })
     });
     next.receipts.retain(|key, seq| {
-        !(key.starts_with("bg_task\0") || key.starts_with("bg_members\0"))
-            || notices.iter().any(|(_, s, _)| s == seq)
+        !(key.starts_with("bg_task\0") || key.starts_with("bg_members\0")) || notices.contains(seq)
     });
     next.background_task_ids
         .retain(|id, _| next.receipts.contains_key(&bg_task_notice_key(id)));
@@ -4063,7 +3949,7 @@ async fn prepare_rewind(
         Some(&v4_view),
     )
     .await?;
-    let observations = retained.observations.clone().unwrap_or_default();
+    let task_branch = retained.task_branch.clone().unwrap_or_default();
     *rewind_pause = Some(RewindPause {
         waits_changed: false,
         notices: retained,
@@ -4076,7 +3962,7 @@ async fn prepare_rewind(
         malformed_tail: rewritten_tail,
     });
     Ok(RewindPrepareInfo {
-        observations,
+        task_branch,
         conversation_tmp,
         meta_tmp,
         history_tmp,
@@ -4757,161 +4643,6 @@ async fn snapshot_for_compact(
         is_v4: persistence.is_v4() || items.has_v4_metadata(),
         notice_seq,
     })
-}
-
-// Observations can cover any subset of a batch. Older compacted receipts
-// with only the digest need the complete ordered group once to recover it.
-fn verify_notice_observations(
-    notices: &NoticeBook,
-    batch: &tools::ObservationBatch,
-) -> ChatResult<std::collections::BTreeMap<String, Vec<String>>> {
-    let mut recovered = std::collections::BTreeMap::new();
-    for ((id, seq), tasks) in crate::usage::notice_groups(batch) {
-        let Ok(Some((stored, digest))) = background_task_receipt(notices, id) else {
-            return Err(ChatError::PreconditionRejected);
-        };
-        if stored != seq {
-            return Err(ChatError::PreconditionRejected);
-        }
-        if let Some(members) = notices.background_task_ids.get(id) {
-            if tasks.iter().any(|task| !members.contains(task)) {
-                return Err(ChatError::PreconditionRejected);
-            }
-        } else if digest == crate::usage::bg_members_key(id, tasks.iter().copied()) {
-            recovered.insert(id.to_owned(), tasks.into_iter().cloned().collect());
-        } else {
-            return Err(ChatError::PreconditionRejected);
-        }
-    }
-    Ok(recovered)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn record_observation(
-    path: Option<std::path::PathBuf>,
-    notices: &mut NoticeBook,
-    history: (&HistoryItems, &HistoryItems),
-    meta_state: &mut MetaWriteState,
-    meta: SessionMeta,
-    history_epoch: u64,
-    mut batch: tools::ObservationBatch,
-    lookup_only: bool,
-    reply: &mut tokio::sync::oneshot::Sender<ChatResult<tools::SubmissionAnchor>>,
-    #[cfg(any(test, feature = "test-support"))] gate: Option<tokio::sync::oneshot::Receiver<bool>>,
-) -> ChatResult<tools::SubmissionAnchor> {
-    let id = &batch.anchor.request_id;
-    let recovered = verify_notice_observations(notices, &batch)?;
-    if let Some(old) = notices
-        .observations
-        .as_ref()
-        .and_then(|book| book.submissions.get(id))
-    {
-        batch.anchor.submit_seq = old.anchor.submit_seq;
-        if old != &batch || old.anchor.submit_seq == 0 {
-            return Err(ChatError::PreconditionRejected);
-        }
-        return Ok(old.anchor.clone());
-    }
-    let mut seen = std::collections::HashSet::new();
-    if lookup_only
-        || batch.anchor.branch_id
-            != notices
-                .observations
-                .as_ref()
-                .map_or(0, |book| book.branch_id)
-        || id.is_empty()
-        || batch.anchor.turn_id.is_empty()
-        || batch.anchor.session_id.is_empty()
-        || batch.deliveries.is_empty()
-        || batch.deliveries.iter().any(|p| {
-            p.task_id.is_empty()
-                || p.branch > batch.anchor.branch_id
-                || notices
-                    .observations
-                    .as_ref()
-                    .is_some_and(|b| b.discarded_tasks.contains(&p.task_id))
-                || !seen.insert(&p.task_id)
-                || p.owner_session_id
-                    .as_ref()
-                    .is_some_and(|owner| owner != &batch.anchor.session_id)
-                || match &p.kind {
-                    tools::DeliveryProofKind::Notice { .. } => false,
-                    tools::DeliveryProofKind::Builtin {
-                        batch_id,
-                        result_id,
-                        ..
-                    } => batch_id.is_empty() || result_id.is_empty(),
-                    tools::DeliveryProofKind::ToolResultCallId(id) => !history
-                        .0
-                        .iter()
-                        .chain(history.1.iter())
-                        .any(|item| legacy_delivery(item, id, &p.task_id)),
-                    _ => true,
-                }
-        })
-    {
-        return Err(ChatError::PreconditionRejected);
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(gate) = gate {
-        let proceed = tokio::select! {
-            result=gate=>result.unwrap_or(false),
-            _=reply.closed()=>false,
-        };
-        if !proceed {
-            return Err(ChatError::PersistenceFailed(
-                "injected observation failure".into(),
-            ));
-        }
-    }
-
-    let mut candidate = notices.clone();
-    candidate.background_task_ids.extend(recovered);
-    let book = candidate.observations.get_or_insert_default();
-    book.high_water = book
-        .high_water
-        .checked_add(1)
-        .ok_or(ChatError::PreconditionRejected)?;
-    batch.anchor.submit_seq = book.high_water;
-    let anchor = batch.anchor.clone();
-    book.submissions.insert(id.clone(), batch);
-    if let Some(path) = path {
-        let base = meta_state.with_writer_state(meta);
-        let meta = base.clone().with_book(history_epoch, &candidate);
-        // A late blocking worker may finish staging but cannot publish over
-        // another turn. The actor alone owns the commit and its sequence.
-        let dest = path.clone();
-        let prepare = tokio::task::spawn_blocking(move || {
-            crate::usage::StagedObservation::prepare(&dest, &meta)
-        });
-        let staged = tokio::select! {
-            biased;
-            _=reply.closed()=>return Err(ChatError::ActorClosed),
-            result=prepare=>result.map_err(|e|ChatError::PersistenceFailed(e.to_string()))??,
-        };
-        if let Err(error) = staged.publish(&path) {
-            // Readback can identify a completed rename, but cannot confirm
-            // that the directory entry survived a crash.
-            if !matches!(read_meta(&path), Ok(Some(saved)) if saved.observations == candidate.observations)
-            {
-                return Err(error.into());
-            }
-            if let Err(sync_error) = crate::persist::sync_parent_dir(&path) {
-                // Avoid exposing the unacknowledged batch on a normal reopen.
-                // The actor keeps the previous book even if rollback also fails.
-                if let Err(rollback_error) =
-                    write_meta_atomic(&path, &base.with_book(history_epoch, notices))
-                {
-                    meta_state.dirty = true;
-                    tracing::warn!(%rollback_error, "failed to restore previous observation metadata");
-                }
-                return Err(sync_error.into());
-            }
-        }
-        meta_state.dirty = false;
-    }
-    *notices = candidate;
-    Ok(anchor)
 }
 
 fn background_task_receipt<'a>(
@@ -5677,65 +5408,6 @@ mod tests {
 
     use crate::handle::ChatStateHandle;
     use crate::ChatError;
-
-    #[tokio::test]
-    async fn bg_contract_observation_fix_parent_sync() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("session.jsonl");
-        let meta = super::meta_path_for(&path);
-        let chat = ChatStateHandle::spawn(path, "sys".into()).await.unwrap();
-        let batch = tools::ObservationBatch {
-            anchor: tools::SubmissionAnchor {
-                session_id: "s".into(),
-                branch_id: 0,
-                turn_id: "turn".into(),
-                request_id: "first".into(),
-                submit_seq: 0,
-            },
-            deliveries: vec![tools::DeliveryProof {
-                owner_session_id: Some("s".into()),
-                task_id: "b-42".into(),
-                branch: 0,
-                prompt_index: None,
-                kind: tools::DeliveryProofKind::Builtin {
-                    operation: tools::TaskOperation::GetTaskOutput,
-                    bridged: false,
-                    batch_id: "batch".into(),
-                    assistant_offset: 0,
-                    raw_index: 0,
-                    tool_call_id: "get".into(),
-                    result_id: "row".into(),
-                },
-            }],
-        };
-        // Fail both publication and its one allowed sync retry after rename.
-        for _ in 0..2 {
-            crate::persist::fault::fail_parent_sync_for(meta.clone());
-        }
-        let result = chat.record_observation(batch.clone()).await;
-        assert!(matches!(result, Err(ChatError::Io(_))), "{result:?}");
-        assert!(chat.lookup_observation(batch.clone()).await.is_err());
-        assert!(super::read_meta(&meta)
-            .unwrap()
-            .unwrap()
-            .observations
-            .is_none());
-        assert!(!crate::persist::fault::take_fail_parent_sync(&meta));
-        crate::persist::fault::fail_parent_sync_for(meta.clone());
-        let anchor = chat.record_observation(batch.clone()).await.unwrap();
-        assert_eq!(anchor.submit_seq, 1);
-        assert_eq!(chat.lookup_observation(batch).await.unwrap(), anchor);
-        assert_eq!(
-            super::read_meta(&meta)
-                .unwrap()
-                .unwrap()
-                .observations
-                .unwrap()
-                .high_water,
-            1
-        );
-        chat.shutdown_history().await.unwrap();
-    }
 
     #[cfg(unix)]
     #[tokio::test]

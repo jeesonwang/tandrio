@@ -12346,6 +12346,7 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
     rt.handle = handle;
 
     let active_task = tools::TaskRecordSnapshot {
+        provenance: None,
         origin: tools::TaskOrigin::Background,
         detached: false,
         id: "task-active-1".into(),
@@ -12364,7 +12365,7 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
         log_availability: tools::LogAvailability::Available,
         output_bytes: 100,
         tail_preview: String::new(),
-        observed: None,
+        delivery: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -12578,6 +12579,7 @@ async fn tasks_overlay_inspects_and_kills_background_task() {
             match cmd {
                 SessionCommand::ListTasks { respond_to } => {
                     let _ = respond_to.send(Ok(vec![tools::TaskRecordSnapshot {
+                        provenance: None,
                         origin: tools::TaskOrigin::Background,
                         detached: false,
                         id: "task-ui-1".into(),
@@ -12596,7 +12598,7 @@ async fn tasks_overlay_inspects_and_kills_background_task() {
                         log_availability: tools::LogAvailability::Available,
                         output_bytes: 128,
                         tail_preview: "running...".into(),
-                        observed: None,
+                        delivery: None,
                         needs_model_delivery: false,
                         origin_branch_active: true,
                     }]));
@@ -12793,16 +12795,22 @@ async fn session_ui_tree_tasks_lists_reads_and_kills_child_task_by_owner() {
         .join("11111111-1111-4111-8111-111111111111.jsonl");
     seed_session_file(&session_path);
     let (parent_sampler, _parent_probe) = scripted_handle(vec![completed_text("ok")]);
+    let launched = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
     let child_plan = vec![
         completed_with_calls(
             "",
             vec![tool_call(
                 "call-child-bg",
                 "bash",
-                r#"{"command":"echo tree-log-marker; sleep 30","description":"child bg","detach":true,"block_until_ms":0}"#,
+                r#"{"command":"echo tree-log-marker; sleep 30","description":"child bg","block_until_ms":0}"#,
             )],
         ),
-        completed_text("child bg started"),
+        ScriptedResponse::AtRequestStart {
+            started: launched.clone(),
+            release: resume.clone(),
+            response: Box::new(completed_text("child bg started")),
+        },
     ];
     let plans = Arc::new(Mutex::new(std::collections::VecDeque::from([child_plan])));
     let wiring = test_wiring()
@@ -12867,6 +12875,14 @@ async fn session_ui_tree_tasks_lists_reads_and_kills_child_task_by_owner() {
         .expect("owner_session_id");
     let task_id = child_task.id.clone();
 
+    timeout(Duration::from_secs(5), launched.notified())
+        .await
+        .unwrap();
+    handle
+        .tasks()
+        .unwrap()
+        .restore_child_service_for_test("/root/build");
+    resume.notify_one();
     // Attach after the child has replied. Its background process is still live.
     let agents = timeout(Duration::from_secs(5), async {
         loop {
@@ -14576,6 +14592,8 @@ async fn fork_rejects_running_background_task() {
     let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
     let cwd = std::fs::canonicalize(cwd_dir.path()).unwrap();
 
+    let started = Arc::new(Notify::new());
+    let (answer, events) = oneshot::channel();
     let h = spawn_fork_session(
         cwd,
         &storage_root,
@@ -14588,7 +14606,10 @@ async fn fork_rejects_running_background_task() {
                     r#"{"command":"sleep 30","description":"bg task","block_until_ms":0}"#,
                 )],
             ),
-            completed_text("bg running"),
+            ScriptedResponse::DeferredEvents {
+                started: started.clone(),
+                events,
+            },
         ],
         false,
     )
@@ -14596,7 +14617,19 @@ async fn fork_rejects_running_background_task() {
     h.input_tx
         .send(InputEvent::Line("start bg".into()))
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let id = h.tasks.running_snapshots()[0].id.clone();
+    let content = serde_json::json!({"answer":"bg running", "retain_task_ids":[id]}).to_string();
+    answer
+        .send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(content, vec![]),
+        }])
+        .unwrap();
     wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "turn 1 done").await;
+    assert!(h.tasks.is_retained(&id));
 
     h.input_tx
         .send(InputEvent::Line("/fork --no-worktree".into()))
@@ -15229,10 +15262,9 @@ async fn spawn_fork_session_with_config(
     cwd: PathBuf,
     storage_root: &std::path::Path,
     config_path: PathBuf,
-    responses: Vec<ScriptedResponse>,
     hosted: bool,
 ) -> ForkUiHarness {
-    let (sampler_handle, _probe) = scripted_handle(responses);
+    let (sampler_handle, _probe) = scripted_handle(vec![completed_text("ok")]);
     let sampler = test_sampler_config();
     let (permission, asks_rx) = InteractivePermission::pair();
     let mut wiring = test_wiring()
@@ -15251,6 +15283,13 @@ async fn spawn_fork_session_with_config(
         live.clone(),
         Vec::new(),
     );
+    // The host takes the shared override once per session, including /clear.
+    let replacement = wiring.clone();
+    let factory: SessionFactory = Arc::new(move |target| {
+        let sampler = scripted_handle(vec![completed_text("ok")]).0;
+        replacement.clone().with_sampler_override(sampler);
+        factory(target)
+    });
     let handle = AgentHost::new_session_with_max_turns(
         cwd,
         sampler.clone(),
@@ -15342,14 +15381,8 @@ async fn new_command_choice_card_persists_preference_and_shares_with_fork() {
     std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     std::fs::write(&config_path, "model = \"gpt-5\"\n").unwrap();
 
-    let h = spawn_fork_session_with_config(
-        repo.clone(),
-        &storage_root,
-        config_path.clone(),
-        vec![completed_text("ok"), completed_text("ok")],
-        true,
-    )
-    .await;
+    let h = spawn_fork_session_with_config(repo.clone(), &storage_root, config_path.clone(), true)
+        .await;
     wait_fork_cond(
         || !h.bound_changes.lock().unwrap().is_empty(),
         "initial bind",
@@ -16465,11 +16498,7 @@ high = "high"
     prev_chat.shutdown_history().await.unwrap();
 
     // Part B: Non-empty /new, /clear, /resume, and /fork reset effort_auto and refresh footer
-    let (sampler_handle, _probe) = scripted_handle(vec![
-        completed_text("reply-1"),
-        completed_text("reply-2"),
-        completed_text("reply-3"),
-    ]);
+    let (sampler_handle, probe) = scripted_handle(vec![completed_text("reply-1")]);
     let (permission, asks_rx) = InteractivePermission::pair();
     let live_slot = Arc::new(Mutex::new(live_route.clone()));
     let mut wiring = test_wiring()
@@ -16507,6 +16536,7 @@ high = "high"
     let turn_ended = view.turn_ended.clone();
     let ui_ops = view.ui_ops.clone();
     let model_footers = view.model_footers.clone();
+    let replacement = wiring.clone();
     let ui = tokio::spawn(async move {
         run_session_loop_with_factory(
             handle, events, permission, asks_rx, input_rx, None, None, sampler, wiring, factory,
@@ -16553,10 +16583,13 @@ high = "high"
     // 1. Non-empty /new
     input_tx.send(InputEvent::Line("msg-1".into())).unwrap();
     wait_fork_cond(|| turn_ended.load(Ordering::SeqCst) >= 1, "turn 1").await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
     input_tx
         .send(InputEvent::Line("/effort auto".into()))
         .unwrap();
     wait_fork_cond(footer_is_auto, "footer auto before /new").await;
+    let (next, probe) = scripted_handle(vec![completed_text("reply-2")]);
+    replacement.clone().with_sampler_override(next);
     let ops_before = ui_ops.lock().unwrap().len();
     input_tx.send(InputEvent::Line("/new".into())).unwrap();
     wait_fork_cond(|| replace_done(ops_before), "non-empty /new completed").await;
@@ -16568,10 +16601,13 @@ high = "high"
     // 2. Non-empty /clear
     input_tx.send(InputEvent::Line("msg-2".into())).unwrap();
     wait_fork_cond(|| turn_ended.load(Ordering::SeqCst) >= 2, "turn 2").await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
     input_tx
         .send(InputEvent::Line("/effort auto".into()))
         .unwrap();
     wait_fork_cond(footer_is_auto, "footer auto before /clear").await;
+    let (next, probe) = scripted_handle(vec![completed_text("reply-3")]);
+    replacement.with_sampler_override(next);
     let ops_before = ui_ops.lock().unwrap().len();
     input_tx.send(InputEvent::Line("/clear".into())).unwrap();
     wait_fork_cond(|| replace_done(ops_before), "non-empty /clear completed").await;
@@ -16583,6 +16619,7 @@ high = "high"
     // 3. /resume
     input_tx.send(InputEvent::Line("msg-3".into())).unwrap();
     wait_fork_cond(|| turn_ended.load(Ordering::SeqCst) >= 3, "turn 3").await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
     input_tx
         .send(InputEvent::Line("/effort auto".into()))
         .unwrap();
@@ -17637,6 +17674,7 @@ async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_respon
         .any(|s| s.state == crate::ui::RailTaskLoadState::Loading && s.records.is_none()));
     first
         .send(Ok(vec![tools::TaskRecordSnapshot {
+            provenance: None,
             origin: tools::TaskOrigin::Background,
             detached: false,
             id: "done".into(),
@@ -17655,7 +17693,7 @@ async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_respon
             log_availability: tools::LogAvailability::Unavailable,
             output_bytes: 0,
             tail_preview: String::new(),
-            observed: None,
+            delivery: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }]))

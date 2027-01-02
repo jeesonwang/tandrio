@@ -1233,9 +1233,50 @@ pub async fn cancel_while_reference_is_unwritten() {
 /// Exercise the real client's background process across the prompt boundary,
 /// including its existing task-output and kill tools on the session's bridge.
 pub async fn background_process() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (reply_tx, events) = tokio::sync::oneshot::channel();
+    let answer = ScriptedResponse::DeferredEvents {
+        started: started.clone(),
+        events,
+    };
     let mut scene =
-        Scene::start_with_script(true, vec![bash_background(BLOCKED), done()], false, None).await;
+        Scene::start_with_script(true, vec![bash_background(BLOCKED), answer], false, None).await;
     let id = scene.begin_prompt("REAL_CLIENT_TERMINAL_BACKGROUND").await;
+    tokio::time::timeout(WAIT, async {
+        let ready = started.notified();
+        tokio::pin!(ready);
+        loop {
+            tokio::select! {
+                _=&mut ready=>break,
+                _=scene.pump()=>{},
+            }
+        }
+    })
+    .await
+    .expect("host offered the live client terminal");
+    let tasks = scene
+        .rig
+        .gateway()
+        .lifecycle()
+        .session(&scene.session)
+        .unwrap()
+        .handle()
+        .tasks()
+        .unwrap();
+    let active = tasks.running_snapshots();
+    assert_eq!(active.len(), 1);
+    let retained = active[0].id.clone();
+    let mut answer = ConversationResponse::assistant(
+        json!({"answer":"TERMINAL_FOLLOWUP_DONE","retain_task_ids":[retained]}).to_string(),
+        vec![],
+    );
+    answer.stop_reason = Some(StopReason::Stop);
+    reply_tx
+        .send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: answer,
+        }])
+        .unwrap();
     let reply = scene.response(&id).await;
     assert_eq!(reply["result"]["stopReason"], "end_turn");
     scene
@@ -1285,12 +1326,28 @@ pub async fn background_process() {
         .handle()
         .tool_bridge()
         .expect("actual session tool bridge");
+    let owner = cell.handle().session_id();
     drop(history);
     drop(cell);
-    let context = tools::ToolContext::new(
+    let mut context = tools::ToolContext::new(
         scene.rig.cwd().into(),
         tokio_util::sync::CancellationToken::new(),
     );
+    let refused = bridge
+        .call(
+            context.clone(),
+            "kill_task",
+            json!({"task_id":task_id}),
+            "kill-without-owner",
+        )
+        .await;
+    assert!(!refused.ok);
+    assert!(refused.prompt_text.contains("Only the owning session"));
+    assert_eq!(scene.method_counts.get("terminal/kill"), None);
+
+    assert_eq!(task_id, retained);
+    assert!(tasks.is_retained(&task_id));
+    context.execution_owner.session_id = owner;
     let running = bridge
         .call(
             context.clone(),
@@ -1309,6 +1366,9 @@ pub async fn background_process() {
         "{}",
         running.prompt_text
     );
+    context.sampling_request_id = Some("parent-close".into());
+    tasks.bind_stop_request("parent-close", &context.stall_view);
+    tasks.bind_stop_call("parent-close", &task_id);
     let mut kill = Box::pin(bridge.call(
         context,
         "kill_task",

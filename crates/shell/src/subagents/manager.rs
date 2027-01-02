@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
-use std::io::{BufRead, Read};
+use std::io::{BufRead, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -557,6 +557,14 @@ impl AgentInboxDrainer for AgentInboxDrainerSlot {
     fn runtime_generation(&self) -> u64 {
         self.bound().map_or(0, |d| d.runtime_generation())
     }
+    fn claim_background_wake(
+        &self,
+        turn_id: &str,
+    ) -> Result<Option<Arc<dyn Any + Send + Sync>>, ErrorKind> {
+        self.bound()
+            .ok_or(ErrorKind::PermissionDenied)?
+            .claim_background_wake(turn_id)
+    }
     fn with_turn_input(&self, id: &str, visit: &mut dyn FnMut(crate::InboxProbe)) -> bool {
         self.bound().is_some_and(|d| d.with_turn_input(id, visit))
     }
@@ -784,7 +792,333 @@ impl EventTurnState {
     }
 }
 
+/// The task registry outlives individual turns. Bind access to the live runtime
+/// generation, not just the path (which can be reused after an unload).
+struct TreeTaskSupervisor {
+    tree: Weak<SharedTree>,
+    session_id: String,
+    generation: u64,
+}
+
+impl TreeTaskSupervisor {
+    fn bind(
+        shared: &Arc<SharedTree>,
+        session: &SessionRef,
+        id: &str,
+        generation: u64,
+        parent: Option<String>,
+    ) {
+        if let Some(bridge) = session.bridge() {
+            shared.task_directory.bind(
+                tools::OwnerKey {
+                    session_id: id.into(),
+                    generation,
+                },
+                parent,
+                &bridge.tasks,
+            );
+            bridge.tasks.set_supervisor(Arc::new(Self {
+                tree: Arc::downgrade(shared),
+                session_id: id.to_owned(),
+                generation,
+            }));
+        }
+    }
+
+    fn caller_path(&self, state: &TreeState) -> Option<String> {
+        let runtime = state.runtimes_by_session.get(&self.session_id)?;
+        if runtime.runtime_gen != self.generation || runtime.stopping {
+            return None;
+        }
+        validate_committed_open_caller(state, &self.session_id).ok()
+    }
+}
+
+fn builtin_registration(registered: tools::RegisteredTool) -> bool {
+    registered.origin == tools::ToolOrigin::Builtin
+        && registered.access == tools::RegistrationAccess::Builtin
+}
+
+fn task_management_available(snapshot: &tools::ToolSnapshot) -> bool {
+    let builtin = |name: &str| {
+        snapshot
+            .resolve_allowed(name)
+            .is_ok_and(builtin_registration)
+    };
+    let direct: BTreeSet<_> = snapshot
+        .inherited_declared_names()
+        .cloned()
+        .unwrap_or_else(|| {
+            snapshot
+                .definitions()
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect()
+        });
+    let bridge = ["tool_search", "tool_call"]
+        .iter()
+        .all(|name| direct.contains(*name) && builtin(name));
+    ["kill_task", "get_task_output"].iter().all(|name| {
+        builtin(name)
+            && (direct.contains(*name) || (bridge && snapshot.is_deferred_and_hidden(name)))
+    })
+}
+
+impl SharedTree {
+    /// Called before taking the directory or registry locks. Both ends must
+    /// still be the live runtimes attached to this tree, including on retry.
+    fn service_pair(&self, child: &str) -> Option<(tools::OwnerKey, tools::OwnerKey)> {
+        let state = self.tree.lock().unwrap_or_else(|p| p.into_inner());
+        self.service_pair_locked(&state, child)
+    }
+
+    fn service_pair_locked(
+        &self,
+        state: &TreeState,
+        child: &str,
+    ) -> Option<(tools::OwnerKey, tools::OwnerKey)> {
+        let (from, to, receiver) = {
+            if self.fence.is_closed() || self.shutdown_cancel.is_cancelled() {
+                return None;
+            }
+            let parent = state
+                .nodes_by_session
+                .get(child)?
+                .parent_session_id
+                .as_deref()?;
+            let handles = self.live_handles.lock().unwrap_or_else(|p| p.into_inner());
+            let endpoint = |id: &str| {
+                validate_committed_open_caller(state, id).ok()?;
+                let runtime = state.runtimes_by_session.get(id)?;
+                let node = state.nodes_by_session.get(id)?;
+                let live = handles.get(id)?;
+                if runtime.stopping
+                    || runtime.stop_failed
+                    || runtime.runtime_gen != live.runtime_gen
+                    || node.history_only
+                    || node.root_session_id != self.root_session_id
+                    || node
+                        .creation_config
+                        .as_ref()
+                        .is_some_and(|cfg| !live.session_ref.has_cwd(&cfg.cwd))
+                    || live.session_ref.session_id() != id
+                    || live.event_stop.is_cancelled()
+                    || live
+                        .cancellation
+                        .as_ref()
+                        .is_some_and(|c| c.pause.is_some())
+                    || !live.session_ref.can_receive_tasks()
+                    || !live.session_ref.shares_workspace(&self.root_ref)
+                {
+                    return None;
+                }
+                Some(tools::OwnerKey {
+                    session_id: id.into(),
+                    generation: runtime.runtime_gen,
+                })
+            };
+            (
+                endpoint(child)?,
+                endpoint(parent)?,
+                handles.get(parent)?.session_ref.clone(),
+            )
+        };
+        task_management_available(&receiver.bridge()?.snapshot()).then_some((from, to))
+    }
+
+    /// Called under the same tree lock as the receiver check and transfer.
+    /// The tree records which turn still owns the slot, while the admission
+    /// mirror distinguishes successive generations of the same prompt ID.
+    fn takeover_turn_locked(
+        &self,
+        state: &TreeState,
+        child: &str,
+        parent: &tools::OwnerKey,
+    ) -> Option<(String, u64)> {
+        let child_turn = state
+            .runtimes_by_session
+            .get(child)?
+            .active_turn_id
+            .as_ref()?;
+        let parent_turn = state
+            .runtimes_by_session
+            .get(&parent.session_id)?
+            .active_turn_id
+            .as_ref()?;
+        let handles = self.live_handles.lock().unwrap_or_else(|p| p.into_inner());
+        let (turn, delegation) = handles.get(child)?.active_delegation.as_ref()?;
+        let receiver = handles.get(&parent.session_id)?;
+        if turn != child_turn
+            || &delegation.parent != parent
+            || parent_turn != &delegation.key.prompt_id
+            || receiver.session_ref.running_turn().as_ref() != Some(&delegation.key)
+        {
+            return None;
+        }
+        Some((parent_turn.clone(), delegation.key.generation))
+    }
+}
+
+impl tools::TaskSupervisor for TreeTaskSupervisor {
+    fn fallback_context(&self) -> Option<(Arc<tools::TaskDirectory>, tools::OwnerKey)> {
+        let shared = self.tree.upgrade()?;
+        let (from, _) = shared.service_pair(&self.session_id)?;
+        (from.generation == self.generation).then(|| (shared.task_directory.clone(), from))
+    }
+
+    fn takeover_turn(&self, parent: &tools::OwnerKey) -> Option<(String, u64)> {
+        let shared = self.tree.upgrade()?;
+        let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        let (from, to) = shared.service_pair_locked(&state, &self.session_id)?;
+        if from.generation != self.generation || &to != parent {
+            return None;
+        }
+        shared.takeover_turn_locked(&state, &self.session_id, parent)
+    }
+
+    fn service_context(
+        &self,
+        final_text: &str,
+    ) -> Option<(Arc<tools::TaskDirectory>, tools::OwnerKey)> {
+        let (directory, from) = self.fallback_context()?;
+        let shared = self.tree.upgrade()?;
+        let (result, _) = resolve_turn_output(
+            &shared,
+            &self.session_id,
+            AgentTurnStatus::Completed,
+            Some(final_text.into()),
+            false,
+        );
+        (result.status == AgentTurnStatus::Completed).then_some((directory, from))
+    }
+
+    fn child_tasks(&self, path: &str) -> Option<Arc<tools::TaskRegistry>> {
+        let shared = self.tree.upgrade()?;
+        let (id, generation) = {
+            let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            self.caller_path(&state)?;
+            let PathEntry::Committed(id) = state.path_to_session.get(path)? else {
+                return None;
+            };
+            let child = state.nodes_by_session.get(id)?;
+            if child.parent_session_id.as_deref() != Some(self.session_id.as_str()) {
+                return None;
+            }
+            let runtime = state.runtimes_by_session.get(id)?;
+            if runtime.stopping {
+                return None;
+            }
+            (id.clone(), runtime.runtime_gen)
+        };
+        let handles = shared
+            .live_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let child = handles
+            .get(&id)
+            .filter(|live| live.runtime_gen == generation)?;
+        Some(child.session_ref.bridge()?.tasks.clone())
+    }
+}
+
+/// Captured from the parent's admission mirror, never from persisted mail.
+struct Delegation {
+    parent: tools::OwnerKey,
+    key: crate::session::TurnKey,
+}
+
+impl Delegation {
+    fn capture(parent: &LiveHandle, caller_turn: Option<&str>) -> Option<Self> {
+        let key = parent.session_ref.running_turn()?;
+        (key.prompt_id == caller_turn?).then(|| Self {
+            parent: tools::OwnerKey {
+                session_id: parent.session_ref.session_id().to_owned(),
+                generation: parent.runtime_gen,
+            },
+            key,
+        })
+    }
+}
+
+/// One receipt per accepted host cancellation. The actor and the cleanup job
+/// each retain the pause so neither can reopen admission before the other ends.
+struct HostCancellation {
+    turn: String,
+    pause: Option<Arc<tools::CommandPause>>,
+    records: tokio::sync::watch::Sender<Option<Arc<[TaskRecordSnapshot]>>>,
+}
+
+impl HostCancellation {
+    fn new(turn: &str) -> Self {
+        Self {
+            turn: turn.to_owned(),
+            pause: None,
+            records: tokio::sync::watch::channel(None).0,
+        }
+    }
+
+    fn accept(&mut self, shared: &SharedTree, owner: String, registry: Arc<tools::TaskRegistry>) {
+        if self.pause.is_some() || self.records.borrow().is_some() {
+            return;
+        }
+        // The registry lock is also the transfer commit and launch boundary.
+        let deadline = tokio::time::Instant::now() + tools::SHUTDOWN_BUDGET;
+        let pause = Arc::new(registry.pause_for_cancel());
+        self.pause = Some(pause.clone());
+        let records = self.records.clone();
+        let events = shared.root_ref.event_sender();
+        shared.terminal_tasks.spawn(async move {
+            let mut items = pause.cancel_owner_until(&owner, deadline).await;
+            // Keep the committed owner of each transferred task. Never signal
+            // via a forwarding record or use a historical PID for cleanup.
+            items.extend(registry.forwarded_records());
+            items.sort_by(|a, b| a.id.cmp(&b.id));
+            if let Some(events) = events {
+                for item in &items {
+                    let result = if let Some(current) =
+                        item.owner_session_id.as_ref().filter(|id| *id != &owner)
+                    {
+                        format!("already transferred to {current}")
+                    } else if item.cleanup_unconfirmed || item.confirmed_termination().is_none() {
+                        "Unverified (host cleanup unconfirmed)".into()
+                    } else {
+                        match item.confirmed_termination() {
+                            Some(tools::TerminationReason::Exited(code)) => {
+                                format!("exited {code}")
+                            }
+                            Some(tools::TerminationReason::Signaled(signal)) => {
+                                format!("signal {signal}")
+                            }
+                            Some(tools::TerminationReason::SessionClosed) => {
+                                "stopped by host".into()
+                            }
+                            Some(tools::TerminationReason::UserStopped) => "stopped by user".into(),
+                            Some(tools::TerminationReason::ModelStopped) => {
+                                "stopped by owner".into()
+                            }
+                            Some(tools::TerminationReason::TimedOut) => "command timed out".into(),
+                            _ => "Unverified (termination unknown)".into(),
+                        }
+                    };
+                    let drain = if item.output_drain_incomplete {
+                        " (output incomplete)"
+                    } else {
+                        ""
+                    };
+                    let _ = events.send(SessionEvent::Notice {
+                        text: format!("Agent cancellation · {} · {result}{drain}", item.id),
+                    });
+                }
+            }
+            records.send_replace(Some(items.into()));
+        });
+    }
+}
+
 struct LiveHandle {
+    cancellation: Option<HostCancellation>,
+    pending_delegations: HashMap<u64, Delegation>,
+    active_delegation: Option<(String, Delegation)>,
     runtime_gen: u64,
     session_ref: SessionRef,
     handle: Option<SessionHandle>,
@@ -797,6 +1131,7 @@ struct LiveHandle {
 }
 
 struct SharedTree {
+    task_directory: Arc<tools::TaskDirectory>,
     root_session_id: String,
     root_ref: SessionRef,
     tree: Arc<Mutex<TreeState>>,
@@ -2139,7 +2474,27 @@ impl NodeInboxDrainer {
         {
             return false;
         }
+        // Re-evaluate at the actor's commit cut while holding the tree lock.
+        // No directory or registry lock is held across this capability check.
+        let receiver = shared
+            .service_pair_locked(&state, &sid)
+            .filter(|(source, _)| source.generation == self.runtime_gen)
+            .map(|(_, target)| target);
+        let takeover_turn = receiver.as_ref().and_then(|parent| {
+            if state
+                .runtimes_by_session
+                .get(&sid)?
+                .active_turn_id
+                .as_deref()
+                != Some(id)
+            {
+                return None;
+            }
+            shared.takeover_turn_locked(&state, &sid, parent)
+        });
         visit(crate::InboxProbe {
+            receiver,
+            takeover_turn,
             generation: self.runtime_gen,
             version: node.inbox.revision,
             steer: node.inbox.has_pending_steer(),
@@ -2477,6 +2832,66 @@ impl AgentInboxDrainer for NodeInboxDrainer {
         self.runtime_gen
     }
 
+    fn claim_background_wake(
+        &self,
+        turn_id: &str,
+    ) -> Result<Option<Arc<dyn Any + Send + Sync>>, ErrorKind> {
+        let shared = self.shared.upgrade().ok_or(ErrorKind::PermissionDenied)?;
+        let sid = self
+            .resolve_session_id()
+            .ok_or(ErrorKind::PermissionDenied)?;
+        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        validate_committed_open_caller(&state, &sid).map_err(|_| ErrorKind::PermissionDenied)?;
+        let runtime = state
+            .runtimes_by_session
+            .get(&sid)
+            .ok_or(ErrorKind::PermissionDenied)?;
+        if shared.fence.is_closed()
+            || shared.shutdown_cancel.is_cancelled()
+            || runtime.stopping
+            || runtime.runtime_gen != self.runtime_gen
+            || runtime.active_turn_id.is_some()
+        {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        if sid == shared.root_session_id {
+            return Ok(None);
+        }
+        let node = state
+            .nodes_by_session
+            .get(&sid)
+            .ok_or(ErrorKind::PermissionDenied)?;
+        if node.history_only {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        if node.inbox.has_pending_followup() || node.status == AgentStatus::Running {
+            return Err(ErrorKind::WouldBlock);
+        }
+        let parent = node
+            .parent_session_id
+            .clone()
+            .ok_or(ErrorKind::PermissionDenied)?;
+        let permit = Arc::new(
+            state
+                .acquire_execution_permit()
+                .map_err(|_| ErrorKind::WouldBlock)?,
+        );
+        // A synthetic wake has no pending human/agent admission receipt.
+        // Route the owner's result to its direct parent without creating a
+        // second activity entry in the waking session's inbox.
+        state
+            .record_turn_started(
+                &sid,
+                self.runtime_gen,
+                turn_id,
+                Some(parent),
+                Some(&permit),
+                None,
+            )
+            .map_err(|_| ErrorKind::PermissionDenied)?;
+        Ok(Some(permit))
+    }
+
     fn with_turn_input(&self, id: &str, visit: &mut dyn FnMut(crate::InboxProbe)) -> bool {
         self.visit_turn_input(id, false, visit)
     }
@@ -2730,6 +3145,19 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
                 // Only durable delivery replaces the previous task. A stop
                 // before this point simply removes the pending preview.
+                if !turn_id.is_empty() {
+                    if let Some(live) = shared
+                        .live_handles
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_mut(&session_id)
+                        .filter(|live| live.runtime_gen == self.runtime_gen)
+                    {
+                        if let Some(delegation) = live.pending_delegations.remove(&env.seq) {
+                            live.active_delegation = Some((turn_id.to_owned(), delegation));
+                        }
+                    }
+                }
                 if let Some(line) = task_line {
                     node.task_line = line;
                 }
@@ -2787,6 +3215,21 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             })
         {
             return None;
+        }
+        // Only the actor's checked CancelTurn reaches this path. An ordinary
+        // Cancel, a cancelled wait and InterruptAgent never install this receipt.
+        {
+            let mut handles = shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let live = handles
+                .get_mut(&sid)
+                .filter(|live| live.runtime_gen == self.runtime_gen)?;
+            if let Some(cancellation) = live.cancellation.as_mut().filter(|c| c.turn == turn_id) {
+                let bridge = live.session_ref.bridge()?;
+                cancellation.accept(&shared, sid.clone(), bridge.tasks.clone());
+            }
         }
         Some(retire_pending_followups(
             &shared,
@@ -3014,6 +3457,21 @@ impl AgentInboxDrainer for NodeInboxDrainer {
 
         let (next, stopping_or_closed, claimed_record, should_emit_claim, later_wakes) = {
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(live) = shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_mut(&session_id)
+                .filter(|live| live.runtime_gen == self.runtime_gen)
+                .filter(|live| {
+                    live.cancellation
+                        .as_ref()
+                        .is_some_and(|c| c.turn == finished_turn_id)
+                })
+            {
+                // The worker and caller retain their own receipt endpoints.
+                live.cancellation = None;
+            }
             if let Some(entry) = state.pending_initial_turns.get_mut(&session_id) {
                 if entry.runtime_gen == self.runtime_gen && entry.turn_id == finished_turn_id {
                     entry.early_terminal = Some((outcome.clone(), allow_chain, drop_followups));
@@ -3377,6 +3835,9 @@ impl AgentTreeManager {
         live_handles.insert(
             root_session_id.clone(),
             LiveHandle {
+                cancellation: None,
+                pending_delegations: HashMap::new(),
+                active_delegation: None,
                 runtime_gen: 1,
                 session_ref: root_ref.clone(),
                 handle: None,
@@ -3396,6 +3857,7 @@ impl AgentTreeManager {
         let live_root_policy = root_ref.live_root_policy();
 
         let shared = Arc::new(SharedTree {
+            task_directory: Arc::default(),
             root_session_id,
             root_ref,
             tree: Arc::new(Mutex::new(tree_state)),
@@ -3437,6 +3899,7 @@ impl AgentTreeManager {
             wait_hooks: Mutex::new(WaitTestHooks::default()),
         });
 
+        TreeTaskSupervisor::bind(&shared, &shared.root_ref, &shared.root_session_id, 1, None);
         let weak_shared = Arc::downgrade(&shared);
         *root
             .hub()
@@ -4749,6 +5212,13 @@ impl AgentTreeManager {
         let partial_text = Arc::new(Mutex::new(EventTurnState::default()));
         let event_stop = CancellationToken::new();
         let event_done = Arc::new(Notify::new());
+        TreeTaskSupervisor::bind(
+            &self.shared,
+            &child_ref,
+            &child_session_id,
+            runtime_gen,
+            Some(caller_session_id.to_owned()),
+        );
         let event_task = spawn_child_event_task(
             Arc::clone(&self.shared),
             child_session_id.clone(),
@@ -4766,9 +5236,16 @@ impl AgentTreeManager {
                 .live_handles
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            let active_delegation = live
+                .get(caller_session_id)
+                .and_then(|parent| Delegation::capture(parent, caller_turn_id))
+                .map(|delegation| (turn_id.clone(), delegation));
             live.insert(
                 child_session_id.clone(),
                 LiveHandle {
+                    cancellation: None,
+                    pending_delegations: HashMap::new(),
+                    active_delegation,
                     runtime_gen,
                     session_ref: child_ref,
                     handle: Some(child_handle),
@@ -5229,7 +5706,7 @@ impl AgentTreeManager {
                     .get(&target_sid)
                     .is_some_and(|n| n.status == AgentStatus::Running);
 
-            if is_running {
+            let plan = if is_running {
                 let node = state
                     .nodes_by_session
                     .get_mut(&target_sid)
@@ -5250,7 +5727,7 @@ impl AgentTreeManager {
                     },
                 );
                 state.touch_lru(&target_sid);
-                Ok(SendPlan::Running { inbox_seq: seq })
+                SendPlan::Running { inbox_seq: seq }
             } else {
                 let exec_permit = Arc::new(state.acquire_execution_permit()?);
                 let turn_id = uuid::Uuid::now_v7().to_string();
@@ -5288,14 +5765,41 @@ impl AgentTreeManager {
                     }
                     return Err(err);
                 }
-                Ok(SendPlan::WakeIdle {
+                SendPlan::WakeIdle {
                     turn_id,
                     prev_status,
                     prev_task_line,
                     inbox_seq: seq,
                     exec_permit,
-                })
+                }
+            };
+            let node = state
+                .nodes_by_session
+                .get(&target_sid)
+                .ok_or(SubagentError::NotFound)?;
+            if node.parent_session_id.as_deref() == Some(caller_session_id) {
+                let mut handles = self
+                    .shared
+                    .live_handles
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let delegation = handles
+                    .get(caller_session_id)
+                    .and_then(|parent| Delegation::capture(parent, caller_turn_id));
+                if let Some(live) = handles
+                    .get_mut(&target_sid)
+                    .filter(|live| live.runtime_gen == runtime_gen)
+                {
+                    live.pending_delegations
+                        .retain(|seq, _| node.inbox.pending_message(*seq).is_some());
+                    if let Some(delegation) = delegation {
+                        let (SendPlan::Running { inbox_seq }
+                        | SendPlan::WakeIdle { inbox_seq, .. }) = &plan;
+                        live.pending_delegations.insert(*inbox_seq, delegation);
+                    }
+                }
             }
+            Ok(plan)
         })();
 
         let plan = match plan_res {
@@ -6215,7 +6719,7 @@ impl AgentTreeManager {
             origins: reload_origins,
             session_path,
             root_session_id: self.shared.root_session_id.clone(),
-            parent_session_id,
+            parent_session_id: parent_session_id.clone(),
             session_id: target_sid.to_string(),
             agent_path: canonical_path,
             role_catalog: self
@@ -6294,6 +6798,13 @@ impl AgentTreeManager {
         let partial_text = Arc::new(Mutex::new(EventTurnState::default()));
         let event_stop = CancellationToken::new();
         let event_done = Arc::new(Notify::new());
+        TreeTaskSupervisor::bind(
+            &self.shared,
+            &child_ref,
+            target_sid,
+            runtime_gen,
+            Some(parent_session_id),
+        );
         let event_task = spawn_child_event_task(
             Arc::clone(&self.shared),
             target_sid.to_string(),
@@ -6314,6 +6825,9 @@ impl AgentTreeManager {
             handles.insert(
                 target_sid.to_string(),
                 LiveHandle {
+                    cancellation: None,
+                    pending_delegations: HashMap::new(),
+                    active_delegation: None,
                     runtime_gen,
                     session_ref: child_ref,
                     handle,
@@ -6766,6 +7280,11 @@ impl AgentTreeManager {
                 .nodes_by_session
                 .get(&sid)
                 .ok_or(SubagentError::NotFound)?;
+            if node.parent_session_id.as_deref() != Some(caller_session_id) {
+                return Err(SubagentError::InvalidArguments(
+                    "Only a direct parent may interrupt an agent turn.".into(),
+                ));
+            }
             if node.history_only {
                 return Err(SubagentError::NotResumable(
                     "agent history is read-only after fork".into(),
@@ -6774,6 +7293,9 @@ impl AgentTreeManager {
             let rt = state.runtimes_by_session.get(&sid);
             if rt.is_some_and(|rt| rt.stopping) {
                 return Err(SubagentError::ShuttingDown);
+            }
+            if let Some(rt) = rt {
+                reject_live_commands(&self.shared, &sid, rt.runtime_gen)?;
             }
             let active = rt.is_some_and(|rt| {
                 rt.active_turn_id.is_some() || node.status == AgentStatus::Running
@@ -6785,6 +7307,7 @@ impl AgentTreeManager {
                 Some((
                     sid,
                     rt.map(|rt| rt.runtime_gen),
+                    rt.and_then(|rt| rt.active_turn_id.clone()),
                     pin,
                     Arc::clone(&node.drain_lock),
                 ))
@@ -6793,7 +7316,7 @@ impl AgentTreeManager {
             };
             Ok((node.status, work))
         })();
-        let (target_sid, generation, pin, drain_lock) = match setup {
+        let (target_sid, generation, target_turn, pin, drain_lock) = match setup {
             Ok((_, Some(work))) => work,
             Ok((previous_status, None)) => {
                 let result = AgentInterruptResult {
@@ -6819,7 +7342,9 @@ impl AgentTreeManager {
                 _ = cancel.cancelled() => Err(SubagentError::Cancelled),
                 _ = barrier_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                 _ = self.shared.shutdown_cancel.cancelled() => Err(SubagentError::ShuttingDown),
-                _drain = drain_lock.lock() => dispatch_agent_interrupt(&self.shared, &target_sid, generation, taint_guard.is_some()),
+                _drain = drain_lock.lock() => dispatch_agent_interrupt(
+                    &self.shared, &target_sid, generation, target_turn.as_deref(), taint_guard.is_some()
+                ),
             };
             match dispatch {
                 Ok(Some(dispatch)) => break dispatch,
@@ -6935,144 +7460,80 @@ impl AgentTreeManager {
             .map_err(|_| SubagentError::Runtime("interrupt settlement stopped".into()))?
     }
 
-    /// Host/UI cancellation bypassing LLM-tool parent checkpoint taint.
+    /// Resolve a trusted host action once and dispatch it through the actor's
+    /// turn-bound cancellation path. A stale path cannot target a successor.
     pub async fn cancel_agent(&self, target: &str) -> Result<AgentInterruptResult, SubagentError> {
-        let (_fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
-        let (target_sid, runtime_gen, active_turn_id, pin) = {
+        let _admission = self.shared.fence.admit_start()?;
+        let (sid, turn, previous_status, idle) = {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-            ensure_open(&state)?;
-            let target_sid = state.resolve_target(&self.shared.root_session_id, target)?;
-            if target_sid == self.shared.root_session_id {
-                return Err(SubagentError::InvalidArguments(
-                    "cannot cancel /root".into(),
-                ));
-            }
-            let target_node = state
-                .nodes_by_session
-                .get(&target_sid)
-                .ok_or(SubagentError::NotFound)?;
-            if target_node.history_only {
-                return Err(SubagentError::NotResumable(
-                    "agent history is read-only after fork".into(),
-                ));
-            }
-            let previous_status = target_node.status;
-            let Some(rt) = state.runtimes_by_session.get(&target_sid) else {
-                return Ok(AgentInterruptResult {
-                    previous_status,
-                    dropped_followups: 0,
-                });
-            };
-            if rt.stopping {
+            let root = &self.shared.root_session_id;
+            let sid = state.resolve_target(root, target)?;
+            let node = ensure_open_non_root_host_target(&state, root, root, &sid)?;
+            let runtime = state.runtimes_by_session.get(&sid);
+            if runtime.is_some_and(|rt| rt.stopping) {
                 return Err(SubagentError::ShuttingDown);
             }
-            if rt.active_turn_id.is_none() && previous_status != AgentStatus::Running {
-                return Ok(AgentInterruptResult {
-                    previous_status,
-                    dropped_followups: 0,
-                });
-            }
-            let Some(pin) = rt.try_pin_residency() else {
-                return Err(SubagentError::ShuttingDown);
-            };
-            (target_sid, rt.runtime_gen, rt.active_turn_id.clone(), pin)
-        };
-
-        let session_ref = {
-            let handles = self
-                .shared
-                .live_handles
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            handles
-                .get(&target_sid)
-                .filter(|live| live.runtime_gen == runtime_gen)
-                .map(|live| live.session_ref.clone())
-        };
-        let Some(session_ref) = session_ref else {
-            return Err(SubagentError::Runtime("session actor closed".into()));
-        };
-        if session_ref.command_sender().is_closed() {
-            return Err(SubagentError::Runtime("session actor closed".into()));
-        }
-
-        let (tx, rx) = oneshot::channel();
-        if session_ref
-            .command_sender()
-            .send(SessionCommand::Cancel {
-                drop_queue: false,
-                quiet_drop: false,
-                respond_to: tx,
-            })
-            .is_err()
-        {
-            return Err(SubagentError::Runtime("session actor closed".into()));
-        }
-        drop(pin);
-
-        let settle_deadline = tokio::time::Instant::now() + ACCEPT_RECEIPT_TIMEOUT;
-        let rx_wait = tokio::select! {
-            biased;
-            _ = barrier_cancel.cancelled() => Err(()),
-            _ = self.shared.shutdown_cancel.cancelled() => Err(()),
-            res = tokio::time::timeout_at(settle_deadline, rx) => Ok(res),
-        };
-        let mut timed_out = false;
-        match rx_wait {
-            Err(()) => return Err(SubagentError::ShuttingDown),
-            Ok(Ok(Ok(_))) => {}
-            Ok(Ok(Err(_))) => {
-                let settled = {
-                    let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                    state.runtimes_by_session.get(&target_sid).is_none_or(|rt| {
-                        rt.runtime_gen != runtime_gen
-                            || rt.active_turn_id.as_deref() != active_turn_id.as_deref()
-                    })
-                };
-                if !settled {
-                    return Err(SubagentError::Runtime("session actor closed".into()));
+            let turn = runtime.and_then(|rt| rt.active_turn_id.clone());
+            // An explicit host cancellation can target an idle receiver with
+            // inherited jobs. Cancelling a wait or idle follow-up cannot.
+            let idle = if let Some(rt) = runtime.filter(|_| turn.is_none()) {
+                let handles = self
+                    .shared
+                    .live_handles
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let handle = handles
+                    .get(&sid)
+                    .filter(|live| live.runtime_gen == rt.runtime_gen)
+                    .and_then(|live| live.handle.as_ref())
+                    .ok_or(SubagentError::ShuttingDown)?;
+                let tasks = handle.tasks().ok_or(SubagentError::ShuttingDown)?;
+                if tasks.has_active_tasks() {
+                    handle
+                        .tasks_coordinator()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set_auto_wake_suppressed(true);
+                    let mut cleanup = HostCancellation::new("");
+                    cleanup.accept(&self.shared, sid.clone(), tasks);
+                    Some(cleanup.records.subscribe())
+                } else {
+                    None
                 }
-            }
-            Ok(Err(_)) => timed_out = true,
-        }
-
-        while !timed_out {
-            let notified = self.shared.turn_settled.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let settled = {
-                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                let rt_settled = match state.runtimes_by_session.get(&target_sid) {
-                    None => true,
-                    Some(rt) => {
-                        rt.runtime_gen != runtime_gen
-                            || rt.active_turn_id.as_deref() != active_turn_id.as_deref()
-                            || (rt.active_turn_id.is_none()
-                                && state
-                                    .nodes_by_session
-                                    .get(&target_sid)
-                                    .is_some_and(|n| n.status != AgentStatus::Running))
-                    }
-                };
-                rt_settled || session_ref.command_sender().is_closed()
+            } else {
+                None
             };
-            if settled {
-                break;
-            }
-            tokio::select! {
-                biased;
-                _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
-                _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
-                res = tokio::time::timeout_at(settle_deadline, notified) => {
-                    if res.is_err() {
-                        timed_out = true;
-                    }
+            (sid, turn, node.status, idle)
+        };
+        if let Some(mut records) = idle {
+            tokio::time::timeout(
+                self.cancel_turn_timeout(),
+                records.wait_for(Option::is_some),
+            )
+            .await
+            .map_err(|_| SubagentError::Runtime("agent cancellation timed out".into()))?
+            .map_err(|_| SubagentError::Runtime("task cleanup receipt lost".into()))?;
+        }
+        if let Some(turn) = turn {
+            match self
+                .cancel_agent_turn(&self.shared.root_session_id, &sid, Some(&turn))
+                .await?
+            {
+                HostCancelOutcome::Confirmed => {}
+                HostCancelOutcome::StaleOrIdle => {
+                    return Err(SubagentError::InvalidArguments("stale agent turn".into()))
+                }
+                HostCancelOutcome::Failed(reason) => return Err(SubagentError::Runtime(reason)),
+                HostCancelOutcome::TimedOut => {
+                    return Err(SubagentError::Runtime(
+                        "agent cancellation timed out".into(),
+                    ))
                 }
             }
         }
         Ok(AgentInterruptResult {
+            previous_status,
             dropped_followups: 0,
-            previous_status: AgentStatus::Running,
         })
     }
 
@@ -7158,8 +7619,40 @@ impl AgentTreeManager {
         target_session_id: &str,
         expected_turn_id: Option<&str>,
     ) -> Result<HostCancelOutcome, SubagentError> {
+        self.cancel_agent_turn_with_report(root_session_id, target_session_id, expected_turn_id)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Host-only cancellation receipt. Different owner IDs identify tasks
+    /// transferred before the cut. Unconfirmed cleanup never counts as success.
+    pub async fn cancel_agent_turn_with_report(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        expected_turn_id: Option<&str>,
+    ) -> Result<(HostCancelOutcome, Vec<TaskRecordSnapshot>), SubagentError> {
+        let mut records = Vec::new();
+        let outcome = self
+            .cancel_agent_turn_inner(
+                root_session_id,
+                target_session_id,
+                expected_turn_id,
+                &mut records,
+            )
+            .await?;
+        Ok((outcome, records))
+    }
+
+    async fn cancel_agent_turn_inner(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        expected_turn_id: Option<&str>,
+        records: &mut Vec<TaskRecordSnapshot>,
+    ) -> Result<HostCancelOutcome, SubagentError> {
         let (_fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
-        let (runtime_gen, active_turn_id, pin) = {
+        let (runtime_gen, active_turn_id, pin, session_ref, mut receipt) = {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             ensure_open_non_root_host_target(
                 &state,
@@ -7182,23 +7675,36 @@ impl AgentTreeManager {
             let Some(pin) = rt.try_pin_residency() else {
                 return Err(SubagentError::ShuttingDown);
             };
-            (rt.runtime_gen, turn_id.clone(), pin)
-        };
-
-        let session_ref = {
-            let handles = self
+            let mut handles = self
                 .shared
                 .live_handles
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            handles
-                .get(target_session_id)
-                .filter(|live| live.runtime_gen == runtime_gen)
-                .map(|live| live.session_ref.clone())
-        };
-        let Some(session_ref) = session_ref else {
-            drop(pin);
-            return Ok(HostCancelOutcome::Failed("session actor closed".into()));
+            let Some(live) = handles
+                .get_mut(target_session_id)
+                .filter(|h| h.runtime_gen == rt.runtime_gen)
+            else {
+                return Ok(HostCancelOutcome::Failed("session actor closed".into()));
+            };
+            if live
+                .cancellation
+                .as_ref()
+                .is_some_and(|c| c.turn != *turn_id)
+            {
+                live.cancellation = None;
+            }
+            let receipt = live
+                .cancellation
+                .get_or_insert_with(|| HostCancellation::new(turn_id))
+                .records
+                .subscribe();
+            (
+                rt.runtime_gen,
+                turn_id.clone(),
+                pin,
+                live.session_ref.clone(),
+                receipt,
+            )
         };
         if session_ref.command_sender().is_closed() {
             drop(pin);
@@ -7266,6 +7772,19 @@ impl AgentTreeManager {
             }
         }
 
+        match tokio::time::timeout_at(settle_deadline, receipt.wait_for(Option::is_some)).await {
+            Ok(Ok(items)) => {
+                if let Some(items) = items.as_ref() {
+                    records.extend_from_slice(items);
+                }
+            }
+            Ok(Err(_)) => {
+                return Ok(HostCancelOutcome::Failed(
+                    "task cleanup receipt lost".into(),
+                ))
+            }
+            Err(_) => return Ok(HostCancelOutcome::TimedOut),
+        }
         Ok(HostCancelOutcome::Confirmed)
     }
 
@@ -7844,6 +8363,111 @@ impl AgentTreeManager {
         Ok(result)
     }
 
+    /// Trusted UI close of one completed session. Never resolve a path, load
+    /// an evicted worker or walk the target's subtree to stop other agents.
+    pub async fn close_completed_subagent(
+        &self,
+        session_id: &str,
+    ) -> Result<TreeCleanupReport, SubagentError> {
+        let admission = self.shared.fence.admit_start()?;
+        let (path, reload_guard) = {
+            let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            let root = &self.shared.root_session_id;
+            let node = ensure_open_non_root_host_target(&state, root, root, session_id)?;
+            if node.root_session_id != *root || node.session_id != session_id || node.is_root() {
+                return Err(SubagentError::NotFound);
+            }
+            if node.status != AgentStatus::Completed
+                || node.in_flight_delivery_count != 0
+                || node.inbox.has_any_pending()
+                || state.pending_initial_turns.contains_key(session_id)
+            {
+                return Err(SubagentError::InvalidArguments(
+                    "Only completed subagents with no pending work can be closed.".into(),
+                ));
+            }
+            if state.nodes_by_session.values().any(|child| {
+                child.parent_session_id.as_deref() == Some(session_id)
+                    && (child.status != AgentStatus::Shutdown
+                        || state.runtimes_by_session.contains_key(&child.session_id))
+            }) {
+                return Err(SubagentError::InvalidArguments(
+                    "Close the remaining child sessions first.".into(),
+                ));
+            }
+            let path = node.canonical_path.clone();
+            // Fail a concurrent reload without waiting for a replacement.
+            let guard = node
+                .reload_lock
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| SubagentError::ShuttingDown)?;
+            let runtime = state
+                .runtimes_by_session
+                .get(session_id)
+                .filter(|r| !r.stopping && !r.stop_failed && r.active_turn_id.is_none())
+                .ok_or_else(|| SubagentError::InvalidArguments("no idle live instance".into()))?;
+            let handles = self
+                .shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let live = handles
+                .get(session_id)
+                .filter(|live| {
+                    live.runtime_gen == runtime.runtime_gen
+                        && live.session_ref.session_id() == session_id
+                        && live.handle.is_some()
+                        && live.session_ref.running_turn().is_none()
+                })
+                .ok_or(SubagentError::ShuttingDown)?;
+            let bridge = live
+                .session_ref
+                .bridge()
+                .ok_or(SubagentError::ShuttingDown)?;
+            // Same registry lock as launch/transfer. Forwarded tasks are no
+            // longer active here and remain under the receiving owner's control.
+            let _pause = bridge.try_pause_commands().ok_or_else(|| {
+                SubagentError::InvalidArguments("subagent still has active commands".into())
+            })?;
+            if bridge.tasks.owner_session_id().as_deref() != Some(session_id)
+                || bridge.tasks.record_snapshots().iter().any(|task| {
+                    task.owner_session_id.as_deref() == Some(session_id)
+                        && (task.phase != TaskPhase::Terminal || task.cleanup_unconfirmed)
+                })
+            {
+                return Err(SubagentError::InvalidArguments(
+                    "subagent task ownership or cleanup is unconfirmed".into(),
+                ));
+            }
+            let node = state
+                .nodes_by_session
+                .get_mut(session_id)
+                .ok_or(SubagentError::NotFound)?;
+            node.status = AgentStatus::Shutdown;
+            node.resumable = false;
+            state
+                .runtimes_by_session
+                .get_mut(session_id)
+                .ok_or(SubagentError::NotFound)?
+                .mark_stopping();
+            bridge.tasks.close_admissions();
+            (path, guard)
+        };
+        // Once accepted, a dropped UI receiver cannot abandon shutdown.
+        let shared = self.shared.clone();
+        let sid = session_id.to_owned();
+        tokio::spawn(async move {
+            let _guards = (admission, reload_guard);
+            let mut report = TreeCleanupReport::default();
+            stop_live_resident_node(&shared, &sid, &path, None, true, &mut report).await;
+            shared.turn_settled.notify_waiters();
+            report
+        })
+        .await
+        .map_err(|err| SubagentError::Runtime(format!("child shutdown failed: {err}")))
+    }
+
     pub async fn terminate_agent(
         &self,
         target_path: &str,
@@ -7900,9 +8524,21 @@ impl AgentTreeManager {
                     Arc::clone(&node.reload_lock),
                 ));
             }
+            let handles = self
+                .shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             for (_, sid, _, _) in &matched {
                 if let Some(rt) = state.runtimes_by_session.get_mut(sid) {
                     rt.mark_stopping();
+                    if let Some(bridge) = handles
+                        .get(sid)
+                        .filter(|live| live.runtime_gen == rt.runtime_gen)
+                        .and_then(|live| live.session_ref.bridge())
+                    {
+                        bridge.tasks.close_admissions();
+                    }
                 }
             }
             matched
@@ -7939,6 +8575,16 @@ impl AgentTreeManager {
             {
                 let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                 state.enter_admission_barrier();
+                let handles = self
+                    .shared
+                    .live_handles
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                for live in handles.values() {
+                    if let Some(bridge) = live.session_ref.bridge() {
+                        bridge.tasks.close_admissions();
+                    }
+                }
             }
             self.shared.fence.wait().await;
             {
@@ -8549,7 +9195,7 @@ impl AgentTreeManager {
     ) -> Result<bool, SubagentError> {
         let mut excluded = excluded_session_ids.clone();
         let (_fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
-        try_evict_one_resident(&self.shared, &mut excluded, cancel, &barrier_cancel).await
+        try_evict_one_resident(&self.shared, &mut excluded, cancel, &barrier_cancel, true).await
     }
 
     #[allow(
@@ -9588,12 +10234,35 @@ impl InterruptedTurn {
     }
 }
 
+fn reject_live_commands(
+    shared: &SharedTree,
+    sid: &str,
+    generation: u64,
+) -> Result<(), SubagentError> {
+    let handles = shared
+        .live_handles
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let bridge = handles
+        .get(sid)
+        .filter(|live| live.runtime_gen == generation)
+        .and_then(|live| live.session_ref.bridge())
+        .ok_or_else(|| SubagentError::Runtime("session actor closed".into()))?;
+    if bridge.has_live_commands() {
+        return Err(SubagentError::InvalidArguments(
+            "Cannot interrupt an agent with active commands. Wait for its report.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Dispatch, remove accepted mail and publish cancellation activity at a single
 /// tree boundary. Later sends can immediately use the resident agent again.
 fn dispatch_agent_interrupt(
     shared: &Arc<SharedTree>,
     sid: &str,
     generation: Option<u64>,
+    target_turn: Option<&str>,
     taint_prepared: bool,
 ) -> Result<Option<(AgentInterruptResult, Option<InterruptedTurn>)>, SubagentError> {
     let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -9607,7 +10276,19 @@ fn dispatch_agent_interrupt(
         dropped_followups: 0,
     };
     let rt = state.runtimes_by_session.get(sid);
-    if rt.map(|rt| rt.runtime_gen) != generation || rt.is_some_and(|rt| rt.stopping) {
+    if rt.map(|rt| rt.runtime_gen) != generation
+        || rt.is_some_and(|rt| {
+            rt.stopping
+                || (rt.active_turn_id.is_some() && rt.active_turn_id.as_deref() != target_turn)
+        })
+    {
+        return Err(SubagentError::InvalidArguments(
+            "stale interrupt target".into(),
+        ));
+    }
+    if rt.and_then(|rt| rt.active_turn_id.as_deref()) != target_turn {
+        // The requested turn has settled. Preserve the idempotent no-op
+        // receipt without retiring work queued after the turn finished.
         return Ok(Some((result, None)));
     }
     let running = if let Some((rt, turn_id)) =
@@ -9625,10 +10306,21 @@ fn dispatch_agent_interrupt(
             .filter(|live| live.runtime_gen == rt.runtime_gen)
             .map(|live| live.session_ref.clone())
             .ok_or_else(|| SubagentError::Runtime("session actor closed".into()))?;
+        // Reject before retiring any mail. The actor owns the pause through
+        // deferral and cancellation, independent of the receipt's lifetime.
+        let bridge = session
+            .bridge()
+            .ok_or_else(|| SubagentError::Runtime("session actor closed".into()))?;
+        let command_pause = bridge.try_pause_commands().ok_or_else(|| {
+            SubagentError::InvalidArguments(
+                "Cannot interrupt an agent with active commands. Wait for its report.".into(),
+            )
+        })?;
         let (tx, ack) = oneshot::channel();
         session
             .command_sender()
             .send(SessionCommand::InterruptAgent {
+                command_pause,
                 turn_id: turn_id.clone(),
                 respond_to: tx,
             })
@@ -9641,6 +10333,9 @@ fn dispatch_agent_interrupt(
             ack,
         })
     } else {
+        if let Some(rt) = rt {
+            reject_live_commands(shared, sid, rt.runtime_gen)?;
+        }
         None
     };
     result.dropped_followups = retire_pending_followups(
@@ -9791,7 +10486,7 @@ async fn reserve_residency_slot_with_eviction(
                 return Ok(slot);
             }
         }
-        if !try_evict_one_resident(shared, &mut excluded, cancel, barrier_cancel).await? {
+        if !try_evict_one_resident(shared, &mut excluded, cancel, barrier_cancel, false).await? {
             return Err(SubagentError::CapacityExceeded);
         }
     }
@@ -9905,6 +10600,7 @@ async fn try_evict_one_resident(
     excluded: &mut HashSet<String>,
     cancel: &CancellationToken,
     barrier_cancel: &CancellationToken,
+    explicit_host_eviction: bool,
 ) -> Result<bool, SubagentError> {
     loop {
         if cancel.is_cancelled() {
@@ -9947,11 +10643,34 @@ async fn try_evict_one_resident(
                     // Runtime pinned by an active send/drain/route; skip without blocking.
                     continue;
                 };
+                // Automatic eviction must keep admission closed until the
+                // detached shutdown finishes, even if the spawn is cancelled.
+                let command_pause = if explicit_host_eviction {
+                    None
+                } else {
+                    let bridge = shared
+                        .live_handles
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&cand.session_id)
+                        .filter(|live| live.runtime_gen == rt.runtime_gen)
+                        .and_then(|live| live.session_ref.bridge());
+                    let Some(pause) = bridge.and_then(|bridge| bridge.try_pause_commands()) else {
+                        continue;
+                    };
+                    Some(pause)
+                };
                 let runtime_gen = rt.runtime_gen;
-                found = Some((cand.session_id, runtime_gen, reload_guard, write_guard));
+                found = Some((
+                    cand.session_id,
+                    runtime_gen,
+                    reload_guard,
+                    write_guard,
+                    command_pause,
+                ));
                 break;
             }
-            if let Some((ref victim_sid, runtime_gen, _, _)) = found {
+            if let Some((ref victim_sid, runtime_gen, _, _, _)) = found {
                 if let Some(rt) = state.runtimes_by_session.get_mut(victim_sid) {
                     rt.mark_stopping();
                 }
@@ -9966,13 +10685,15 @@ async fn try_evict_one_resident(
                         return Err(err);
                     }
                 };
-                found.map(|(sid, gen, rg, wg)| (sid, gen, rg, wg, fence_token))
+                found.map(|(sid, gen, rg, wg, pause)| (sid, gen, rg, wg, pause, fence_token))
             } else {
                 None
             }
         };
 
-        let Some((victim_sid, victim_gen, reload_guard, write_guard, fence_token)) = picked else {
+        let Some((victim_sid, victim_gen, reload_guard, write_guard, command_pause, fence_token)) =
+            picked
+        else {
             return Ok(false);
         };
 
@@ -10025,6 +10746,7 @@ async fn try_evict_one_resident(
             let _reload_guard = reload_guard;
             let _write_guard = write_guard;
 
+            let _command_pause = command_pause;
             let running = victim_handle.running_tasks();
             let shutdown_res = victim_handle.shutdown_with_report().await;
             let cleanup_ok = match shutdown_res {

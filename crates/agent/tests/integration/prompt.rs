@@ -584,6 +584,7 @@ fn deferred_coordination_is_discoverable_without_inventing_roles() {
     );
     assert!(prompt.contains("list_agents` (deferred)"));
     assert!(prompt.contains("interrupt_agent` (deferred)"));
+    assert!(prompt.contains(tools::InterruptAgentTool::DESCRIPTION));
     assert!(prompt.contains("path_prefix"));
     assert!(!prompt.contains("Available roles:"));
     assert!(!prompt.contains("`tool_search`"));
@@ -1045,6 +1046,14 @@ fn foreground_only_bash_prompt_and_schema_agree() {
     assert!(bg_bundle.system_prompt.contains("block_until_ms"));
     assert!(bg_bundle.system_prompt.contains("get_task_output"));
     assert!(bg_bundle.system_prompt.contains("kill_task"));
+    assert!(bg_bundle
+        .system_prompt
+        .contains("Wait for your tests to finish"));
+    assert!(bg_bundle.system_prompt.contains("Never submit early"));
+    assert!(bg_bundle
+        .system_prompt
+        .contains("hand them off individually"));
+    assert!(!bg_bundle.system_prompt.contains("retain_task_ids"));
 
     // Custom role with can_background_bash = true whose allowed_tools omits get_task_output and kill_task.
     let bash_only_bridge = Arc::new(ToolBridge::mvp());
@@ -1078,7 +1087,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
     assert!(!bash_only_bundle.system_prompt.contains("foreground only"));
     assert!(bash_only_bundle
         .system_prompt
-        .contains("set `block_until_ms` by default"));
+        .contains("waits up to 30 seconds by default"));
     assert!(bash_only_bundle.system_prompt.contains("`30000`"));
     assert!(bash_only_bundle
         .system_prompt
@@ -2387,7 +2396,35 @@ fn bg_contract_prompt_surface() {
     assert!(bash
         .description
         .contains("may wake an eligible idle session"));
-    assert!(bash.description.contains("detach=true"));
+    assert!(!bash.description.contains("detach"));
+    assert!(!bash.description.contains("Only interactive roots"));
+    assert!(bash
+        .description
+        .contains(r#"{"answer":"...","retain_task_ids":["b-42"]}"#));
+    assert!(bash
+        .description
+        .contains("every listed ID exactly once and no others"));
+    assert!(bash.description.contains("Retained tasks remain pending"));
+    assert!(!bash.description.contains("Service handoff is unavailable"));
+    let child = ToolBridge::mvp().with_background_policy(tools::BackgroundTaskPolicy {
+        can_background_bash: true,
+        auto_wake: false,
+        finish_policy: tools::FinishPolicy::ChildBlock,
+    });
+    let spec = child.snapshot().get("bash").unwrap().tool.definition();
+    assert!(spec.description.contains("Never submit early"));
+    assert!(spec.description.contains("hand them off individually"));
+    assert!(!spec.description.contains("retain_task_ids"));
+    assert!(!spec.description.contains("host authorization"));
+    let kill = child.snapshot().get("kill_task").unwrap().tool.definition();
+    assert!(kill.description.contains("current owner"));
+    assert!(kill.description.contains("close a healthy service"));
+    assert!(kill.description.contains("fresh request"));
+    assert!(!kill.description.contains("authorization"));
+    assert!(kill.description.contains("stop only a confirmed hang"));
+    assert_eq!(kill.parameters["properties"].as_object().unwrap().len(), 1);
+    assert!(kill.parameters["properties"].get("task_id").is_some());
+    assert!(bash.parameters["properties"].get("handoff").is_none());
     assert!(bash.description.contains("30000"));
     let fg = ToolBridge::mvp().with_can_background_bash(false);
     let spec = fg
@@ -2396,4 +2433,6 @@ fn bg_contract_prompt_surface() {
         .find(|s| s.name == "bash")
         .unwrap();
     assert!(!spec.description.contains("detach"));
+    assert!(!spec.description.contains("retain_task_ids"));
+    assert!(!spec.description.contains("block_until_ms"));
 }

@@ -833,7 +833,9 @@ pub struct SendAgentMessageArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InterruptAgentArgs {
-    #[schemars(description = "Another agent's relative or canonical path, excluding '/root'.")]
+    #[schemars(
+        description = "Your direct child's relative or canonical path, excluding yourself and '/root'."
+    )]
     pub target: String,
 }
 
@@ -921,6 +923,13 @@ impl SendAgentMessageTool {
 }
 
 impl InterruptAgentTool {
+    /// Shared by the tool declaration and the agent coordination prompt.
+    pub const DESCRIPTION: &str = "Only a direct parent may interrupt a child's turn. \
+         This call fails if the child has active commands. \
+         It cannot stop the child's tasks or transfer ownership. \
+         It drops pending `queue` and `steer` messages, keeps notes and state, \
+         and returns `previous_status` and `dropped_followups`.";
+
     pub fn new(control: Arc<dyn AgentControl>) -> Self {
         Self { control }
     }
@@ -935,9 +944,8 @@ impl ListAgentsTool {
 impl WaitAgentTool {
     /// Guidance shared by current and inherited tool declarations.
     pub const DESCRIPTION: &str =
-        "Wait for a message or direct child completion when asked or blocked. New user input can interrupt /root only.\n\
-         Prefer a longer wait over polling. A timeout does not mean the child finished. Check timed_out and keep waiting if requested. \
-         This does not wait for background Bash. Subagents should return finished work directly.";
+        "Wait for direct child activity. New input can interrupt /root only. Prefer a longer wait over polling. \
+         A timeout does not mean the child finished. This does not wait for background Bash. The owner diagnoses stalls and verifies its own commands.";
 
     pub fn new(control: Arc<dyn AgentControl>, wait_bounds: WaitBounds) -> Self {
         Self {
@@ -1212,7 +1220,7 @@ impl Tool for InterruptAgentTool {
     }
 
     fn description(&self) -> &'static str {
-        "Cancel another agent's current turn, if any, and drop its pending queue and steer messages. Notes are kept. The agent stays loaded and background tasks continue. Returns previous_status and dropped_followups."
+        Self::DESCRIPTION
     }
 
     fn should_defer(&self) -> bool {

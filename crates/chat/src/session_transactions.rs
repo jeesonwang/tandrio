@@ -301,7 +301,7 @@ fn fork_manifest_for_history(
     }
 }
 
-/// Old /fork builds copied mailbox and observation state but remapped the
+/// Old /fork builds copied mailbox state but remapped the
 /// history sender and recipient. Use the transaction's path-scoped identities,
 /// never the message text or the absence of a receipt, to recognize those rows.
 pub(crate) fn migrate_fork_notices(
@@ -327,10 +327,6 @@ pub(crate) fn migrate_fork_notices(
             .result_receipts
             .values()
             .any(|m| m.recipient_session_id != id)
-        && !book
-            .observations
-            .as_ref()
-            .is_some_and(|b| b.submissions.values().any(|s| s.anchor.session_id != id))
     {
         return Ok(false);
     }
@@ -387,15 +383,10 @@ pub(crate) fn migrate_fork_notices(
         .retain(|_, row| row.recipient_session_id != node.source_native);
     book.result_receipts
         .retain(|_, receipt| receipt.recipient_session_id != node.source_native);
-    changed |= before != (book.pending_results.len(), book.result_receipts.len());
-    if let Some(obs) = &mut book.observations {
-        let count = obs.submissions.len();
-        obs.submissions
-            .retain(|_, s| s.anchor.session_id != node.source_native);
-        changed |= count != obs.submissions.len();
-        if changed && obs.submissions.is_empty() {
-            book.observations = None;
-        }
+    if before != (book.pending_results.len(), book.result_receipts.len()) {
+        // A verified legacy copy carried the source's rewind state too.
+        book.task_branch = None;
+        changed = true;
     }
     Ok(changed)
 }
@@ -3802,7 +3793,7 @@ mod task21_bounded_read_tests {
                 )
                 .unwrap();
             } else {
-                // User appends now persist observation cuts. Exercise the
+                // User appends persist metadata. Exercise the
                 // legacy no-sidecar fork explicitly after the writer stops.
                 std::fs::remove_file(crate::usage::meta_path_for(&source)).unwrap();
             }

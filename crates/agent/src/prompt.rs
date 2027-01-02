@@ -95,6 +95,11 @@ fn default_prompt_tool_surface(profile: &PromptProfile) -> PromptToolSurface {
         background_policy: tools::BackgroundTaskPolicy {
             can_background_bash: true,
             auto_wake: profile.interaction_mode != InteractionMode::Headless,
+            finish_policy: if profile.interaction_mode == InteractionMode::Headless {
+                tools::FinishPolicy::HeadlessBlock
+            } else {
+                tools::FinishPolicy::InteractiveRoot
+            },
         },
         ..PromptToolSurface::default()
     }
@@ -184,7 +189,7 @@ fn render_tools_section(
         let mut guidance = format!("- {}", policy.guidance());
         if policy.can_background_bash {
             if deferred_bash {
-                guidance.push_str(" For long or unpredictable commands explicitly set block_until_ms to 30000 (30 seconds).");
+                guidance.push_str(" Bash waits 30000 ms (30 seconds) by default before moving a running command to the background.");
             }
             if deferred_bash
                 || deferred_tools.contains("get_task_output")
@@ -259,16 +264,16 @@ fn render_tools_section(
                 "- Use `bash` only when a real shell is required. Never use shell output (`echo`, `printf`) to talk to the user; reply directly."
                     .to_string(),
             );
-            let mut long_jobs = "- For long or unpredictable `bash` commands, set `block_until_ms` by default. Use `30000` to wait up to 30 seconds before continuing in the background or `0` to start in the background immediately.".to_string();
+            let mut long_jobs = "- `bash` waits up to 30 seconds by default before backgrounding a running command (`block_until_ms` defaults to `30000`, `0` starts in background).".to_string();
             if active_tools.contains("get_task_output") {
                 long_jobs.push_str(" Use `get_task_output` to inspect output.");
             }
             if active_tools.contains("kill_task") {
-                long_jobs.push_str(" Use `kill_task` to stop a task.");
+                long_jobs.push_str(" Only the owner can use `kill_task`. Silence or a query deadline alone cannot prove a hang.");
             }
             bullets.push(long_jobs);
             bullets.push(
-                "- File tools run immediately without waiting for background jobs; check completion before reading files a background job is still writing."
+                "- File tools run immediately. Wait for background writers to finish before reading their files."
                     .to_string(),
             );
         } else {
@@ -670,7 +675,7 @@ fn render_multiagent_section(
         ("spawn_agent", "start an independent task and keep its returned path."),
         ("send_agent_message", "use `queue` for follow-ups, `steer` to redirect or `note` for information. Target `/root` accepts only `note`."),
         ("wait_agent", "wait for messages or direct children. Check results before concluding."),
-        ("interrupt_agent", "cancel a non-root agent's current turn, if any, and drop pending `queue` and `steer` messages. Keep notes, agent state and background tasks. Returns `previous_status` and `dropped_followups`."),
+        ("interrupt_agent", tools::InterruptAgentTool::DESCRIPTION),
         ("list_agents", "check status or inspect a truncated result with `path_prefix` set to the sender path. Verify the turn ID and truncation flag."),
     ] {
         let label = if active_tools.contains(name) {
@@ -705,9 +710,9 @@ fn render_multiagent_section(
     let shell_isolation = if active_tools.contains("wait_agent")
         || deferred_tools.contains("wait_agent")
     {
-        "- Per-session shell isolation: shell state and background tasks are local to each agent. `wait_agent` does not wait for background shell tasks. It waits only for agent activity. To check or stop a service, send a follow-up to `owner_agent_path`."
+        "- Per-session shell isolation: `wait_agent` does not wait for shell tasks. Await the child's report. Qualified child task IDs are read-only. After host handoff, the new owner monitors, stops and verifies by bare ID. Neither handoff nor service readiness proves tests passed."
     } else {
-        "- Per-session shell isolation: shell state and background tasks are local to each agent."
+        "- Per-session shell isolation: shell state and bare task IDs are local to each agent."
     };
 
     sections.push(format!(
@@ -770,6 +775,13 @@ pub fn render_system_prompt_with_capabilities_and_agents_and_git_with_ranges(
         tools::BackgroundTaskPolicy {
             can_background_bash: caps.can_background_bash,
             auto_wake: caps.auto_wake,
+            finish_policy: if caps.self_path != "/root" {
+                tools::FinishPolicy::ChildBlock
+            } else if profile.interaction_mode == InteractionMode::Headless {
+                tools::FinishPolicy::HeadlessBlock
+            } else {
+                tools::FinishPolicy::InteractiveRoot
+            },
         },
         is_git_repo,
         agents,

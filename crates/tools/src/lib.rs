@@ -28,6 +28,7 @@ mod shell_state;
 mod subagents;
 pub mod task_logs;
 mod tasks;
+pub use tasks::ownership::{OwnerKey, TaskDirectory, TransferError, TransferReservation};
 mod terminal_presentation;
 mod tool;
 pub use terminal_presentation::{
@@ -64,15 +65,17 @@ pub use backends::{
     CommandOutput, CommandSpec, CommandStartAdmission, DirectoryEntry, DirectoryEntryKind,
     FileBackend, FileIntent, HeartbeatReport, HelperCommandBackend, HelperExit, HelperJobId,
     HelperJobStatus, HelperOutput, HelperSnapshot, HelperStreamSnapshot, IdleCommandHandle,
-    JobParams, NativeCommandBackend, NativeFileBackend, OutputCursor, OutputParams, OutputView,
-    OutputWire, PathIdentity, PrepareParams, PreparedShellJob, ReadonlyEnvPolicy,
-    SandboxRequirement, SandboxWire, SnapshotWire, StateWire, StreamSnapshotWire, TextRevision,
-    TextSnapshot, WriteGuarantee, WritePrecondition, WriteReceipt, HEARTBEAT_INTERVAL,
-    HELPER_ROOT_ENV, HELPER_SERVER_NAME, HELPER_SNAPSHOT_BUDGET, JOB_ARG_PREFIX, LEASE_TIMEOUT,
-    TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT, TOOL_PREPARE, TOOL_RELEASE, TOOL_START, TOOL_STATE,
-    TOOL_STATUS,
+    JobParams, NativeCommandBackend, NativeFileBackend, OutputCursor, OutputMonitoring,
+    OutputParams, OutputView, OutputWire, PathIdentity, PrepareParams, PreparedShellJob,
+    ReadonlyEnvPolicy, SandboxRequirement, SandboxWire, SnapshotWire, StateWire,
+    StreamSnapshotWire, TextRevision, TextSnapshot, WriteGuarantee, WritePrecondition,
+    WriteReceipt, HEARTBEAT_INTERVAL, HELPER_ROOT_ENV, HELPER_SERVER_NAME, HELPER_SNAPSHOT_BUDGET,
+    JOB_ARG_PREFIX, LEASE_TIMEOUT, TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT, TOOL_PREPARE,
+    TOOL_RELEASE, TOOL_START, TOOL_STATE, TOOL_STATUS,
 };
-pub use bridge::{BackgroundTaskPolicy, BashRegistry, FileReadInitialization, ToolBridge};
+pub use bridge::{
+    BackgroundTaskPolicy, BashRegistry, FileReadInitialization, FinishPolicy, ToolBridge,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use changes::inject_write_fault;
 pub use changes::{
@@ -201,17 +204,17 @@ pub use task_logs::{
     DEFAULT_WRITER_QUEUE_CAPACITY, MAX_LOG_PAGE_BYTES,
 };
 pub use tasks::{
-    BackgroundTask, CapacityError, DeliveryProof, DeliveryProofKind, KillOutcome, LogAvailability,
-    ObservationBatch, ObservationProof, RunningTaskSnapshot, ShutdownCleanupReport, StopOrigin,
-    SubmissionAnchor, TaskCompleteEvent, TaskEventSink, TaskLifecycleEvent, TaskOrigin, TaskPhase,
-    TaskRecordSnapshot, TaskRegistration, TaskRegistry, TaskReservation, TaskSnapshot,
-    TaskStartEvent, TaskStatus, TerminationReason, WaitBatch, WaitItem, WaitReason,
-    DEFAULT_PIPE_DRAIN, MAX_ACTIVE_TASKS, MAX_COMPLETED_TASKS, MAX_UNDELIVERED_TASKS,
-    SHUTDOWN_BUDGET, SIGTERM_GRACE, STOP_POST_KILL_DRAIN,
+    BackgroundTask, CapacityError, CommandPause, DeliverySource, KillOutcome, LogAvailability,
+    RunningTaskSnapshot, ShutdownCleanupReport, StallEvidence, StallView, StopOrigin,
+    TaskCompleteEvent, TaskEventSink, TaskLifecycleEvent, TaskOrigin, TaskOriginRef, TaskPhase,
+    TaskProgress, TaskRecordSnapshot, TaskRegistration, TaskRegistry, TaskReservation,
+    TaskSnapshot, TaskStartEvent, TaskStatus, TaskSupervisor, TerminalDelivery, TerminationReason,
+    WaitBatch, WaitItem, WaitReason, DEFAULT_PIPE_DRAIN, MAX_ACTIVE_TASKS, MAX_COMPLETED_TASKS,
+    MAX_UNDELIVERED_TASKS, SHUTDOWN_BUDGET, SIGTERM_GRACE, STOP_POST_KILL_DRAIN,
 };
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, ClassifierProjection, ImageStore,
-    MutationIntent, ShellDispatchCheck, SnapshotObserver, TaskObservation, TaskOperation,
-    TaskVisibleProof, Tool, ToolContext, ToolControl, ToolOutputDelta, ToolOutputObserver,
-    ToolRunResult, RELIABLE_OUTPUT_BLOCK_BYTES,
+    MutationIntent, ShellDispatchCheck, SnapshotObserver, StallDiagnostic, TaskObservation,
+    TaskOperation, TaskVisibleProof, Tool, ToolContext, ToolControl, ToolOutputDelta,
+    ToolOutputObserver, ToolRunResult, RELIABLE_OUTPUT_BLOCK_BYTES,
 };

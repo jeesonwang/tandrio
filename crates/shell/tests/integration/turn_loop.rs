@@ -1242,7 +1242,7 @@ async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
     )
     .await;
     // Keep the refill between the 85% trigger and the hard window.
-    std::fs::write(cwd.join("README"), "x".repeat(4_200)).unwrap();
+    std::fs::write(cwd.join("README"), "x".repeat(6_000)).unwrap();
     seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let mut ev = handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&handle, "refill-auto", "go").await;
@@ -1257,6 +1257,18 @@ async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
         compaction_completed_count(&events),
         2,
         "tool refill past 85% must Auto-compact again under window: {events:?}"
+    );
+    let refill = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::CompactionCompleted { before_tokens, .. } => Some(*before_tokens),
+            _ => None,
+        })
+        .nth(1)
+        .unwrap();
+    assert!(
+        ((COMPACT_TEST_WINDOW * 85).div_ceil(100)..COMPACT_TEST_WINDOW).contains(&refill),
+        "refill must trigger auto compaction without overflowing: {refill}"
     );
     let items = chat.items().await.unwrap();
     assert!(items.iter().any(|item| matches!(
@@ -6231,24 +6243,59 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
 
 #[tokio::test]
 async fn background_bash_deltas_keep_name_bash_after_task_id() {
-    let (h, _, _) = spawn_session_with(
+    let sampled = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, cwd) = spawn_session_with(
         vec![
             completed_with_calls(
                 "",
                 vec![tool_call(
                     "c1",
                     "bash",
-                    r#"{"command":"printf 'first-chunk\n'; sleep 0.5; printf 'later-chunk\n'","block_until_ms":0}"#,
+                    r#"{"command":"printf 'first-chunk\n'; until test -f release-output; do sleep 0.05; done; printf 'later-chunk\n'","block_until_ms":0}"#,
                 )],
             ),
+            ScriptedResponse::Gated {
+                started: sampled.clone(),
+                release: release.clone(),
+                events: vec![completed_event("before delivery")],
+            },
             completed_text("done"),
         ],
         Arc::new(AtomicPermission::allow_all()),
     )
     .await;
     let mut ev = h.subscribe().unwrap();
-    let outcome = prompt_and_wait(&h, "p1", "run").await;
-    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    let turn = send_prompt(&h, "p1", "run", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(5), sampled.notified())
+        .await
+        .expect("background launch result must reach the next sample");
+    let tasks = h.tasks().unwrap();
+    let id = tasks.running_snapshots().pop().unwrap().id;
+    std::fs::write(cwd.join("release-output"), b"").unwrap();
+    tasks.wait(&id, 5000).await.unwrap();
+    assert_eq!(
+        tasks.record_snapshot(&id).unwrap().termination,
+        Some(tools::TerminationReason::Exited(0))
+    );
+    release.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), turn)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    assert!(tasks.record_snapshot(&id).unwrap().delivery.is_some());
+    assert!(probe.captured_requests()[2]
+        .items
+        .iter()
+        .any(|item| matches!(
+            item, ConversationItem::BackgroundTaskNotice(n)
+                if n.entries.iter().any(|e| e.task_id == id && e.exit_code == Some(0))
+        )));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut saw_later = false;
     while tokio::time::Instant::now() < deadline {
@@ -6265,7 +6312,7 @@ async fn background_bash_deltas_keep_name_bash_after_task_id() {
         }
     }
     assert!(saw_later, "later chunk should stream as name=bash");
-    h.send(SessionCommand::Shutdown);
+    h.close().await;
 }
 
 #[tokio::test]
@@ -6298,7 +6345,9 @@ async fn structured_display_on_bash_tool_started() {
 
 #[tokio::test]
 async fn structured_display_on_background_bash_tool_finished() {
-    let (h, _, _) = spawn_session_with(
+    let offered = Arc::new(Notify::new());
+    let (reply, events) = oneshot::channel();
+    let (h, probe, _) = spawn_session_with(
         vec![
             completed_with_calls(
                 "",
@@ -6308,14 +6357,42 @@ async fn structured_display_on_background_bash_tool_finished() {
                     r#"{"command":"sleep 30","block_until_ms":0}"#,
                 )],
             ),
-            completed_text("done"),
+            ScriptedResponse::DeferredEvents {
+                started: offered.clone(),
+                events,
+            },
         ],
         Arc::new(AtomicPermission::allow_all()),
     )
     .await;
     let mut ev = h.subscribe().unwrap();
-    let outcome = prompt_and_wait(&h, "p1", "run").await;
-    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    let turn = send_prompt(&h, "p1", "run", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(5), offered.notified())
+        .await
+        .expect("root must receive the running task offer");
+    let tasks = h.tasks().unwrap();
+    let running_id = tasks.running_snapshots().pop().unwrap().id;
+    assert!(probe.captured_requests()[1]
+        .items
+        .iter()
+        .any(|item| matches!(
+            item, ConversationItem::SystemReminder(r)
+                if r.content.contains("retain_task_ids") && r.content.contains(&running_id)
+        )));
+    let answer = serde_json::json!({"answer":"done","retain_task_ids":[running_id]});
+    reply
+        .send(vec![completed_event(&answer.to_string())])
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), turn)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    assert!(tasks.is_retained(&running_id));
     let events = recv_until_ended(&mut ev).await;
     // The live session still holds the writer lease. Read the JSONL; do not open another writer.
     let items = jsonl_conversation_items(&h.session_path());
@@ -6339,7 +6416,8 @@ async fn structured_display_on_background_bash_tool_finished() {
             ..
         } if display.task_id.as_deref() == Some(id)
     )));
-    h.send(SessionCommand::Shutdown);
+    assert_eq!(id, running_id);
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7389,8 +7467,6 @@ async fn late_steer_after_final_lease_queues_in_fifo_order() {
     let release_a = Arc::new(Notify::new());
     let started_b = Arc::new(Notify::new());
     let release_b = Arc::new(Notify::new());
-    let after_empty = Arc::new(Notify::new());
-    let resume = Arc::new(Notify::new());
     let (h, probe, _) = spawn_session(vec![
         ScriptedResponse::Gated {
             started: started_a.clone(),
@@ -7419,18 +7495,21 @@ async fn late_steer_after_final_lease_queues_in_fifo_order() {
     })
     .await;
 
-    h.set_inject_test_pause(Some(InjectTestPause {
-        after_lease: None,
-        after_persist: None,
-        after_empty_lease: Some(after_empty.clone()),
-        after_usage: None,
-        after_config_commit: None,
-        resume: resume.clone(),
-    }));
-    release_a.notify_one();
-    timeout(Duration::from_secs(2), after_empty.notified())
+    // A final answer now closes admission atomically. Exercise the explicit
+    // final empty lease while A is gated, before B can leave the queue.
+    let (respond_to, lease) = oneshot::channel();
+    h.send(SessionCommand::LeasePendingSteers {
+        target: a_key.clone(),
+        close_if_empty: true,
+        respond_to,
+    });
+    let lease = timeout(Duration::from_secs(2), lease)
         .await
-        .expect("Completed empty lease should pause");
+        .unwrap()
+        .unwrap()
+        .expect("A must grant the final lease");
+    assert!(lease.items.is_empty());
+    assert!(lease_pending(&h, a_key.clone()).await.is_none());
 
     let s_rx = send_prompt(
         &h,
@@ -7450,8 +7529,7 @@ async fn late_steer_after_final_lease_queues_in_fifo_order() {
     })
     .await;
 
-    h.set_inject_test_pause(None);
-    resume.notify_one();
+    release_a.notify_one();
     let a_outcome = timeout(Duration::from_secs(5), a_rx)
         .await
         .expect("A oneshot timed out")
@@ -7851,7 +7929,7 @@ async fn finish_waits_for_active_lease_resolution() {
             expected_target: a_key.clone(),
         },
     );
-    let b_rx = send_prompt(&h, "B", "next", FollowUpRoute::Queue);
+    let mut b_rx = send_prompt(&h, "B", "next", FollowUpRoute::Queue);
     wait_queue_snapshot(&mut ev, |_, queued| {
         queued.len() == 2 && queued[0].prompt_id == "S" && queued[1].prompt_id == "B"
     })
@@ -7859,15 +7937,36 @@ async fn finish_waits_for_active_lease_resolution() {
     let lease = lease_pending(&h, a_key.clone())
         .await
         .expect("S should lease");
-    wait_queue_snapshot(&mut ev, |_, queued| queued[0].leased).await;
-
-    release_a.notify_one();
     wait_queue_snapshot(&mut ev, |running, queued| {
-        running.is_none()
+        running.as_ref() == Some(&a_key)
             && queued.iter().any(|row| row.prompt_id == "S" && row.leased)
             && queued.iter().any(|row| row.prompt_id == "B")
     })
     .await;
+
+    release_a.notify_one();
+    // The actor defers the finish check itself while S is leased. The
+    // persisted answer precedes that check, but admission is still open.
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if h.items()
+                .await
+                .unwrap()
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Assistant(a) if a.content == "from-a"))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("A should persist its answer while S is leased");
+    assert_eq!(h.running_turn().as_ref(), Some(&a_key));
+    assert!(matches!(
+        b_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
     assert!(matches!(
         a_rx.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
@@ -7883,6 +7982,13 @@ async fn finish_waits_for_active_lease_resolution() {
         vec!["S".into()],
         SteerResolveReason::Completed,
     );
+    wait_queue_full(&mut ev, |prompt, running, queued| {
+        prompt.as_deref() == Some("A")
+            && running.is_none()
+            && queued.len() == 1
+            && queued[0].prompt_id == "B"
+    })
+    .await;
     let s_outcome = timeout(Duration::from_secs(5), s_rx)
         .await
         .expect("S oneshot timed out")
@@ -10376,31 +10482,22 @@ async fn model_busy_defers_wake_and_real_user_prompt_preempts_with_batch_injecti
     let gate = Arc::new(tokio::sync::Notify::new());
     let release_gate = Arc::new(tokio::sync::Notify::new());
 
-    let (h, _probe, _cwd) = spawn_session(vec![
+    let (h, probe, _cwd) = spawn_session(vec![
         ScriptedResponse::Gated {
             started: gate.clone(),
             release: release_gate.clone(),
             events: vec![completed_event("Turn 1 gated")],
         },
-        ScriptedResponse::Events(vec![completed_event("Turn 2 preemption")]),
+        completed_text("Turn 1 verified"),
+        completed_text("Turn 2 preemption"),
     ])
     .await;
 
-    let mut _ev = h.subscribe().unwrap();
-
-    // Start prompt 1 which pauses on gate
-    let (tx1, rx1) = oneshot::channel();
-    h.send(SessionCommand::Prompt {
-        prompt_id: "p1".into(),
-        text: "first prompt".into(),
-        route: FollowUpRoute::Queue,
-        respond_to: tx1,
-        image_spans: Vec::new(),
-        accepted_to: None,
-        client_submission: None,
-    });
-
-    gate.notified().await;
+    let mut ev = h.subscribe().unwrap();
+    let rx1 = send_prompt(&h, "p1", "first prompt", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(5), gate.notified())
+        .await
+        .expect("first sample must start");
 
     // While model is busy with prompt 1, complete 2 tasks
     let tasks = h.tasks().unwrap();
@@ -10414,58 +10511,91 @@ async fn model_busy_defers_wake_and_real_user_prompt_preempts_with_batch_injecti
         Arc::new(Mutex::new("out 2".to_string())),
         tools::TaskStatus::Running,
     );
-    tasks.commit_terminal(
-        &id1,
-        tools::TerminationReason::Exited(0),
-        false,
-        false,
-        None,
-    );
-    tasks.commit_terminal(
-        &id2,
-        tools::TerminationReason::Exited(0),
-        false,
-        false,
-        None,
-    );
+    for id in [&id1, &id2] {
+        tasks
+            .commit_terminal(id, tools::TerminationReason::Exited(0), false, false, None)
+            .unwrap();
+    }
 
-    // Enqueue real user prompt 2
-    let (tx2, rx2) = oneshot::channel();
-    h.send(SessionCommand::Prompt {
-        prompt_id: "p2".into(),
-        text: "second prompt".into(),
-        route: FollowUpRoute::Queue,
-        respond_to: tx2,
-        image_spans: Vec::new(),
-        accepted_to: None,
-        client_submission: None,
-    });
+    let rx2 = send_prompt(&h, "p2", "second prompt", FollowUpRoute::Queue);
+    wait_queue_snapshot(&mut ev, |running, queued| {
+        running.as_ref().is_some_and(|key| key.prompt_id == "p1")
+            && queued.len() == 1
+            && queued[0].prompt_id == "p2"
+            && !queued[0].inject
+    })
+    .await;
 
-    // Release gate for prompt 1
+    // Both exits invalidate the first draft. Deliver one batch and retry
+    // in p1 before serving the queued user, without a synthetic turn.
     release_gate.notify_one();
-    let outcome1 = rx1.await.unwrap();
+    let (first, second) = timeout(Duration::from_secs(8), async { tokio::join!(rx1, rx2) })
+        .await
+        .expect("original and queued prompts must both settle");
     assert_eq!(
-        outcome1,
+        first.unwrap(),
         TurnOutcome::Completed {
-            final_text: "Turn 1 gated".into()
+            final_text: "Turn 1 verified".into()
         }
     );
 
-    // Prompt 2 should finish
-    let outcome2 = rx2.await.unwrap();
     assert_eq!(
-        outcome2,
+        second.unwrap(),
         TurnOutcome::Completed {
             final_text: "Turn 2 preemption".into()
         }
     );
 
-    // In chat history: Notice must be present BEFORE/AT user prompt 2 sampling
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(find_user(&requests[1].items, "second prompt").is_none());
+    assert!(find_user(&requests[2].items, "second prompt").is_some());
+    while let Ok(event) = ev.try_recv() {
+        assert!(!matches!(event, SessionEvent::BackgroundWakeStarted { .. }));
+    }
+
     let items = h.items().await.unwrap();
-    let notice_idx = items
+    let mut notices = items
         .iter()
-        .position(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            ConversationItem::BackgroundTaskNotice(notice) => Some((index, notice)),
+            _ => None,
+        });
+    let (notice_idx, notice) = notices
+        .next()
         .expect("BackgroundTaskNotice must be persisted");
+    assert!(
+        notices.next().is_none(),
+        "a batch must be delivered only once"
+    );
+    assert_eq!(notice.entries.len(), 2);
+    assert!(requests[1]
+        .items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::BackgroundTaskNotice(row) if row == notice)));
+    let owner = tasks.owner_session_id().expect("session owns both tasks");
+    let first_prompt = find_user(&items, "first prompt")
+        .unwrap()
+        .prompt_index
+        .unwrap();
+    for id in [&id1, &id2] {
+        assert!(notice
+            .entries
+            .iter()
+            .any(|entry| entry.task_id == *id && entry.exit_code == Some(0)));
+        let receipt = tasks.record_snapshot(id).unwrap().delivery.unwrap();
+        assert_eq!(receipt.owner_session_id.as_ref(), Some(&owner));
+        assert_eq!(receipt.task_id, *id);
+        assert_eq!(receipt.prompt_index, Some(first_prompt));
+        assert_eq!(
+            receipt.kind,
+            tools::DeliverySource::Notice {
+                delivery_id: notice.delivery_id.clone(),
+                notice_seq: notice.notice_seq,
+            }
+        );
+    }
     let user2_idx = items
         .iter()
         .position(|i| match i {
@@ -10483,36 +10613,19 @@ async fn model_busy_defers_wake_and_real_user_prompt_preempts_with_batch_injecti
 
 #[tokio::test]
 async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder_pending() {
-    let gate = Arc::new(tokio::sync::Notify::new());
-    let release_gate = Arc::new(tokio::sync::Notify::new());
-
-    let (h, _probe, _cwd) = spawn_session(vec![
-        ScriptedResponse::Gated {
-            started: gate.clone(),
-            release: release_gate.clone(),
-            events: vec![completed_event("Turn 1 gated")],
-        },
-        ScriptedResponse::Events(vec![completed_event("Wake 1")]),
-        ScriptedResponse::Events(vec![completed_event("Wake 2")]),
-    ])
-    .await;
-
+    let (h, probe, _cwd) =
+        spawn_session(vec![completed_text("Turn 1 gated"), completed_text("Wake")]).await;
     let mut ev = h.subscribe().unwrap();
+    assert_eq!(
+        prompt_and_wait(&h, "p1", "hello").await,
+        TurnOutcome::Completed {
+            final_text: "Turn 1 gated".into()
+        }
+    );
+    recv_until_ended(&mut ev).await;
 
-    // Start initial prompt which pauses on gate
-    let (tx1, rx1) = oneshot::channel();
-    h.send(SessionCommand::Prompt {
-        prompt_id: "p1".into(),
-        text: "hello".into(),
-        route: FollowUpRoute::Queue,
-        respond_to: tx1,
-        image_spans: Vec::new(),
-        accepted_to: None,
-        client_submission: None,
-    });
-
-    gate.notified().await;
-
+    // Complete all 18 while idle, without yielding on this current-thread
+    // runtime. Exits during p1 would instead invalidate its final answer.
     let tasks = h.tasks().unwrap();
     let mut task_ids = Vec::new();
     for i in 0..18 {
@@ -10521,84 +10634,32 @@ async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder
             Arc::new(Mutex::new(format!("out {i}"))),
             tools::TaskStatus::Running,
         );
-        tasks.commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None);
+        tasks
+            .commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None)
+            .unwrap();
         task_ids.push(id);
     }
 
-    // Release gate for prompt 1
-    release_gate.notify_one();
-    let outcome1 = rx1.await.unwrap();
-    assert_eq!(
-        outcome1,
-        TurnOutcome::Completed {
-            final_text: "Turn 1 gated".into()
-        }
-    );
-    recv_until_ended(&mut ev).await;
-
-    // First synthetic wake should fire with 16 tasks
-    let wake_1 = timeout(Duration::from_secs(5), async {
-        loop {
-            match ev.recv().await {
-                Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) => {
-                    break (turn_id, task_ids);
-                }
-                Some(_) => {}
-                None => panic!("events closed before wake 1 started"),
-            }
-        }
-    })
-    .await
-    .expect("wake 1 did not start");
-
-    assert_eq!(wake_1.1.len(), 16);
-
-    // Wait for wake 1 to end
-    timeout(Duration::from_secs(5), async {
-        loop {
-            match ev.recv().await {
-                Some(SessionEvent::TurnEnded { prompt_id, .. }) if prompt_id == wake_1.0 => {
-                    break;
-                }
-                Some(_) => {}
-                None => panic!("events closed before wake 1 ended"),
-            }
-        }
-    })
-    .await
-    .expect("wake 1 did not end");
-
-    // Second synthetic wake should fire with remaining 2 tasks
-    let wake_2 = timeout(Duration::from_secs(5), async {
-        loop {
-            match ev.recv().await {
-                Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) => {
-                    break (turn_id, task_ids);
-                }
-                Some(_) => {}
-                None => panic!("events closed before wake 2 started"),
-            }
-        }
-    })
-    .await
-    .expect("wake 2 did not start");
-
-    assert_eq!(wake_2.1.len(), 2);
-
-    // Wait for wake 2 to end
-    timeout(Duration::from_secs(5), async {
-        loop {
-            match ev.recv().await {
-                Some(SessionEvent::TurnEnded { prompt_id, .. }) if prompt_id == wake_2.0 => {
-                    break;
-                }
-                Some(_) => {}
-                None => panic!("events closed before wake 2 ended"),
-            }
-        }
-    })
-    .await
-    .expect("wake 2 did not end");
+    // The idle scheduler drains successive notice batches into one wake.
+    let events = recv_until_ended(&mut ev).await;
+    let mut wakes = events.iter().filter_map(|event| match event {
+        SessionEvent::BackgroundWakeStarted { turn_id, task_ids } => Some((turn_id, task_ids)),
+        _ => None,
+    });
+    let (wake, delivered) = wakes.next().expect("missing terminal wake");
+    assert!(wakes.next().is_none());
+    assert!(matches!(
+        events.last(),
+        Some(SessionEvent::TurnEnded {
+            prompt_id,
+            outcome: TurnOutcome::Completed { final_text },
+            ..
+        }) if prompt_id == wake && final_text == "Wake"
+    ));
+    let mut delivered = delivered.clone();
+    delivered.sort();
+    task_ids.sort();
+    assert_eq!(delivered, task_ids);
 
     let items = h.items().await.unwrap();
     let notices: Vec<_> = items
@@ -10613,6 +10674,33 @@ async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder
     assert_eq!(notices[0].remaining_pending, 2);
     assert_eq!(notices[1].entries.len(), 2);
     assert_eq!(notices[1].remaining_pending, 0);
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 2);
+    let mut included = Vec::new();
+    for notice in notices {
+        assert!(requests[1].items.iter().any(|item| matches!(
+            item, ConversationItem::BackgroundTaskNotice(row) if row == notice
+        )));
+        for entry in &notice.entries {
+            included.push(entry.task_id.clone());
+            let receipt = tasks
+                .record_snapshot(&entry.task_id)
+                .unwrap()
+                .delivery
+                .unwrap();
+            assert_eq!(receipt.task_id, entry.task_id);
+            assert_eq!(
+                receipt.kind,
+                tools::DeliverySource::Notice {
+                    delivery_id: notice.delivery_id.clone(),
+                    notice_seq: notice.notice_seq,
+                }
+            );
+        }
+    }
+    included.sort();
+    assert_eq!(included, task_ids);
+    h.close().await;
 }
 
 #[tokio::test]
@@ -12952,7 +13040,9 @@ async fn bg_contract_end_paths_hard_limits() {
             sampler,
             chat,
             Arc::new(AtomicPermission::allow_all()),
-            test_wiring().with_background_task_auto_wake(false),
+            test_wiring()
+                .with_interaction_mode(agent::InteractionMode::Headless)
+                .with_background_task_auto_wake(false),
             Some(if reason == Stationarity { 20 } else { steps }),
         );
         let tasks = h.tasks().unwrap();
@@ -12991,12 +13081,15 @@ async fn bg_contract_end_paths_steer_precedes_first_reminder() {
         .await
         .unwrap();
     let (sampler, probe) = scripted_handle(scripts);
-    let h = AgentHost::new_session_with_handles(
+    let h = AgentHost::new_session_with_handles_and_max_turns(
         dir.path().into(),
         sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
-        test_wiring().with_background_task_auto_wake(false),
+        test_wiring()
+            .with_interaction_mode(agent::InteractionMode::Headless)
+            .with_background_task_auto_wake(false),
+        Some(5),
     );
     let tasks = h.tasks().unwrap();
     tasks.register_reserved(
@@ -13038,10 +13131,10 @@ async fn bg_contract_end_paths_steer_precedes_first_reminder() {
     let requests = probe.captured_requests();
     assert_eq!(requests.len(), 5);
     assert!(!requests[1].items.iter().any(
-        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3"))
+        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1."))
     ));
     assert!(requests[2].items.iter().any(
-        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3"))
+        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1."))
     ));
 }
 

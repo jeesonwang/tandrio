@@ -146,6 +146,14 @@ impl TuiView {
 
     pub(super) fn finish_queue_edit(&mut self, then: QueueEditThen) -> Option<InputEvent> {
         let draft = self.input_draft();
+        if shell::slash_commands::parse_interactive_subagent_close(&draft.text).is_some() {
+            self.toast(
+                "Close a completed subagent from the root composer with Enter",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
         // Queue edits save the literal draft, including any trailing backslash.
         if super::super::input_box::invalid_mention_ranges(&draft.text, &draft.image_spans) {
             self.invalid_range_notice();
@@ -215,6 +223,24 @@ impl TuiView {
         self.sync_active_draft_version();
         let submission = submission?;
         if submission.text.trim().is_empty() && submission.image_spans.is_empty() {
+            return None;
+        }
+        if let Some(close) =
+            shell::slash_commands::parse_interactive_subagent_close(&submission.text)
+        {
+            let message = match close {
+                Ok(session_id)
+                    if submission.image_spans.is_empty() && !self.root_session_id.is_empty() =>
+                {
+                    return Some(InputEvent::CloseCompletedSubagent {
+                        root_session_id: self.root_session_id.clone(),
+                        session_id: session_id.to_owned(),
+                    });
+                }
+                Ok(_) => "Use the active root composer without attachments",
+                Err(usage) => usage,
+            };
+            self.toast(message, Duration::from_secs(3), ToastKind::Danger);
             return None;
         }
         if is_new_command(&submission.text) {

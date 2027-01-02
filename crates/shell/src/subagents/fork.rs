@@ -809,11 +809,11 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
     let policy = config.background_policy();
     let mut summary = format!(
         "{base}. Host background policy v1. Parent task IDs cannot be reused here. \
-         Inherited instructions and tool results describe the parent. {}",
+         Inherited instructions and tool results describe the parent. This child policy overrides inherited background and service instructions. {}",
         policy.guidance()
     );
     if policy.can_background_bash {
-        summary.push_str(" For long commands set block_until_ms to 30000. Wait with get_task_output (timeout 0 checks a snapshot, 300000 waits up to 300 seconds). Stop with kill_task.");
+        summary.push_str(" Use get_task_output for a bounded wait (timeout 0 for a snapshot). On suspected_stall inspect output, logs or source. Silence or a query deadline alone is insufficient. To stop a confirmed hang or close a service you own, call kill_task with only task_id and verify the final status and cleanup.");
         if config.fork_surface.as_ref().is_some_and(|surface| {
             ["bash", "get_task_output", "kill_task"]
                 .iter()
@@ -822,7 +822,7 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
             summary.push_str(" For deferred tools use tool_search then tool_call.");
         }
     }
-    summary.push_str(" The parent cannot query or stop these tasks directly. wait_agent waits only for agent activity. Send a follow-up to owner_agent_path to manage a service.");
+    summary.push_str(" Until handoff your direct parent has read-only access by qualified ID. Only the interactive root confirms retention from the host list.");
     Some(summary)
 }
 
@@ -901,7 +901,17 @@ pub(crate) fn verified_boundary(
                 return Ok((raw.clone(), projected));
             }
         }
-        return Ok((raw.clone(), raw.clone()));
+        // Compaction can remove the original followup. Keep the authenticated
+        // task preview intact and project only the host restrictions, never
+        // restore a saved host's capability from the archived reminder.
+        let marker = "\n         - Execution restrictions: ";
+        let template = render("", contract.as_deref());
+        let (_, suffix) = template.rsplit_once(marker).ok_or_else(invalid)?;
+        let (prefix, _) = raw
+            .rsplit_once("\n\nNote: Inherited tool calls")
+            .ok_or_else(invalid)?;
+        let prefix = prefix.rsplit_once(marker).map_or(prefix, |(head, _)| head);
+        return Ok((raw.clone(), format!("{prefix}{marker}{suffix}")));
     }
     let (index, msg) = first.ok_or_else(invalid)?;
     if index != row + 1

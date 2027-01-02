@@ -206,22 +206,56 @@ impl crate::BackgroundTaskReport {
             &self.unresolved,
         ]
         .into_iter()
-        .fold(text(&self.owner_agent_path, copying), |bytes, group| {
-            let slots = if copying {
-                group.len()
-            } else {
-                group.capacity()
-            };
-            group.iter().fold(
-                bytes.saturating_add(
-                    slots.saturating_mul(size_of::<crate::BackgroundTaskReportEntry>()),
-                ),
-                |total, entry| {
+        .fold(
+            {
+                let count = if copying {
+                    self.handoffs.len()
+                } else {
+                    self.handoffs.capacity()
+                };
+                let strings = if copying {
+                    self.retained_task_ids.len()
+                } else {
+                    self.retained_task_ids.capacity()
+                };
+                let retained = self
+                    .retained_task_ids
+                    .iter()
+                    .fold(strings.saturating_mul(size_of::<String>()), |bytes, id| {
+                        bytes.saturating_add(text(id, copying))
+                    });
+                let base = text(&self.owner_agent_path, copying)
+                    .saturating_add(retained)
+                    .saturating_add(optional(&self.handoff_error, copying))
+                    .saturating_add(count.saturating_mul(size_of::<crate::TransferReceipt>()));
+                self.handoffs.iter().fold(base, |total, r| {
                     total
-                        .saturating_add(text(&entry.task_id, copying))
-                        .saturating_add(optional(&entry.command_summary, copying))
-                },
-            )
-        })
+                        .saturating_add(text(&r.commit_id, copying))
+                        .saturating_add(text(&r.previous_session_id, copying))
+                        .saturating_add(text(&r.owner_session_id, copying))
+                        .saturating_add(text(&r.task.task_id, copying))
+                        .saturating_add(optional(&r.task.origin_session_id, copying))
+                        .saturating_add(optional(&r.task.origin_agent_path, copying))
+                        .saturating_add(optional(&r.task.command_summary, copying))
+                })
+            },
+            |bytes, group| {
+                let slots = if copying {
+                    group.len()
+                } else {
+                    group.capacity()
+                };
+                group.iter().fold(
+                    bytes.saturating_add(
+                        slots.saturating_mul(size_of::<crate::BackgroundTaskReportEntry>()),
+                    ),
+                    |total, entry| {
+                        total
+                            .saturating_add(text(&entry.task_id, copying))
+                            .saturating_add(optional(&entry.command_summary, copying))
+                    },
+                )
+            },
+        )
     }
 }

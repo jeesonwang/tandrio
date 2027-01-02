@@ -26,6 +26,10 @@ pub(crate) fn append_terminal_line(
     // issuing a delivery proof for a timed-out/cancelled observation.
     let interrupted = match observation.reason {
         crate::WaitReason::Deadline => Some("deadline"),
+        crate::WaitReason::DeadlineWithOutput => Some("deadline_with_output"),
+        crate::WaitReason::SuspectedStall => Some("suspected_stall"),
+        crate::WaitReason::ProgressUnknown => Some("progress_unknown"),
+        crate::WaitReason::PeerStalled => Some("peer_stalled"),
         crate::WaitReason::Cancelled => Some("cancelled"),
         _ => None,
     };

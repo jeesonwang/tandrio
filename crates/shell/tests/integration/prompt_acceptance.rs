@@ -956,6 +956,7 @@ async fn check_prompt_requests() {
         assert!(root_extract
             .system
             .contains("may wake an eligible idle session"));
+        assert!(root_extract.system.contains("retain_task_ids"));
         assert!(none_extract
             .system
             .contains("Completion will not wake this session"));
@@ -1061,10 +1062,13 @@ async fn check_prompt_requests() {
             "tool_search",
             "tool_call",
             "get_task_output",
-            "detach=true",
+            "This root cannot hand off its own tasks",
+            "including transferred ones",
         ] {
             assert!(extract.system.contains(hint), "{hint}");
         }
+        assert!(!extract.system.contains("retain_task_ids"));
+        assert!(!extract.system.contains("host authorization"));
         captured_cases.push(SurfaceCase {
             name: "root_headless_catalog",
             extract,

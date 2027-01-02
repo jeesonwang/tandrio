@@ -3395,11 +3395,11 @@ fn task_snapshot_line(task: &TaskRecordSnapshot) -> String {
         ""
     };
     format!(
-        "- `{}` {status_str}{annotation} (`{}`) detached={} observed={}",
+        "- `{}` {status_str}{annotation} (`{}`) detached={} delivered={}",
         task.id,
         super::tasks::task_summary(&task.command),
         task.detached,
-        task.observed.is_some(),
+        task.delivery.is_some(),
     )
 }
 
@@ -3407,7 +3407,7 @@ fn task_compaction_priority(task: &TaskRecordSnapshot) -> u8 {
     match task.phase {
         tools::TaskPhase::Starting | tools::TaskPhase::Running | tools::TaskPhase::Draining => 0,
         tools::TaskPhase::Terminal => {
-            if task.observed.is_none() {
+            if task.delivery.is_none() {
                 1
             } else {
                 2
@@ -5027,6 +5027,7 @@ mod tests {
     #[test]
     fn runtime_reminder_lists_tasks_and_files() {
         let tasks = vec![TaskRecordSnapshot {
+            provenance: None,
             origin: tools::TaskOrigin::Background,
             detached: false,
             id: "b-1".into(),
@@ -5045,7 +5046,7 @@ mod tests {
             log_availability: tools::LogAvailability::Available,
             output_bytes: 0,
             tail_preview: String::new(),
-            observed: None,
+            delivery: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }];
@@ -5053,12 +5054,12 @@ mod tests {
             format_runtime_compaction_reminder(&tasks, &["src/main.rs".into()]).expect("reminder");
         assert!(reminder.starts_with(RUNTIME_COMPACTION_PREFIX));
         assert!(reminder.contains("`b-1` running (`sleep 8`)"));
-        assert!(reminder.contains("detached=false observed=false"));
+        assert!(reminder.contains("detached=false delivered=false"));
         let mut long = tasks[0].clone();
         long.detached = true;
         long.command = "界".repeat(200);
         let summary = task_snapshot_line(&long);
-        assert!(summary.contains("detached=true observed=false"));
+        assert!(summary.contains("detached=true delivered=false"));
         assert!(summary.contains("…") && !summary.contains(&"界".repeat(43)));
         assert!(reminder.contains("- src/main.rs"));
         assert!(format_runtime_compaction_reminder(&[], &[]).is_none());
@@ -5073,6 +5074,7 @@ mod tests {
         let mut tasks = Vec::new();
         for i in 1..=25 {
             tasks.push(TaskRecordSnapshot {
+                provenance: None,
                 origin: tools::TaskOrigin::Background,
                 detached: false,
                 id: format!("b-delivered-{i}"),
@@ -5091,7 +5093,7 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 10,
                 tail_preview: String::new(),
-                observed: None,
+                delivery: None,
                 needs_model_delivery: false,
                 origin_branch_active: true,
             });
@@ -5099,6 +5101,7 @@ mod tests {
         // 2 running tasks
         for i in 1..=2 {
             tasks.push(TaskRecordSnapshot {
+                provenance: None,
                 origin: tools::TaskOrigin::Background,
                 detached: false,
                 id: format!("b-running-{i}"),
@@ -5117,7 +5120,7 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 0,
                 tail_preview: String::new(),
-                observed: None,
+                delivery: None,
                 needs_model_delivery: true,
                 origin_branch_active: true,
             });
@@ -5125,6 +5128,7 @@ mod tests {
         // 2 undelivered tasks
         for i in 1..=2 {
             tasks.push(TaskRecordSnapshot {
+                provenance: None,
                 origin: tools::TaskOrigin::Background,
                 detached: false,
                 id: format!("b-undelivered-{i}"),
@@ -5143,13 +5147,14 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 10,
                 tail_preview: String::new(),
-                observed: None,
+                delivery: None,
                 needs_model_delivery: true,
                 origin_branch_active: true,
             });
         }
         // 1 pruned branch task
         tasks.push(TaskRecordSnapshot {
+            provenance: None,
             origin: tools::TaskOrigin::Background,
             detached: false,
             id: "b-discarded-1".into(),
@@ -5168,7 +5173,7 @@ mod tests {
             log_availability: LogAvailability::Available,
             output_bytes: 10,
             tail_preview: String::new(),
-            observed: None,
+            delivery: None,
             needs_model_delivery: true,
             origin_branch_active: false,
         });
@@ -7798,8 +7803,10 @@ mod tests {
             executor_session_id: String::new(),
             change_turn: TurnCtx::idle_change_turn(),
             background_task_auto_wake: true,
+            finish_policy: tools::FinishPolicy::InteractiveRoot,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
+            turn_key: None,
             current_turn_id: TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,

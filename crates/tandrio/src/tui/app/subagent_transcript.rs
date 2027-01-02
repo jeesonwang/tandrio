@@ -627,6 +627,22 @@ impl TuiView {
         // Child commands can outlive the turn and its transcript view.
         if correlation.root_session_id == self.root_session_id {
             match event {
+                SessionEvent::TurnEnded {
+                    report: Some(report),
+                    ..
+                } => {
+                    for receipt in &report.handoffs {
+                        if receipt.previous_session_id == correlation.session_id
+                            && correlation.parent_session_id.as_ref()
+                                == Some(&receipt.owner_session_id)
+                        {
+                            self.dirty |= self.child_tasks.remove(&(
+                                correlation.session_id.clone(),
+                                receipt.task.task_id.clone(),
+                            ));
+                        }
+                    }
+                }
                 SessionEvent::TaskStarted {
                     session_id,
                     task_id,

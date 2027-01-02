@@ -269,7 +269,6 @@ async fn terminal_cancel_and_background_ownership() {
                     command: "printf hello-from-term".into(),
                     timeout: None,
                     description: None,
-                    detach: false,
                     block_until_ms: Some(0),
                 },
             )
@@ -321,6 +320,9 @@ async fn terminal_cancel_and_background_ownership() {
 
     script.reset_counts();
     script.exited.lock().expect("exited").clear();
+    // The client terminal backend is shared, but the child has its own registry.
+    let tasks = Arc::new(TaskRegistry::new());
+    tasks.set_owner_session_id("subagent");
     let kill_tool = BashTool::new(
         Arc::new(BashRegistry::new()),
         Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
@@ -337,7 +339,6 @@ async fn terminal_cancel_and_background_ownership() {
                     command: "sleep 30".into(),
                     timeout: None,
                     description: None,
-                    detach: false,
                     block_until_ms: Some(0),
                 },
             )
@@ -349,10 +350,15 @@ async fn terminal_cancel_and_background_ownership() {
     let kill_id = task_id_from(&kill_started.prompt_text);
     let kill_tasks = Arc::clone(&tasks);
     let kill_id_run = kill_id.clone();
+    let mut stop_ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
+        .with_execution(execution("subagent"));
+    stop_ctx.sampling_request_id = Some("close-service".into());
+    tasks.bind_stop_request("close-service", &stop_ctx.stall_view);
+    tasks.bind_stop_call("close-service", &kill_id);
     let kill_task = tokio::spawn(async move {
         KillTaskTool { tasks: kill_tasks }
             .run(
-                &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
+                &stop_ctx,
                 KillTaskArgs {
                     task_id: kill_id_run,
                 },
@@ -379,6 +385,137 @@ async fn terminal_cancel_and_background_ownership() {
     let _ = report;
     terminal.release_all().await;
     assert!(script.release_count.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn bg_contract_client_terminal_probes_before_alert_and_stop() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal":true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let script = Script::new();
+    let caps = TerminalCaps::new(true)
+        .with_timeout(Duration::from_secs(5))
+        .with_peer(gateway.peer(), "progress")
+        .remote();
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        caps,
+        gateway.lifecycle().registry(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let tasks = Arc::new(TaskRegistry::new());
+    tasks.set_owner_session_id("progress");
+    let tool = BashTool::new(
+        Arc::new(BashRegistry::new()),
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        tasks.clone(),
+    )
+    .with_backend(terminal.clone());
+    let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
+        .with_execution(execution("progress"));
+    let launch = tokio::spawn(async move {
+        tool.run(
+            &ctx,
+            BashArgs {
+                command: "test".into(),
+                timeout: None,
+                description: None,
+                block_until_ms: Some(0),
+            },
+        )
+        .await
+    });
+    drive_until_fast(&mut rig, &script, || launch.is_finished()).await;
+    let id = task_id_from(&launch.await.unwrap().prompt_text);
+    let ids = std::slice::from_ref(&id);
+    let cancel = CancellationToken::new();
+    tokio::time::pause();
+    // Equal-sized updates still count as progress. A snapshot is never appended
+    // as a second copy of the eventual terminal output.
+    for n in 1..=5 {
+        let text = format!("step {n}");
+        *script.output_text.lock().unwrap() = text.clone();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        drive_until_fast(&mut rig, &script, || {
+            tasks.snapshot(&id).unwrap().output.contains(&text)
+        })
+        .await;
+        let poll = tasks.wait_all_with_reason(ids, 0, &cancel).await;
+        let progress = poll.items[0].progress.unwrap();
+        assert_eq!(progress.stall_count, 0);
+        assert_eq!(progress.progress_version, n);
+    }
+    script.output_error.store(true, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(121)).await;
+    drive_until_fast(&mut rig, &script, || {
+        tasks.snapshot(&id).unwrap().output.is_empty()
+    })
+    .await;
+    let unknown = tasks.wait_all_with_reason(ids, 100, &cancel).await;
+    assert_eq!(unknown.items[0].reason, tools::WaitReason::ProgressUnknown);
+    script.output_error.store(false, Ordering::SeqCst);
+    *script.output_text.lock().unwrap() = "stable".into();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    drive_until_fast(&mut rig, &script, || {
+        tasks.snapshot(&id).unwrap().output.contains("stable")
+    })
+    .await;
+    let waiter = {
+        let tasks = tasks.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            tasks
+                .wait_all_with_reason(&[id], 300_000, &CancellationToken::new())
+                .await
+        })
+    };
+    tokio::time::advance(Duration::from_secs(121)).await;
+    drive_until_fast(&mut rig, &script, || waiter.is_finished()).await;
+    let stalled = waiter.await.unwrap();
+    assert_eq!(stalled.items[0].reason, tools::WaitReason::SuspectedStall);
+    let evidence = tasks.stall(&id).unwrap().0;
+    assert!(tasks.confirm_stall(&evidence));
+    *script.output_text.lock().unwrap() = "working again".into();
+    let kill = {
+        let tool = KillTaskTool {
+            tasks: tasks.clone(),
+        };
+        let mut ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
+            .with_execution(execution("progress"));
+        ctx.sampling_request_id = Some("A".into());
+        ctx.stall_view = Arc::new([(id.clone(), evidence)].into());
+        tasks.bind_stop_request("A", &ctx.stall_view);
+        let args = serde_json::from_value(serde_json::json!({"task_id":id})).unwrap();
+        tokio::spawn(async move { tool.run(&ctx, args).await })
+    };
+    drive_until_fast(&mut rig, &script, || kill.is_finished()).await;
+    let rejected = kill.await.unwrap();
+    assert!(
+        !rejected.ok
+            && rejected
+                .prompt_text
+                .contains("任务在告警后已恢复进展，未发送停止信号")
+    );
+    assert_eq!(script.kill_count.load(Ordering::SeqCst), 0);
+    assert!(tasks
+        .snapshot(&id)
+        .unwrap()
+        .output
+        .contains("working again"));
+    tokio::time::resume();
+    for terminal_id in terminal.live_terminal_ids() {
+        script.exited.lock().unwrap().insert(terminal_id);
+    }
+    drive_until_fast(&mut rig, &script, || {
+        !tasks.snapshot(&id).unwrap().status.is_running()
+    })
+    .await;
+    assert_eq!(tasks.snapshot(&id).unwrap().output, "working again\n");
+    assert_eq!(
+        tasks.record_snapshot(&id).unwrap().termination,
+        Some(tools::TerminationReason::Exited(0))
+    );
+    terminal.release_all().await;
 }
 
 #[tokio::test]
@@ -906,7 +1043,6 @@ async fn terminal_rpc_wait_error_is_redacted_from_bash_result() {
                 command: "true".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2899,7 +3035,6 @@ async fn stale_bash_state_during_terminal_prepare_prevents_start_and_cleans_job(
                 command: "printf never".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )

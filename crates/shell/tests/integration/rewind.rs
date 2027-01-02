@@ -481,6 +481,8 @@ async fn bash_checkpoint_has_no_file_taint() {
 
 #[tokio::test]
 async fn background_bash_checkpoint_has_no_file_taint() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (reply, events) = tokio::sync::oneshot::channel();
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
@@ -490,10 +492,28 @@ async fn background_bash_checkpoint_has_no_file_taint() {
                 r#"{"command":"sleep 30","block_until_ms":0}"#,
             )],
         ),
-        completed_text("bg"),
+        ScriptedResponse::DeferredEvents {
+            started: started.clone(),
+            events,
+        },
     ])
     .await;
-    let outcome = prompt_and_wait(&spawned.handle, "p1", "bg").await;
+    let retain = async {
+        started.notified().await;
+        let tasks = spawned.handle.running_tasks();
+        let [task] = tasks.as_slice() else {
+            panic!("{tasks:?}")
+        };
+        let body = serde_json::json!({"answer": "bg", "retain_task_ids": [task.id]});
+        reply
+            .send(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(body.to_string(), vec![]),
+            }])
+            .unwrap();
+    };
+    let (outcome, ()) = tokio::join!(prompt_and_wait(&spawned.handle, "p1", "bg"), retain);
+
     assert_eq!(
         outcome,
         TurnOutcome::Completed {
@@ -749,76 +769,59 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
     let tasks = spawned.handle.tasks().expect("tasks registry");
     let coordinator = spawned.handle.tasks_coordinator();
 
-    let res_a = tasks.reserve_capacity().expect("reserve a");
-    let id_a = tasks.register_reserved(
-        res_a,
-        "echo a".into(),
-        1,
-        Arc::new(std::sync::Mutex::new(String::new())),
-        Some("call-a".into()),
-    );
+    let owner = tasks.owner_session_id().expect("session owns the registry");
+    // Replay the registered starts at their original prompt indices. Idle
+    // lifecycle events alone do not carry historical turn or wake context.
+    let launch = |name: &str, prompt: u64, in_wake: bool| {
+        let id = tasks.register_reserved_full(
+            tasks.reserve_capacity().unwrap(),
+            format!("echo {name}"),
+            0,
+            Default::default(),
+            None,
+            Some(format!("call-{name}")),
+            None,
+            tools::TaskRegistration::background(false),
+        );
+        let task = tasks.record_snapshot(&id).unwrap();
+        assert_eq!(task.owner_session_id.as_ref(), Some(&owner));
+        coordinator.lock().unwrap().on_task_started(
+            tools::TaskStartEvent {
+                origin: task.origin,
+                detached: task.detached,
+                id: task.id,
+                command: task.command,
+                description: task.description,
+                cwd: task.cwd,
+                started_at_ms: task.started_at_ms,
+                tool_call_id: task.tool_call_id,
+                owner_session_id: task.owner_session_id,
+            },
+            Some(prompt),
+            in_wake,
+        );
+        id
+    };
+    let id_a = launch("a", 1, false);
+    let id_b = launch("b", 2, false);
+    let id_wake = launch("wake", 1, true);
 
-    let res_b = tasks.reserve_capacity().expect("reserve b");
-    let id_b = tasks.register_reserved(
-        res_b,
-        "echo b".into(),
-        1,
-        Arc::new(std::sync::Mutex::new(String::new())),
-        Some("call-b".into()),
-    );
-
-    let res_wake = tasks.reserve_capacity().expect("reserve wake");
-    let id_wake = tasks.register_reserved(
-        res_wake,
-        "echo wake".into(),
-        1,
-        Arc::new(std::sync::Mutex::new(String::new())),
-        Some("call-wake-cut".into()),
-    );
-
-    // Turn 1 starts Task A, completed and delivered on Turn 2
+    // Turn 1 started A. Its legacy terminal result belongs to turn 2.
     {
         let mut coord = coordinator.lock().unwrap();
-        coord.on_task_started(
-            tools::TaskStartEvent {
-                origin: tools::TaskOrigin::Background,
-                detached: false,
-                id: id_a.clone(),
-                command: "echo a".into(),
-                description: None,
-                cwd: None,
-                started_at_ms: 100,
-                tool_call_id: Some("call-a".into()),
-                owner_session_id: None,
-            },
-            Some(1),
-            false,
-        );
+        coord.set_auto_wake_suppressed(true);
+        let snapshot = tasks
+            .commit_terminal(
+                &id_a,
+                tools::TerminationReason::Exited(0),
+                false,
+                false,
+                None,
+            )
+            .unwrap();
         coord.on_task_completed(tools::TaskCompleteEvent {
             id: id_a.clone(),
-            snapshot: tools::TaskRecordSnapshot {
-                origin: tools::TaskOrigin::Background,
-                detached: false,
-                id: id_a.clone(),
-                command: "echo a".into(),
-                description: None,
-                cwd: None,
-                owner_session_id: None,
-                owner_agent_path: None,
-                tool_call_id: Some("call-a".into()),
-                started_at_ms: 100,
-                finished_at_ms: Some(150),
-                phase: tools::TaskPhase::Terminal,
-                termination: Some(tools::TerminationReason::Exited(0)),
-                cleanup_unconfirmed: false,
-                output_drain_incomplete: false,
-                log_availability: tools::LogAvailability::Available,
-                output_bytes: 2,
-                tail_preview: "a\n".into(),
-                observed: None,
-                needs_model_delivery: true,
-                origin_branch_active: true,
-            },
+            snapshot,
         });
         coord.on_terminal_tool_result_persisted(
             std::slice::from_ref(&id_a),
@@ -826,39 +829,12 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
             Some(2),
             &tasks,
         );
-
-        // Turn 2 starts Task B (pruned branch)
-        coord.on_task_started(
-            tools::TaskStartEvent {
-                origin: tools::TaskOrigin::Background,
-                detached: false,
-                id: id_b.clone(),
-                command: "echo b".into(),
-                description: None,
-                cwd: None,
-                started_at_ms: 200,
-                tool_call_id: Some("call-b".into()),
-                owner_session_id: None,
-            },
-            Some(2),
-            false,
-        );
-
-        // Task started inside synthetic wake whose origin bash call is pruned
-        coord.on_task_started(
-            tools::TaskStartEvent {
-                origin: tools::TaskOrigin::Background,
-                detached: false,
-                id: id_wake.clone(),
-                command: "echo wake".into(),
-                description: None,
-                cwd: None,
-                started_at_ms: 220,
-                tool_call_id: Some("call-wake-cut".into()),
-                owner_session_id: None,
-            },
-            Some(1),
-            true, // started_in_synthetic_wake!
+        let receipt = tasks.record_snapshot(&id_a).unwrap().delivery.unwrap();
+        assert_eq!(receipt.owner_session_id.as_ref(), Some(&owner));
+        assert_eq!(receipt.prompt_index, Some(2));
+        assert_eq!(
+            coord.get_task(&id_a).unwrap().delivery,
+            shell::DeliveryState::Delivered { receipt }
         );
 
         // Uncertain task with started_turn_prompt_index: None
@@ -872,12 +848,11 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
                 cwd: None,
                 started_at_ms: 250,
                 tool_call_id: None,
-                owner_session_id: None,
+                owner_session_id: Some(owner.clone()),
             },
             None,
             false,
         );
-        coord.set_auto_wake_suppressed(true);
     }
 
     let report = rewind_and_wait(&spawned.handle, Some(2)).await;
@@ -926,10 +901,10 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
             "expected task a origin_branch_active == true"
         );
         assert_eq!(task_a.delivery, shell::DeliveryState::Pending);
-        assert!(
-            tasks.record_snapshot(&id_a).unwrap().origin_branch_active,
-            "registry kept task origin_branch_active must be true"
-        );
+        let kept = tasks.record_snapshot(&id_a).unwrap();
+        assert!(kept.origin_branch_active);
+        assert_eq!(kept.termination, Some(tools::TerminationReason::Exited(0)));
+        assert!(kept.delivery.is_none() && kept.needs_model_delivery);
     }
 
     // Verify format_runtime_compaction_reminder shows [discarded branch] for pruned tasks
@@ -944,21 +919,16 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
 
     // Compacted history case: live indices differ from rewind_history()[..cut] while proof matching survives accurately
     {
-        let res_compact = tasks.reserve_capacity().expect("reserve compact task");
-        let id_compact = tasks.register_reserved(
-            res_compact,
-            "echo compact".into(),
-            1,
-            Arc::new(std::sync::Mutex::new(String::new())),
-            None,
-        );
-        tasks.commit_terminal(
-            &id_compact,
-            tools::TerminationReason::Exited(0),
-            false,
-            false,
-            None,
-        );
+        let id_compact = launch("compact", 1, false);
+        let snapshot = tasks
+            .commit_terminal(
+                &id_compact,
+                tools::TerminationReason::Exited(0),
+                false,
+                false,
+                None,
+            )
+            .unwrap();
         let mut display = serde_json::to_value(tools::ToolDisplayData::Task(tools::TaskDisplay {
             tasks: vec![tools::TaskItem {
                 id: id_compact.clone(),
@@ -994,24 +964,9 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
             }),
         ];
         let mut coord = coordinator.lock().unwrap();
-        coord.on_task_started(
-            tools::TaskStartEvent {
-                origin: tools::TaskOrigin::Background,
-                detached: false,
-                id: id_compact.clone(),
-                command: "echo compact".into(),
-                description: None,
-                cwd: None,
-                started_at_ms: 100,
-                tool_call_id: None,
-                owner_session_id: None,
-            },
-            Some(1),
-            false,
-        );
         coord.on_task_completed(tools::TaskCompleteEvent {
             id: id_compact.clone(),
-            snapshot: tasks.record_snapshot(&id_compact).unwrap(),
+            snapshot,
         });
         coord.on_terminal_tool_result_persisted(
             std::slice::from_ref(&id_compact),
@@ -1055,58 +1010,63 @@ async fn rewind_succeeds_even_when_reset_pushes_undelivered_to_or_above_256_bloc
 
     let tasks = spawned.handle.tasks().expect("tasks registry");
     let coordinator = spawned.handle.tasks_coordinator();
-
+    // A real owner and matching terminal event are required for delivery.
+    let id = tasks.register_reserved_full(
+        tasks.reserve_capacity().unwrap(),
+        "echo a".into(),
+        0,
+        Default::default(),
+        None,
+        Some("call-a".into()),
+        None,
+        tools::TaskRegistration::background(false),
+    );
     {
         let mut coord = coordinator.lock().unwrap();
+        let task = tasks.record_snapshot(&id).unwrap();
+        assert_eq!(
+            task.owner_session_id.as_deref(),
+            Some(spawned.handle.session_id().as_str())
+        );
         coord.on_task_started(
             tools::TaskStartEvent {
-                origin: tools::TaskOrigin::Background,
-                detached: false,
-                id: "b-task-a".into(),
-                command: "echo a".into(),
-                description: None,
-                cwd: None,
-                started_at_ms: 100,
-                tool_call_id: Some("call-a".into()),
-                owner_session_id: None,
+                origin: task.origin,
+                detached: task.detached,
+                id: task.id,
+                command: task.command,
+                description: task.description,
+                cwd: task.cwd,
+                started_at_ms: task.started_at_ms,
+                tool_call_id: task.tool_call_id,
+                owner_session_id: task.owner_session_id,
             },
             Some(1),
             false,
         );
+        let snapshot = tasks
+            .commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None)
+            .unwrap();
         coord.on_task_completed(tools::TaskCompleteEvent {
-            id: "b-task-a".into(),
-            snapshot: tools::TaskRecordSnapshot {
-                origin: tools::TaskOrigin::Background,
-                detached: false,
-                id: "b-task-a".into(),
-                command: "echo a".into(),
-                description: None,
-                cwd: None,
-                owner_session_id: None,
-                owner_agent_path: None,
-                tool_call_id: Some("call-a".into()),
-                started_at_ms: 100,
-                finished_at_ms: Some(150),
-                phase: tools::TaskPhase::Terminal,
-                termination: Some(tools::TerminationReason::Exited(0)),
-                cleanup_unconfirmed: false,
-                output_drain_incomplete: false,
-                log_availability: tools::LogAvailability::Available,
-                output_bytes: 2,
-                tail_preview: "a\n".into(),
-                observed: None,
-                needs_model_delivery: true,
-                origin_branch_active: true,
-            },
+            id: id.clone(),
+            snapshot,
         });
         coord.on_terminal_tool_result_persisted(
-            &["b-task-a".into()],
+            std::slice::from_ref(&id),
             "proof-call-turn-2",
             Some(2),
             &tasks,
         );
+        assert_eq!(
+            tasks
+                .record_snapshot(&id)
+                .unwrap()
+                .delivery
+                .unwrap()
+                .prompt_index,
+            Some(2)
+        );
+        assert_eq!(coord.pending_count(), 0);
     }
-    assert_eq!(coordinator.lock().unwrap().pending_count(), 0);
 
     // Fill undelivered count up to 256
     while tasks.undelivered_count() < tools::MAX_UNDELIVERED_TASKS {
@@ -1119,7 +1079,7 @@ async fn rewind_succeeds_even_when_reset_pushes_undelivered_to_or_above_256_bloc
 
     // Task A re-delivered on surviving branch!
     let items = spawned.chat.items().await.unwrap();
-    assert!(items.iter().any(|item| matches!(item, ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|e| e.task_id == "b-task-a"))));
+    assert!(items.iter().any(|item| matches!(item, ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|e| e.task_id == id))));
 
     // New admissions blocked because undelivered >= 256
     assert!(tasks.reserve_capacity().is_err());

@@ -1658,6 +1658,189 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bg_p1_guidance_fork_and_restricted_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = parent_config(dir.path(), test_route("model", 256000));
+        let summary = build_fork_restrictions_summary(&config).unwrap();
+        assert!(summary.contains("Never submit early"));
+        assert!(summary.contains("hand them off individually"));
+        assert!(summary.contains("until each transfer commits"));
+        assert!(summary.contains("In an isolated workspace"));
+        assert!(summary.contains("Only the interactive root confirms retention"));
+        assert!(!summary.contains("retain_task_ids"));
+        assert!(!summary.contains("host authorization"));
+        assert!(summary.contains("overrides inherited background and service instructions"));
+        assert!(summary.contains("read-only access by qualified ID"));
+        assert!(summary.contains("only task_id"));
+        assert!(summary.contains("check terminal status and exit code"));
+        assert!(!summary.contains("Only interactive roots"));
+        config.reload_spec.can_background_bash = false;
+        let restricted = build_fork_restrictions_summary(&config).unwrap();
+        assert!(restricted.contains("foreground only"));
+        assert!(!restricted.contains("hand them off individually"));
+        assert!(!restricted.contains("get_task_output"));
+        assert!(!restricted.contains("kill_task"));
+    }
+
+    #[tokio::test]
+    async fn bg_p1_frozen_policy_after_compaction_uses_live_host() {
+        use super::super::fork::{stable_prefix_len, verified_boundary};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = parent_config(dir.path(), test_route("model", 256000));
+        let mut surface: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        let snapshot = tools::ToolBridge::mvp().snapshot();
+        surface.tool_specs = snapshot.definitions();
+        surface.capture_origins(&snapshot, None);
+        let previous = "Only interactive roots should start long-lived services. Subagents must run work with a definite end.";
+        surface.effective_system_prompt = previous.into();
+        let original = agent::render_fork_boundary_message_with_restrictions(
+            "/root/child",
+            "child",
+            &config.role.name,
+            "keep service",
+            Some(previous),
+        );
+        let mut history = vec![
+            ConversationItem::system(previous),
+            ConversationItem::user("context"),
+        ];
+        surface
+            .origins
+            .as_mut()
+            .unwrap()
+            .bind("child", stable_prefix_len(&history), &original);
+        history.push(ConversationItem::system_reminder(original.clone()));
+        config.fork_surface = Some(surface);
+        for enabled in [true, false] {
+            config.can_background_bash = enabled;
+            let (raw, projected) =
+                verified_boundary(&config, "/root/child", "child", &history).unwrap();
+            assert_eq!(raw, original);
+            assert!(projected.contains("keep service"));
+            assert!(projected.contains("overrides inherited background and service instructions"));
+            assert!(!projected.contains(previous));
+            assert_eq!(projected.contains("Never submit early"), enabled);
+            assert_eq!(projected.contains("foreground only"), !enabled);
+            assert!(!projected.contains("Service handoff is unavailable"));
+            assert!(!projected.contains("retain_task_ids"));
+            assert_eq!(
+                config
+                    .fork_surface
+                    .as_ref()
+                    .unwrap()
+                    .effective_system_prompt,
+                previous
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_p0_tool_contract_full_fork() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        struct Counter(AtomicUsize, tools::BackendShell);
+        #[async_trait::async_trait]
+        impl tools::CommandBackend for Counter {
+            fn shell_capability(&self) -> tools::BackendShell {
+                self.1.clone()
+            }
+
+            async fn spawn(
+                &self,
+                _: tools::CommandSpec,
+                _: tokio_util::sync::CancellationToken,
+            ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(tools::BackendError::io("unexpected spawn"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = parent_config(dir.path(), test_route("model", 256000));
+        let mut surface: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        let old: Vec<protocol::ToolSpec> =
+            serde_json::from_str(include_str!("../../../tools/src/tasks-4620d303.json")).unwrap();
+        for spec in &mut surface.tool_specs {
+            if let Some(previous) = old.iter().find(|s| s.name == spec.name) {
+                *spec = previous.clone();
+            }
+        }
+        config.fork_surface = Some(surface.clone());
+        let build = |backend: Arc<Counter>| {
+            super::super::fork::build_child_tool_bridge_and_prompt_with(
+                &config,
+                FileOpLock::new(),
+                "/root/a",
+                &RoleCatalog::builtin(),
+                None,
+                false,
+                Some(super::super::fork::ChildBridgeOverrides {
+                    commands: Some(backend),
+                    files: None,
+                    native_shell_files: None,
+                    remote_workspace: false,
+                    agents_text: None,
+                    agents_ranges: None,
+                    agent_paths: None,
+                    interaction: None,
+                }),
+            )
+        };
+        // This saved declaration is for native Bash. An unspecified shell
+        // must not inherit its background capability.
+        let unknown = Arc::new(Counter(AtomicUsize::new(0), tools::BackendShell::Unknown));
+        assert!(!build(unknown.clone()).1.can_background_bash());
+        assert_eq!(unknown.0.load(Ordering::SeqCst), 0);
+        let backend = Arc::new(Counter(
+            AtomicUsize::new(0),
+            tools::BackendShell::Bash {
+                program: "/bin/bash".into(),
+            },
+        ));
+        let (_, bridge) = build(backend.clone());
+        assert!(bridge.can_background_bash());
+        for value in [true, false] {
+            let ctx = tools::ToolContext::new(
+                dir.path().into(),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            assert!(
+                !bridge
+                    .call(
+                        ctx,
+                        "bash",
+                        serde_json::json!({"command":"true","block_until_ms":0,"detach":value}),
+                        "fork"
+                    )
+                    .await
+                    .ok
+            );
+        }
+        assert_eq!(backend.0.load(Ordering::SeqCst), 0);
+        let mut effective = surface.clone();
+        effective.migrate(&bridge.snapshot(), true);
+        assert!(effective
+            .tool_specs
+            .iter()
+            .map(|s| &s.name)
+            .eq(surface.tool_specs.iter().map(|s| &s.name)));
+        for spec in &old {
+            assert!(effective
+                .tool_specs
+                .contains(&bridge.snapshot().get(&spec.name).unwrap().tool.definition()));
+            assert!(surface.tool_specs.contains(spec));
+        }
+    }
+
+    #[tokio::test]
     async fn bg_contract_fork_origin_external_namesake() {
         let dir = tempfile::tempdir().unwrap();
         let mut surface: ForkRequestSurface = serde_json::from_str(include_str!(
@@ -1672,6 +1855,19 @@ mod tests {
             .clone();
         let snapshot = tools::ToolBridge::mvp().snapshot();
         surface.capture_origins(&snapshot, None);
+        for name in ["kill_task", "get_task_output"] {
+            let mut namesake = surface.clone();
+            let before = namesake
+                .tool_specs
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap()
+                .clone();
+            edit_origin(&mut namesake, name, "origin", "mcp");
+            namesake.migrate(&snapshot, true);
+            assert!(namesake.tool_specs.contains(&before));
+            assert!(!child_for_surface(dir.path(), namesake).can_background_bash());
+        }
         // Even byte-identical legacy Bash must not override explicit external provenance.
         edit_origin(&mut surface, "bash", "origin", "mcp");
         assert!(!surface.valid_origins("nested"), "unqualified MCP name");
@@ -1689,7 +1885,7 @@ mod tests {
                     tokio_util::sync::CancellationToken::new(),
                 ),
                 "bash",
-                serde_json::json!({"command":"true","block_until_ms":0,"detach":true}),
+                serde_json::json!({"command":"true","block_until_ms":0}),
                 "external",
             )
             .await;
@@ -1711,7 +1907,8 @@ mod tests {
         surface.capture_origins(&source, None);
         surface.origins.as_mut().unwrap().bind("nested", 3, "host");
         assert!(surface.valid_origins("nested"));
-        let args = serde_json::json!({"name":"bash","arguments":{"command":"true","block_until_ms":0,"detach":true}});
+        let args =
+            serde_json::json!({"name":"bash","arguments":{"command":"true","block_until_ms":0}});
         for changed in [
             None,
             Some("bash"),
@@ -1760,7 +1957,7 @@ mod tests {
                 )
                 .await;
             assert_eq!(
-                search.prompt_text.contains("detach"),
+                search.prompt_text.contains("block_until_ms"),
                 changed.is_none(),
                 "{changed:?}"
             );
@@ -1909,13 +2106,17 @@ mod tests {
             effective.migrate(&snapshot, bridge.can_background_bash());
             assert_eq!(effective.tool_specs.last(), Some(&mcp));
             if change != "ok" {
-                assert_eq!(effective.tool_specs[bash], original.tool_specs[bash]);
+                if change == "permission" {
+                    assert!(effective.tool_specs[bash].parameters["properties"]
+                        .get("block_until_ms")
+                        .is_none());
+                } else {
+                    assert_eq!(effective.tool_specs[bash], original.tool_specs[bash]);
+                }
                 let bash = snapshot.resolve_allowed("bash").unwrap();
                 assert!(bash
                     .tool
-                    .validate_preflight(
-                        &serde_json::json!({"command":"true","block_until_ms":0,"detach":true})
-                    )
+                    .validate_preflight(&serde_json::json!({"command":"true","block_until_ms":0}))
                     .is_err());
             }
             let mut derived = effective.clone();
@@ -1924,7 +2125,7 @@ mod tests {
             assert!(derived.valid_origins("nested"));
             assert_eq!(
                 derived.permits_background(snapshot.tools_config(), snapshot.scope()),
-                change == "ok" || change == "permission"
+                change == "ok"
             );
         }
 
@@ -1969,9 +2170,9 @@ mod tests {
                 )
                 .await;
             assert!(search.ok, "{}", search.prompt_text);
-            assert_eq!(search.prompt_text.contains("detach"), known_bridge);
+            assert_eq!(search.prompt_text.contains("block_until_ms"), known_bridge);
             let resolved=tools::resolve_deferred_tool_call(&snapshot,bridge.reviewed_declarations(),
-                &serde_json::json!({"name":"bash","arguments":{"command":"true","block_until_ms":0,"detach":true}})).unwrap();
+                &serde_json::json!({"name":"bash","arguments":{"command":"true","block_until_ms":0}})).unwrap();
             let result = resolved
                 .registered
                 .tool
@@ -1979,9 +2180,9 @@ mod tests {
                 .await;
             assert_eq!(result.ok, known_bridge, "{}", result.prompt_text);
             if known_bridge {
-                assert!(result
-                    .prompt_text
-                    .contains("auto_wake: false\ndetached: true"));
+                assert!(result.prompt_text.contains("auto_wake: false\n"));
+                assert!(result.prompt_text.contains("task_id: "));
+                assert!(!result.prompt_text.contains("detached:"));
             } else {
                 assert!(bridge.tasks.record_snapshots().is_empty());
             }

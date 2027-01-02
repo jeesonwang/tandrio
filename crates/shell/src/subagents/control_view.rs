@@ -22,6 +22,7 @@ pub struct AgentControlView {
     manager: AgentTreeManager,
     caller_session_id: String,
     caller_path: AgentPath,
+    host_control: bool,
 }
 
 impl AgentControlView {
@@ -34,7 +35,20 @@ impl AgentControlView {
             manager: manager.for_tool_calls(),
             caller_session_id: caller_session_id.into(),
             caller_path,
+            host_control: false,
         }
+    }
+
+    fn require_host(&self) -> Result<(), SubagentError> {
+        if !self.host_control
+            || !self.caller_path.is_root()
+            || self.caller_session_id != self.manager.root_session_id()
+        {
+            return Err(SubagentError::InvalidArguments(
+                "host subagent action requires root control".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn resolve_view_path(&self, raw: &str) -> Result<AgentPath, SubagentError> {
@@ -47,11 +61,13 @@ impl AgentControlView {
 }
 
 pub fn root_control(manager: &AgentTreeManager) -> Arc<AgentControlView> {
-    Arc::new(AgentControlView::new(
+    let mut view = AgentControlView::new(
         manager.clone(),
         manager.root_session_id().to_string(),
         AgentPath::root(),
-    ))
+    );
+    view.host_control = true;
+    Arc::new(view)
 }
 
 pub fn child_control_for(
@@ -137,6 +153,7 @@ impl AgentControl for AgentControlView {
     }
 
     async fn cancel_agent(&self, target: &str) -> Result<AgentInterruptResult, SubagentError> {
+        self.require_host()?;
         let resolved = self.resolve_view_path(target)?;
         self.manager.cancel_agent(resolved.as_str()).await
     }
@@ -147,11 +164,7 @@ impl AgentControl for AgentControlView {
         target_session_id: &str,
         expected_turn_id: Option<&str>,
     ) -> Result<HostCancelOutcome, SubagentError> {
-        if !self.caller_path.is_root() {
-            return Err(SubagentError::InvalidArguments(
-                "host subagent action requires root control".into(),
-            ));
-        }
+        self.require_host()?;
         self.manager
             .cancel_agent_turn(root_session_id, target_session_id, expected_turn_id)
             .await
@@ -165,11 +178,7 @@ impl AgentControl for AgentControlView {
         image_spans: Vec<ImageSpan>,
         expected_turn_id: Option<&str>,
     ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
-        if !self.caller_path.is_root() {
-            return Err(SubagentError::InvalidArguments(
-                "host subagent action requires root control".into(),
-            ));
-        }
+        self.require_host()?;
         self.manager
             .submit_user_message(
                 root_session_id,
@@ -190,11 +199,7 @@ impl AgentControl for AgentControlView {
         original_input: String,
         expected_turn_id: Option<&str>,
     ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
-        if !self.caller_path.is_root() {
-            return Err(SubagentError::InvalidArguments(
-                "host subagent action requires root control".into(),
-            ));
-        }
+        self.require_host()?;
         self.manager
             .submit_user_skill(
                 root_session_id,
@@ -214,11 +219,7 @@ impl AgentControl for AgentControlView {
         input: tools::SubagentSkillInput,
         expected_turn_id: Option<&str>,
     ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
-        if !self.caller_path.is_root() {
-            return Err(SubagentError::InvalidArguments(
-                "host subagent action requires root control".into(),
-            ));
-        }
+        self.require_host()?;
         self.manager
             .submit_user_skill_input(root_session_id, target_session_id, input, expected_turn_id)
             .await
@@ -244,11 +245,13 @@ impl AgentControl for AgentControlView {
     }
 
     async fn terminate_agent(&self, target_path: &str) -> Result<TreeCleanupReport, SubagentError> {
+        self.require_host()?;
         let resolved = self.resolve_view_path(target_path)?;
         self.manager.terminate_agent(resolved.as_str()).await
     }
 
     async fn shutdown_descendants(&self) -> Result<TreeCleanupReport, SubagentError> {
+        self.require_host()?;
         self.manager.shutdown_descendants().await
     }
 
@@ -288,6 +291,7 @@ impl AgentControl for AgentControlView {
     }
 
     async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
+        self.require_host()?;
         self.manager.list_tree_tasks().await
     }
 
@@ -298,6 +302,7 @@ impl AgentControl for AgentControlView {
         offset: u64,
         length: usize,
     ) -> Result<TaskLogPage, SubagentError> {
+        self.require_host()?;
         self.manager
             .read_tree_task_log_page(owner_session_id, task_id, offset, length)
             .await
@@ -308,6 +313,7 @@ impl AgentControl for AgentControlView {
         owner_session_id: Option<&str>,
         task_id: &str,
     ) -> Result<KillOutcome, SubagentError> {
+        self.require_host()?;
         self.manager.kill_tree_task(owner_session_id, task_id).await
     }
 

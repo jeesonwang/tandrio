@@ -951,6 +951,10 @@ impl ClientHandle {
 
 #[async_trait]
 impl CommandHandle for ClientHandle {
+    fn output_monitoring(&self) -> tools::OutputMonitoring {
+        tools::OutputMonitoring::Snapshot
+    }
+
     fn terminal_label(&self) -> Option<String> {
         #[cfg(all(test, feature = "test-local-accepted"))]
         if let Some(probe) = TEST_ANNOUNCE_PROBE
@@ -990,9 +994,7 @@ impl CommandHandle for ClientHandle {
         let response: v1::TerminalOutputResponse = serde_json::from_value(value)
             .map_err(|_| BackendError::io("terminal output response is invalid"))?;
         let _ = cursor;
-        let mut out = authoritative_output(response.output.into_bytes());
-        out.truncated |= response.truncated;
-        Ok(out)
+        Ok(authoritative_output(response))
     }
 
     async fn wait(&self) -> BackendResult<CommandExit> {
@@ -1724,8 +1726,9 @@ fn read_shell(path: &Path) -> Option<ShellStateSnapshot> {
     state.apply_dump(&bytes).then(|| state.snapshot())
 }
 
-fn authoritative_output(stdout: Vec<u8>) -> CommandOutput {
-    let projected = project_stream(&stdout, STREAM_BUDGET);
+fn authoritative_output(response: v1::TerminalOutputResponse) -> CommandOutput {
+    let stdout = response.output.into_bytes();
+    let projected = project_stream(&stdout, STREAM_BUDGET, !response.truncated);
     CommandOutput {
         stdout: projected.head,
         stderr: Vec::new(),
@@ -1734,7 +1737,7 @@ fn authoritative_output(stdout: Vec<u8>) -> CommandOutput {
         stdout_total: stdout.len(),
         stderr_total: 0,
         budget: STREAM_BUDGET,
-        truncated: projected.truncated,
+        truncated: projected.truncated || response.truncated,
         view: OutputView::Snapshot,
         cursor: OutputCursor {
             stdout: 0,
@@ -1750,8 +1753,11 @@ fn authoritative_output(stdout: Vec<u8>) -> CommandOutput {
 }
 
 fn output_from_logs(job: &JobPaths, cursor: Option<OutputCursor>) -> CommandOutput {
-    let stdout = std::fs::read(&job.stdout).unwrap_or_default();
-    let stderr = std::fs::read(&job.stderr).unwrap_or_default();
+    let stdout = std::fs::read(&job.stdout);
+    let stderr = std::fs::read(&job.stderr);
+    let complete = stdout.is_ok() && stderr.is_ok();
+    let stdout = stdout.unwrap_or_default();
+    let stderr = stderr.unwrap_or_default();
     let cursor_out = OutputCursor {
         stdout: stdout.len() as u64,
         stderr: stderr.len() as u64,
@@ -1776,8 +1782,8 @@ fn output_from_logs(job: &JobPaths, cursor: Option<OutputCursor>) -> CommandOutp
             stderr_gap: None,
         };
     }
-    let out = project_stream(&stdout, STREAM_BUDGET);
-    let err = project_stream(&stderr, STREAM_BUDGET);
+    let out = project_stream(&stdout, STREAM_BUDGET, complete);
+    let err = project_stream(&stderr, STREAM_BUDGET, complete);
     CommandOutput {
         stdout: out.head,
         stderr: err.head,
@@ -1786,7 +1792,7 @@ fn output_from_logs(job: &JobPaths, cursor: Option<OutputCursor>) -> CommandOutp
         stdout_total: stdout.len(),
         stderr_total: stderr.len(),
         budget: STREAM_BUDGET,
-        truncated: out.truncated || err.truncated,
+        truncated: !complete || out.truncated || err.truncated,
         view: OutputView::Snapshot,
         cursor: cursor_out,
         stdout_head_span: out.head_span,
@@ -1807,9 +1813,10 @@ struct Projected {
     truncated: bool,
 }
 
-fn project_stream(bytes: &[u8], budget: usize) -> Projected {
+fn project_stream(bytes: &[u8], budget: usize, absolute: bool) -> Projected {
+    // Offsets into a rolling client buffer are not original stream offsets.
     if bytes.len() <= budget {
-        let head_span = (!bytes.is_empty()).then_some(ByteSpan {
+        let head_span = (absolute && !bytes.is_empty()).then_some(ByteSpan {
             start: 0,
             end: bytes.len() as u64,
         });
@@ -1827,15 +1834,15 @@ fn project_stream(bytes: &[u8], budget: usize) -> Projected {
     Projected {
         head: bytes[..keep].to_vec(),
         tail: bytes[tail_start..].to_vec(),
-        head_span: Some(ByteSpan {
+        head_span: absolute.then_some(ByteSpan {
             start: 0,
             end: keep as u64,
         }),
-        tail_span: Some(ByteSpan {
+        tail_span: absolute.then_some(ByteSpan {
             start: tail_start as u64,
             end: bytes.len() as u64,
         }),
-        gap: Some(ByteSpan {
+        gap: absolute.then_some(ByteSpan {
             start: keep as u64,
             end: tail_start as u64,
         }),
@@ -2082,6 +2089,7 @@ mod helper_snapshot_fix_tests {
         assert_eq!(out.stdout_tail, vec![3; 8192]);
         assert_eq!(out.stderr_tail, vec![4; 8192]);
         assert!(out.truncated);
+        assert!(out.has_reliable_progress());
         assert_eq!(out.view, OutputView::Snapshot);
         assert_eq!(
             out.stdout_gap,
@@ -2151,13 +2159,74 @@ mod helper_snapshot_fix_tests {
     }
 
     #[test]
+    fn bg_p1_local_projection_requires_both_logs_even_below_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = JobPaths {
+            script: dir.path().join("script.sh"),
+            stdout: dir.path().join("stdout"),
+            stderr: dir.path().join("stderr"),
+            state: dir.path().join("state"),
+            dir: Mutex::new(Some(dir)),
+        };
+        std::fs::write(&job.stdout, b"ok").unwrap();
+        assert!(!output_from_logs(&job, None).has_reliable_progress());
+        std::fs::write(&job.stderr, b"").unwrap();
+        assert!(output_from_logs(&job, None).has_reliable_progress());
+        std::fs::write(&job.stdout, vec![b'x'; 20 * 1024]).unwrap();
+        let snapshot = output_from_logs(&job, None);
+        assert!(snapshot.truncated && snapshot.has_reliable_progress());
+        assert_eq!(snapshot.stdout_total, 20 * 1024);
+        assert_eq!(snapshot.stdout_tail.len(), STREAM_BUDGET / 2);
+    }
+
+    #[test]
+    fn projected_snapshot_requires_exact_ranges_on_both_streams() {
+        let mut out = authoritative_output(
+            serde_json::from_value(serde_json::json!({
+                "output": "x".repeat(STREAM_BUDGET + 8),
+                "truncated": false
+            }))
+            .unwrap(),
+        );
+        out.stderr = b"ok".to_vec();
+        out.stderr_total = 2;
+        out.stderr_head_span = Some(ByteSpan { start: 0, end: 2 });
+        assert!(out.has_reliable_progress());
+        out.stderr_total += 1;
+        assert!(!out.has_reliable_progress());
+        out.stderr_total -= 1;
+        out.view = OutputView::Chunk;
+        assert!(!out.has_reliable_progress());
+        out.view = OutputView::Snapshot;
+        out.stdout_tail_span.as_mut().unwrap().end -= 1;
+        assert!(!out.has_reliable_progress());
+        out.stdout_tail_span.as_mut().unwrap().end += 1;
+        out.stdout_gap.as_mut().unwrap().start += 1;
+        assert!(!out.has_reliable_progress());
+    }
+
+    #[test]
     fn authoritative_output_preserves_remote_truncated_flag_when_combined() {
-        let mut out = authoritative_output(b"small".to_vec());
-        assert!(!out.truncated);
-        let response: v1::TerminalOutputResponse =
-            serde_json::from_value(serde_json::json!({"output": "small", "truncated": true}))
-                .unwrap();
-        out.truncated |= response.truncated;
-        assert!(out.truncated);
+        for len in [5, STREAM_BUDGET, STREAM_BUDGET + 1] {
+            let read = |truncated: bool| {
+                authoritative_output(
+                    serde_json::from_value(serde_json::json!({
+                        "output": "x".repeat(len),
+                        "truncated": truncated
+                    }))
+                    .unwrap(),
+                )
+            };
+            let exact = read(false);
+            assert_eq!(exact.truncated, len > STREAM_BUDGET);
+            assert_eq!(exact.stdout_total, len);
+            assert!(exact.has_reliable_progress());
+            let lost = read(true);
+            assert!(lost.truncated);
+            assert!(!lost.has_reliable_progress());
+            assert_eq!(lost.stdout_text(), exact.stdout_text());
+            assert_eq!(lost.stdout_tail_span, None);
+            assert_eq!(lost.stdout_gap, None);
+        }
     }
 }

@@ -1009,7 +1009,8 @@ fn subagent_view_agents_command_is_read_only() {
         }
         other => panic!("close became a command: {other:?}"),
     }
-    let subagents_entry = crate::tui::slash_commands()
+    let child_commands = crate::tui::slash::slash_matches_for_scope("/", &[], true);
+    let subagents_entry = child_commands
         .iter()
         .find(|entry| entry.command == "/subagents")
         .expect("/subagents");
@@ -1021,6 +1022,42 @@ fn subagent_view_agents_command_is_read_only() {
         .expect("/agents");
     assert_eq!(agents_entry.help, "Browse agent roles");
     assert!(!agents_entry.help.to_lowercase().contains("close"));
+}
+
+#[test]
+fn bg_p1_subagent_close_only_from_bound_root_composer() {
+    let mut v = TuiView::headless_for_test(150, 32);
+    let child = snapshot("/root/worker", AgentStatus::Completed);
+    let id = &child.session_id;
+    let command = format!("/subagents close {id}");
+    v.bind_rail_tasks(&child.root_session_id, 1);
+    v.set_subagents(std::slice::from_ref(&child));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    v.draw().expect("draw selected child ID");
+    assert!(buffer_text(&v).contains(id.as_str()));
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    for invalid in [
+        "/subagents close",
+        "/subagents close /root/worker",
+        "/subagents close worker",
+        &format!("{command} extra"),
+        &format!(" /subagents close {id}"),
+    ] {
+        v.set_input(invalid);
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::Enter)), None);
+        assert!(v
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("Usage: /subagents close")));
+    }
+    v.set_input(&command);
+    assert_eq!(
+        v.handle_crossterm(key_code(KeyCode::Enter)),
+        Some(InputEvent::CloseCompletedSubagent {
+            root_session_id: child.root_session_id.clone(),
+            session_id: id.clone(),
+        })
+    );
 }
 
 #[test]
@@ -2977,6 +3014,35 @@ fn child_task_activity_is_scoped_by_owner_and_outlives_the_agent_turn() {
     v.apply_event(&event(&child, true));
     v.draw().unwrap();
     assert!(!buffer_has(&v, "/tasks"));
+}
+
+#[test]
+fn bg_p1_review_handoff_removes_old_task_from_rail() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    let child = running_snapshot(AgentStatus::Running);
+    v.bind_rail_tasks(&child.root_session_id, 1);
+    v.set_subagents(std::slice::from_ref(&child));
+    v.seed_child_tasks(HashSet::from([
+        (OPEN_AGENT_SID.into(), "b-service".into()),
+        ("sibling".into(), "b-service".into()),
+    ]));
+    let report = serde_json::from_value(serde_json::json!({
+        "owner_agent_path":OPEN_AGENT,
+        "handoffs":[{"commit_id":"handoff","previous_session_id":OPEN_AGENT_SID,
+        "owner_session_id":child.root_session_id,"task":{"task_id":"b-service","status":"running"}}]
+    }))
+    .unwrap();
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "end".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "ok".into(),
+        },
+        report: Some(Arc::new(report)),
+    }));
+    assert_eq!(
+        v.child_tasks,
+        HashSet::from([("sibling".into(), "b-service".into())])
+    );
 }
 
 #[test]
@@ -8299,6 +8365,10 @@ fn subagent_slash_menu_filters_forbidden_and_blocks_manual_forbidden_submit() {
             Some(format!("Usage: {command}").as_str()),
         );
     }
+    let close = format!("/subagents close {}", deterministic_uuid("/root/b"));
+    v.input.set_text(&close);
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Enter)), None);
+    assert_eq!(v.input.buffer(), close);
 
     // Allowed /copy and /copy last route to SubagentCopy.
     v.input.set_text("/copy");

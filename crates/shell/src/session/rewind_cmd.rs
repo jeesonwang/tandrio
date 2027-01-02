@@ -359,7 +359,7 @@ async fn apply_rewind(
     if let Err(error) = txn.apply_points().await {
         return rollback_report(chat, txn, guard, error).await;
     }
-    let view = guard.observations().clone();
+    let view = guard.task_branch().clone();
     // Drain any writer which already owns a reservation. New reservations
     // are blocked by the generation barrier until the outcome is installed.
     let writer = chat.lock_task_delivery().await;
@@ -583,23 +583,8 @@ mod tests {
         chat.push_indexed_user_message("observe".into(), 3)
             .await
             .unwrap();
-        let batch = {
-            let mut c = coord.lock().unwrap();
-            let DeliveryState::Delivered { proof } = c.get_task(&id).unwrap().delivery.clone()
-            else {
-                panic!()
-            };
-            c.begin_observation("s", "synthetic", "first", vec![proof])
-                .unwrap()
-        };
-        let anchor = chat.record_observation(batch.clone()).await.unwrap();
-        assert_eq!(
-            coord
-                .lock()
-                .unwrap()
-                .settle_observation(&batch, anchor, registry),
-            ids
-        );
+        assert_eq!(coord.lock().unwrap().delivered_count(), 1);
+        assert_eq!(registry.undelivered_count(), 0);
         store.sync_meta().await.unwrap();
         let stale = std::fs::read(tools::tasks_meta_path_for(&path)).unwrap();
         chat.push_indexed_user_message("after".into(), 4)
@@ -645,15 +630,9 @@ mod tests {
         assert!(failure.message.contains("rolled back"), "{failure:?}");
         assert_eq!(chat.task_history().await.unwrap(), before);
         assert_eq!(registry.undelivered_count(), 0);
-        assert!(coord
-            .lock()
-            .unwrap()
-            .get_task(&id)
-            .unwrap()
-            .observed
-            .is_some());
+        assert_eq!(coord.lock().unwrap().delivered_count(), 1);
         for target in [4, 3, 2, 1] {
-            if target == 3 {
+            if target == 2 {
                 for i in 0..256 {
                     registry.force_reclaim_undelivered_slot(&format!("existing-{i}"));
                 }
@@ -661,20 +640,14 @@ mod tests {
             let report = run_rewind(&ctx, Some(target), &CancellationToken::new()).await;
             assert_eq!(report.target, Some(target), "{report:?}");
             let (items, view) = chat.task_history().await.unwrap();
-            assert_eq!(view.high_water, 1);
             assert_eq!(view.branch_id, 5 - target);
-            assert_eq!(
-                chat.lookup_observation(batch.clone()).await.is_ok(),
-                target == 4
-            );
             let record = coord.lock().unwrap().get_task(&id).unwrap().clone();
-            assert_eq!(record.observed.is_some(), target == 4);
             match target {
                 4 | 3 => assert!(matches!(record.delivery, DeliveryState::Delivered { .. })),
                 2 => assert_eq!(record.delivery, DeliveryState::Pending),
                 _ => assert_eq!(record.delivery, DeliveryState::DiscardedBranch),
             }
-            if target == 3 {
+            if target == 2 {
                 assert_eq!(registry.undelivered_count(), 257);
                 assert!(registry.reserve_capacity().is_err() && registry.snapshot(&id).is_some());
                 registry.release_undelivered_slot("existing-0");
@@ -685,13 +658,13 @@ mod tests {
                     registry.release_undelivered_slot(&format!("existing-{i}"));
                 }
             }
-            let count = usize::from(matches!(target, 2 | 3));
+            let count = usize::from(target == 2);
             assert_eq!(registry.undelivered_count(), count);
             // Simulate a crash before updating the task mirror, using the committed disk meta.
             let disk = chat::usage::read_meta(&chat::usage::meta_path_for(&path))
                 .unwrap()
                 .unwrap()
-                .observations
+                .task_branch
                 .unwrap();
             assert_eq!(disk, view);
             let copy = dir.path().join(format!("stale-{target}.jsonl"));
@@ -705,14 +678,15 @@ mod tests {
             restored.restore_with_view(&logs.recovered_snapshots(), &items, &fresh, &disk);
             assert_eq!(fresh.undelivered_count(), count);
             assert_eq!(
-                fresh.record_snapshot(&id).unwrap().observed,
-                record.observed
+                fresh.record_snapshot(&id).unwrap().delivery.is_some(),
+                matches!(target, 3 | 4)
             );
             assert!(!restored.has_pending_for_wake());
             assert_eq!(restored.pending_count(), usize::from(target == 2));
-            if target == 3 {
-                assert_eq!(restored.prepare_task_evidence(&fresh).len(), 1);
-            }
+            assert_eq!(
+                restored.delivered_count(),
+                usize::from(matches!(target, 3 | 4))
+            );
             logs.quiesce_for_delete().await;
         }
         chat.shutdown_history().await.unwrap();

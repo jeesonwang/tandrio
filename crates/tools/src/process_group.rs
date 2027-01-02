@@ -24,6 +24,9 @@ pub struct ChildOwnershipGuard {
     leader_pid: i32,
     pgid: i32,
     ownership_valid: bool,
+    // This guard moves with the unreaped leader, including across Bash
+    // promotion. Never infer signal delivery from a pending stop request.
+    term_sent: bool,
     reaped: tokio_util::sync::CancellationToken,
 }
 
@@ -39,6 +42,7 @@ impl ChildOwnershipGuard {
             leader_pid,
             pgid: leader_pid,
             ownership_valid: true,
+            term_sent: false,
             reaped,
         }
     }
@@ -50,6 +54,7 @@ impl ChildOwnershipGuard {
             leader_pid,
             pgid,
             ownership_valid,
+            term_sent: false,
             reaped: tokio_util::sync::CancellationToken::new(),
         }
     }
@@ -60,6 +65,21 @@ impl ChildOwnershipGuard {
 
     pub fn pgid(&self) -> i32 {
         self.pgid
+    }
+
+    pub(crate) fn inherit_foreground_term(&mut self, sent: bool) {
+        self.term_sent |= sent;
+    }
+
+    pub(crate) fn term_sent(&self) -> bool {
+        self.term_sent
+    }
+
+    fn send_term_once(&mut self) {
+        if self.ownership_valid && !self.is_reaped() && !self.term_sent {
+            // SAFETY: the unreaped leader still anchors this private group.
+            self.term_sent = unsafe { libc::kill(-self.pgid, libc::SIGTERM) } == 0;
+        }
     }
 
     pub fn ownership_valid(&self) -> bool {
@@ -294,9 +314,14 @@ pub(crate) async fn stop_leader(guard: &mut ChildOwnershipGuard) -> LeaderExit {
     if !guard.ownership_valid() {
         return LeaderExit::OwnershipLost;
     }
-    // SAFETY: the unreaped leader anchors this private process group.
-    unsafe {
-        libc::kill(-guard.pgid(), libc::SIGTERM);
+    guard.send_term_once();
+    wait_after_term(guard).await
+}
+
+/// The foreground registry may have already issued SIGTERM during cancellation.
+async fn wait_after_term(guard: &mut ChildOwnershipGuard) -> LeaderExit {
+    if !guard.ownership_valid() {
+        return LeaderExit::OwnershipLost;
     }
     if let Ok(status) = tokio::time::timeout(crate::tasks::SIGTERM_GRACE, observe_exit(guard)).await
     {
@@ -423,9 +448,7 @@ pub async fn terminate_controlled_pgid(
     }
 
     if !grace_already_elapsed {
-        unsafe {
-            libc::kill(-pgid, libc::SIGTERM);
-        }
+        guard.send_term_once();
         let start = tokio::time::Instant::now();
         let timeout = Duration::from_millis(200);
         while start.elapsed() < timeout {

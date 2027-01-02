@@ -117,7 +117,7 @@ pub use steer::{
     interjection_reminder, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE, UNFINISHED_TASKS_REMINDER,
 };
 pub use tasks::{
-    DeliveryProof, DeliveryProofKind, DeliveryState, SessionTaskCoordinator, SessionTaskRecord,
+    DeliverySource, DeliveryState, SessionTaskCoordinator, SessionTaskRecord, TerminalDelivery,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -635,10 +635,14 @@ pub struct TurnCtx {
     pub change_turn: Arc<Mutex<String>>,
     /// Whether background task completion triggers synthetic wake turns.
     pub background_task_auto_wake: bool,
+    /// Whether unresolved ordinary tasks veto a normal finish.
+    pub finish_policy: tools::FinishPolicy,
     /// Shared background task delivery coordinator.
     pub tasks_coordinator: Arc<Mutex<SessionTaskCoordinator>>,
     /// Optional agent inbox drainer for safe-point draining & atomic turn chaining.
     pub inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
+    /// Immutable launch identity on the worker-owned turn context.
+    pub turn_key: Option<TurnKey>,
     /// Active turn id (`AgentWake.turn_id` or user `prompt_id`), independent of `change_turn`.
     pub current_turn_id: Arc<Mutex<Option<String>>>,
     /// Shared live root policy for monotonic runtime policy tightening across child sessions.
@@ -1018,6 +1022,9 @@ pub struct RunningTurn {
     /// Set once the worker has taken the last inject. A later steer starts its own segment.
     pub injection_closed: bool,
     pub(crate) frozen: Option<Arc<FrozenTurn>>,
+    pub(crate) task_handoffs: Vec<protocol::TransferReceipt>,
+    /// A worker exiting on a commit conflict still owns only this limit's scope.
+    pub(crate) limit_on_exit: Option<protocol::BackgroundReportReason>,
     pub(crate) runtime_generation: u64,
     pub(crate) vetoed_through: Option<u64>,
     pub pending: Option<PendingTurnTransition>,

@@ -330,6 +330,7 @@ pub enum ToolBatch {
 
 #[derive(Debug)]
 pub(crate) struct ToolBatchExecution {
+    pub(crate) stalls: Vec<super::tasks::StallCandidate>,
     pub(crate) task_observations: Vec<tools::TaskObservation>,
     pub(crate) batch: ToolBatch,
     pub(crate) any_succeeded: bool,
@@ -341,18 +342,21 @@ impl ToolBatchExecution {
         Self {
             batch,
             any_succeeded,
+            stalls: Vec::new(),
             task_observations: Vec::new(),
             succeeded_call_ids: Default::default(),
         }
     }
 
     pub(crate) fn continue_with_succeeded(
+        stalls: Vec<super::tasks::StallCandidate>,
         task_observations: Vec<tools::TaskObservation>,
         any_succeeded: bool,
         succeeded_call_ids: std::collections::HashSet<String>,
     ) -> Self {
         Self {
             task_observations,
+            stalls,
             batch: ToolBatch::Continue,
             any_succeeded,
             succeeded_call_ids,
@@ -363,6 +367,7 @@ impl ToolBatchExecution {
         Self {
             batch: ToolBatch::Stop(outcome),
             any_succeeded: false,
+            stalls: Vec::new(),
             task_observations: Vec::new(),
             succeeded_call_ids: Default::default(),
         }
@@ -413,6 +418,8 @@ fn must_join_on_cancel(tool_name: &str, lock_key: &MutationLockKey) -> bool {
 
 #[derive(Clone)]
 pub(crate) struct BatchFileReads {
+    // Cloned with the batch through streaming, bridge dispatch and approval.
+    pub(super) sample: Option<(u64, String, Arc<tools::StallView>)>,
     mode: FileReadPathMode,
     state: FileReadState,
 }
@@ -421,7 +428,11 @@ impl BatchFileReads {
     pub(crate) fn new(ctx: &TurnCtx, state: FileReadState) -> Self {
         let mode =
             FileReadPathMode::for_workspace(ctx.workspace.as_ref(), ctx.bridge.files().as_deref());
-        Self { mode, state }
+        Self {
+            mode,
+            state,
+            sample: None,
+        }
     }
 }
 
@@ -692,6 +703,7 @@ fn review_action_key(
     name: &str,
     args: &serde_json::Value,
     shell: Option<&ShellApprovalEvidence>,
+    can_background: bool,
 ) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(name.as_bytes());
@@ -706,8 +718,7 @@ fn review_action_key(
             digest.update(command.command.as_bytes());
             digest.update([
                 0,
-                u8::from(command.block_until_ms.is_some()),
-                u8::from(command.detach),
+                u8::from(command.effective_block_ms(can_background).is_some()),
             ]);
             return digest.finalize().into();
         }
@@ -741,6 +752,7 @@ enum DiscoveryTarget {
 }
 
 struct ExecutedCall {
+    stalls: Vec<(tools::StallEvidence, tools::StallDiagnostic)>,
     approval_persistence_failed: bool,
     task_observations: Vec<tools::TaskObservation>,
     evidence: Option<FileReadEvidence>,
@@ -784,6 +796,7 @@ impl ExecutedCall {
             outcome,
             summary: content.clone(),
             content,
+            stalls: Vec::new(),
             task_observations: Vec::new(),
             #[cfg(test)]
             content_truncated: false,
@@ -843,6 +856,13 @@ impl ExecutedCall {
         } else {
             MAX_DISPLAY_BYTES
         };
+        let mut stalls = result.stalls;
+        if !result.ok
+            || !matches!(origin, ToolOrigin::Builtin)
+            || !matches!(name, "get_task_output" | "bash")
+        {
+            stalls.clear();
+        }
         let mut task_observations = result.task_observations;
         task_observations.retain(|o| o.operation.matches_execution(name, origin));
         let content = if preserve_full_text {
@@ -855,6 +875,7 @@ impl ExecutedCall {
                 max_prompt_bytes,
                 args,
                 &mut task_observations,
+                &mut stalls,
             )
         };
         let evidence = (result.ok
@@ -864,6 +885,7 @@ impl ExecutedCall {
         .flatten()
         .filter(FileReadEvidence::fits_display_metadata);
         let mut executed = Self {
+            stalls,
             evidence,
             unverified_mutation: None,
             approval_persistence_failed: false,
@@ -918,6 +940,7 @@ fn truncate_tool_output_with_hint(
     max: usize,
     args: &serde_json::Value,
     observations: &mut [tools::TaskObservation],
+    stalls: &mut Vec<(tools::StallEvidence, tools::StallDiagnostic)>,
 ) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -938,7 +961,7 @@ fn truncate_tool_output_with_hint(
         let content = truncate_head_tail(text, max);
         let head = floor_char_boundary_str(text, max / 2);
         let tail = ceil_char_boundary_str(text, text.len() - max / 2);
-        remap_task_proofs(observations, head, tail, text.len(), content.len());
+        remap_task_proofs(observations, stalls, head, tail, text.len(), content.len());
         return content;
     };
 
@@ -949,6 +972,7 @@ fn truncate_tool_output_with_hint(
             let end = floor_char_boundary_str(&fallback, max);
             fallback.truncate(end);
         }
+        stalls.clear();
         for o in observations {
             o.visible_proof = None;
         }
@@ -960,7 +984,14 @@ fn truncate_tool_output_with_hint(
     let omitted = tail_start.saturating_sub(head);
     let footer = format!("\n\n[truncated {omitted} bytes; {hint}]\n\n");
     let content = format!("{}{}{}", &text[..head], footer, &text[tail_start..]);
-    remap_task_proofs(observations, head, tail_start, text.len(), content.len());
+    remap_task_proofs(
+        observations,
+        stalls,
+        head,
+        tail_start,
+        text.len(),
+        content.len(),
+    );
     content
 }
 
@@ -968,18 +999,72 @@ fn truncate_tool_output_with_hint(
 // resulting text would also accept an identical line printed by the process.
 fn remap_task_proofs(
     observations: &mut [tools::TaskObservation],
+    stalls: &mut Vec<(tools::StallEvidence, tools::StallDiagnostic)>,
     head: usize,
     tail: usize,
     old_len: usize,
     new_len: usize,
 ) {
-    for observation in observations {
-        let Some(proof) = &mut observation.visible_proof else {
-            continue;
-        };
+    let retained = |proof: &mut tools::TaskVisibleProof| {
         if proof.offset >= tail && proof.offset <= old_len {
             proof.offset = new_len - (old_len - proof.offset);
-        } else if proof.offset.saturating_add(proof.line.len()) > head {
+            true
+        } else {
+            proof.offset.saturating_add(proof.line.len()) <= head
+        }
+    };
+    let mut fragments = Vec::new();
+    stalls.retain_mut(|(evidence, proof)| {
+        if retained(&mut proof.alert) {
+            // Losing the host ID makes the alert withdrawal-only, even if
+            // stdout or a later usage example contains the same ID.
+            for part in [&mut proof.task_id_line, &mut proof.material] {
+                if part.as_mut().is_some_and(|range| !retained(range)) {
+                    *part = None;
+                }
+            }
+            return true;
+        }
+        // A cut through a status can leave bytes on both sides of the
+        // truncation notice. Keep each copied intersection at its exact
+        // projected offset for withdrawal only. Neither can prove delivery.
+        let alert = &proof.alert;
+        let end = alert.offset.saturating_add(alert.line.len());
+        for range in [0..head, tail..old_len] {
+            let start = alert.offset.max(range.start);
+            let stop = end.min(range.end);
+            if start >= stop {
+                continue;
+            }
+            let Some(line) = alert.line.get(start - alert.offset..stop - alert.offset) else {
+                continue;
+            };
+            let offset = if start >= tail {
+                new_len - (old_len - start)
+            } else {
+                start
+            };
+            fragments.push((
+                evidence.clone(),
+                tools::StallDiagnostic {
+                    task_id_line: None,
+                    alert: tools::TaskVisibleProof {
+                        offset,
+                        line: line.into(),
+                    },
+                    material: None,
+                },
+            ));
+        }
+        false
+    });
+    stalls.extend(fragments);
+    for observation in observations {
+        if observation
+            .visible_proof
+            .as_mut()
+            .is_some_and(|p| !retained(p))
+        {
             observation.visible_proof = None;
         }
     }
@@ -1030,6 +1115,39 @@ fn peek_tool_call_target(
         resolved.registered,
         resolved.arguments,
     ))
+}
+
+// Bind at receipt, including calls held behind another slot. A final batch,
+// wrapper or preflight retry can only reuse the first basis for this request.
+pub(super) fn bind_stop_call<'a>(
+    ctx: &TurnCtx,
+    reads: &'a BatchFileReads,
+    call: &ToolCall,
+    tools: &tools::ToolSnapshot,
+    reviewed: &tools::ReviewedDeclarations,
+) -> Option<(&'a str, String)> {
+    let (branch, request, _) = reads.sample.as_ref()?;
+    let (registered, args) = match call.name.as_str() {
+        "kill_task" => (
+            tools.get("kill_task")?,
+            parse_tool_arguments(&call.arguments).ok()?,
+        ),
+        "tool_call" => {
+            let (_, registered, args) = peek_tool_call_target(call, tools, reviewed)?;
+            (registered, args)
+        }
+        _ => return None,
+    };
+    if registered.origin != ToolOrigin::Builtin
+        || registered.tool.id() != "kill_task"
+        || ctx.tasks_coordinator.lock().unwrap().stall_branch() != *branch
+    {
+        return None;
+    }
+    let args: tools::implementations::kill_task::KillTaskArgs =
+        serde_json::from_value(args).ok()?;
+    ctx.bridge.tasks.bind_stop_call(request, &args.task_id);
+    Some((request, args.task_id))
 }
 
 pub(super) enum DelegationCall {
@@ -1515,6 +1633,7 @@ pub async fn fail_truncated_tool_calls_with_prepared(
             Vec::new(),
             executed.display.as_ref(),
             unbridged_meta.as_ref(),
+            None,
             &[],
             &[],
             None,
@@ -1635,6 +1754,7 @@ pub async fn fail_truncated_tool_calls_with_batch(
             Vec::new(),
             executed.display.as_ref(),
             unbridged_meta.as_ref(),
+            None,
             &[],
             &[],
             None,
@@ -2150,6 +2270,7 @@ impl StreamToolDispatcher {
     }
 
     pub fn push(&mut self, call: ToolCall) {
+        bind_stop_call(&self.ctx, &self.reads, &call, &self.tools, &self.reviewed);
         let repaired =
             repaired_tool_arguments(&call.arguments).unwrap_or_else(|| call.arguments.clone());
         let call = ToolCall {
@@ -2179,6 +2300,7 @@ impl StreamToolDispatcher {
         let aliases = self.responses_aliases(final_calls);
         let mut ids = HashMap::new();
         for call in final_calls {
+            bind_stop_call(&self.ctx, &self.reads, call, &self.tools, &self.reviewed);
             let early_id = aliases.get(&call.id).unwrap_or(&call.id);
             if self
                 .early_calls
@@ -2271,6 +2393,9 @@ impl StreamToolDispatcher {
         final_calls: Vec<ToolCall>,
         batch: Option<&chat::ToolBatchRecord>,
     ) -> ToolBatchExecution {
+        for call in &final_calls {
+            bind_stop_call(&self.ctx, &self.reads, call, &self.tools, &self.reviewed);
+        }
         if batch.is_some_and(|b| {
             b.mode != chat::ToolBatchMode::Normal
                 || b.entries.len() != final_calls.len()
@@ -2591,6 +2716,9 @@ pub(crate) async fn execute_batch_with_reads(
     let cancel = &parent.child_token();
     let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
     if let Some(batch) = batch {
+        for call in &calls {
+            bind_stop_call(ctx, &reads, call, tools, &reviewed);
+        }
         let (calls, slots) = if true {
             if batch.entries.len() != calls.len()
                 || batch
@@ -5075,6 +5203,9 @@ async fn preflight_one_with_trust(
     batch_pause: Option<(&BatchRejection, usize)>,
     phase_trust: PhaseTrust<'_>,
 ) -> Preflight {
+    if let Some((request, id)) = bind_stop_call(ctx, reads, call, tools, reviewed) {
+        ctx.bridge.tasks.prepare_stop_call(request, &id).await;
+    }
     let published = tokio::select! {
         biased;
         _ = cancel.cancelled() => false,
@@ -5546,6 +5677,7 @@ async fn preflight_one_with_trust(
                     &effective_name,
                     args,
                     shell_approval.as_ref().map(|s| &s.evidence),
+                    ctx.bridge.can_background_bash(),
                 );
                 let history = &ctx.pending_approval_guidance;
                 let fallback = recovery
@@ -6991,7 +7123,6 @@ async fn execute_prepared_attempt(
         &retry.reads,
     )
     .with_call_id(call_id.clone())
-    .with_turn_id(current_turn_id)
     .with_output_pump_slot(Some(pump_slot.clone()))
     .with_tool_snapshot(tools.clone())
     .with_change_call(tools::FileChangeCall {
@@ -6999,6 +7130,7 @@ async fn execute_prepared_attempt(
         turn_id: change_turn_id,
         call_id: call_id.clone(),
     });
+    tool_ctx.turn_id = tool_ctx.turn_id.or(current_turn_id);
     tool_ctx.approved_shell_state = shell_state;
     tool_ctx.approved_shell_environment = shell_environment;
     tool_ctx.shell_dispatch_check = shell_dispatch_check;
@@ -7048,13 +7180,14 @@ async fn execute_prepared_attempt(
             call_id: call_id.clone(),
             name: name.clone(),
             _hold: output_hold,
-            // A detached command's output outlives this turn. Its failure
-            // needs task-specific attribution, not the current turn's flag.
+            // Only charge permanent failure to this turn if the readers
+            // cannot follow a task into the background.
             stop_on_unfit: matches!(prepared.origin, ToolOrigin::Builtin)
-                && prepared
-                    .args
-                    .get("block_until_ms")
-                    .is_none_or(serde_json::Value::is_null),
+                && tools::implementations::bash::BashArgs::parse_for_role(
+                    &prepared.args,
+                    ctx.bridge.can_background_bash(),
+                )
+                .is_ok_and(|args| args.guaranteed_foreground(ctx.bridge.can_background_bash())),
         };
         let tool_ctx = tool_ctx.with_output_observer(Arc::new(output));
         let bytes = std::mem::size_of::<TerminalEventObserver>()
@@ -7504,6 +7637,7 @@ async fn persist_slots_with_stats(
             last_mutation.insert(key.clone(), index);
         }
     }
+    let mut stalls = Vec::new();
     let mut task_observations = Vec::new();
     // Older unbound batches still have a unique execution and a selected slot.
     let execution_batch = uuid::Uuid::now_v7().to_string();
@@ -7583,22 +7717,58 @@ async fn persist_slots_with_stats(
                 })
             })
         };
+        // Persist only the opaque result identity. No stall authority is replayable.
+        let execution_key = executed
+            .filter(|r| slot.selected_call_matches && !r.stalls.is_empty())
+            .map(|_| {
+                let (batch, offset, raw) = slot
+                    .binding
+                    .as_ref()
+                    .map(|b| (&b.batch_id, b.assistant_offset, b.raw_index))
+                    .unwrap_or((&execution_batch, 0, index));
+                serde_json::json!([batch, offset, raw, uuid::Uuid::now_v7().to_string()])
+            });
         let (_delivery_guard, proofs) = if observations.is_empty() {
             (None, Vec::new())
         } else {
             let guard = ctx.chat.lock_task_delivery().await;
+            // A cancelled notice writer can lose its reply after the chat actor
+            // committed the row. Reconcile it before stamping another delivery.
+            let uncertain = ctx
+                .tasks_coordinator
+                .lock()
+                .unwrap()
+                .uncertain_notices(&observations);
+            let mut unresolved = std::collections::HashSet::new();
+            for (delivery_id, ids) in uncertain {
+                match ctx
+                    .chat
+                    .lookup_background_task_notice(&delivery_id, &ids)
+                    .await
+                {
+                    Ok(Some(seq)) => ctx.tasks_coordinator.lock().unwrap().reconcile_retry(
+                        &delivery_id,
+                        &ids,
+                        seq,
+                        &ctx.bridge.tasks,
+                    ),
+                    Ok(None) => {}
+                    Err(_) => unresolved.extend(ids),
+                }
+            }
             let prompt_index = ctx
                 .change_turn
                 .lock()
                 .ok()
                 .and_then(|t| t.parse::<u64>().ok());
-            let proofs = ctx.tasks_coordinator.lock().unwrap().tool_proofs(
+            let mut proofs = ctx.tasks_coordinator.lock().unwrap().tool_deliveries(
                 &ctx.bridge.tasks,
                 &observations,
                 prompt_index,
                 &execution_batch,
                 index,
             );
+            proofs.retain(|receipt| !unresolved.contains(&receipt.task_id));
             (Some(guard), proofs)
         };
         let visible = match persist_with_output_capacity(&ctx.events, cancel, || {
@@ -7609,6 +7779,7 @@ async fn persist_slots_with_stats(
                 images.clone(),
                 display,
                 executed_tool.as_ref(),
+                execution_key.as_ref(),
                 &observations,
                 &proofs,
                 evidence,
@@ -7668,11 +7839,24 @@ async fn persist_slots_with_stats(
             task_observations.extend(observations);
             continue;
         }
-        for proof in proofs {
-            let id = proof.task_id.clone();
-            if ctx.tasks_coordinator.lock().unwrap().record_delivery(proof) {
-                ctx.bridge.tasks.mark_delivered(&id);
+        if let (Some(key), Some(meta), Some(result)) = (execution_key, executed_tool, executed) {
+            for (e, proof) in &result.stalls {
+                stalls.push(super::tasks::StallCandidate::builtin(
+                    e.clone(),
+                    proof.clone(),
+                    &meta,
+                    &slot.id,
+                    key.clone(),
+                ));
             }
+        }
+        if !proofs.is_empty() {
+            let mut coordinator = ctx.tasks_coordinator.lock().unwrap();
+            for receipt in proofs {
+                coordinator.record_delivery(receipt, &ctx.bridge.tasks);
+            }
+            drop(coordinator);
+            super::tasks::mirror_deliveries(&ctx.bridge.tasks);
         }
         task_observations.extend(observations);
     }
@@ -7780,6 +7964,7 @@ async fn persist_slots_with_stats(
         })
         .collect();
     ToolBatchExecution::continue_with_succeeded(
+        stalls,
         task_observations,
         any_succeeded,
         succeeded_call_ids,
@@ -7850,6 +8035,21 @@ pub(crate) fn guarded_context(
                 ctx.cwd.clone(),
             )),
         );
+    if let Some((branch, request, view)) = &reads.sample {
+        if ctx.tasks_coordinator.lock().unwrap().stall_branch() == *branch {
+            context.sampling_request_id = Some(request.clone());
+            context.stall_view = Arc::clone(view);
+        }
+    }
+    if let (Some(key), Some(correlation)) = (&ctx.turn_key, &ctx.event_correlation) {
+        context.turn_id = Some(key.prompt_id.clone());
+        context.task_origin = Some(tools::TaskOriginRef {
+            origin_session_id: ctx.executor_session_id.clone(),
+            origin_agent_path: correlation.agent_path.clone(),
+            started_turn_id: key.prompt_id.clone(),
+            generation: key.generation,
+        });
+    }
     if let Some(workspace) = &ctx.workspace {
         context = context.with_workspace(workspace.clone());
     }
@@ -8041,8 +8241,9 @@ async fn push_tool_result(
     images: Vec<ImageRef>,
     display: Option<&ToolDisplayData>,
     executed_tool: Option<&tools::ExecutedToolMetadata>,
+    execution_key: Option<&serde_json::Value>,
     observations: &[tools::TaskObservation],
-    proofs: &[super::tasks::DeliveryProof],
+    proofs: &[super::tasks::TerminalDelivery],
     evidence: Option<&FileReadEvidence>,
     status: ToolResultStatus,
     control: Option<WaitingUserControl>,
@@ -8055,6 +8256,9 @@ async fn push_tool_result(
     } = status;
     debug_assert_eq!(ok, outcome == InvocationOutcome::Succeeded);
     let mut display = display.map(serde_json::to_value).transpose()?;
+    if let Some(key) = execution_key {
+        display.get_or_insert_with(|| serde_json::json!({}))["execution_key"] = key.clone();
+    }
     if let Some(meta) = executed_tool {
         display.get_or_insert_with(|| serde_json::json!({}))[tools::EXECUTED_TOOL_METADATA_KEY] =
             serde_json::to_value(meta)?;
@@ -9558,8 +9762,8 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn bg_contract_delivery_proof_reused_and_empty_call_ids() {
-        use crate::session::{DeliveryProof, DeliveryProofKind, DeliveryState};
+    async fn bg_contract_delivery_reused_and_empty_call_ids() {
+        use crate::session::{DeliverySource, DeliveryState, TerminalDelivery};
         let dir = tempfile::tempdir().unwrap();
         let (ctx, chat, _rx) = turn_ctx_with_events(
             dir.path().to_owned(),
@@ -9589,12 +9793,12 @@ pub(super) mod tests {
             let ConversationItem::ToolResult(row) = items.last().unwrap() else {
                 panic!("missing tool result")
             };
-            let proofs: Vec<DeliveryProof> =
+            let proofs: Vec<TerminalDelivery> =
                 serde_json::from_value(row.display.as_ref().unwrap()["task_delivery"].clone())
                     .unwrap();
             assert_eq!(proofs.len(), 1);
             assert_eq!(proofs[0].task_id, id);
-            let DeliveryProofKind::Builtin {
+            let DeliverySource::Builtin {
                 batch_id,
                 result_id,
                 tool_call_id,
@@ -9610,10 +9814,199 @@ pub(super) mod tests {
             assert_eq!(
                 coordinator.get_task(&id).unwrap().delivery,
                 DeliveryState::Delivered {
-                    proof: proofs[0].clone()
+                    receipt: proofs[0].clone()
                 }
             );
             assert!(coordinator.get_task(&running_when_read_id).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_delivery_builtin_replay_requires_matching_owner_and_visible_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, chat, _rx) = turn_ctx_with_events(
+            dir.path().into(),
+            Arc::new(AtomicPermission::allow_all()),
+            empty_policy(),
+        )
+        .await;
+        let tasks = &ctx.bridge.tasks;
+        tasks.set_owner_session_id("session");
+        let id = tasks.register_reserved_full(
+            tasks.reserve_capacity().unwrap(),
+            "exit 7".into(),
+            1,
+            Default::default(),
+            None,
+            Some("launch".into()),
+            None,
+            tools::TaskRegistration::background(false),
+        );
+        chat.push_item(ConversationItem::assistant(
+            "",
+            vec![tool_call(
+                "launch",
+                "bash",
+                r#"{"command":"exit 7","block_until_ms":0}"#,
+            )],
+        ))
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::tool_result(
+            "launch",
+            format!("task_id: {id}"),
+        ))
+        .await
+        .unwrap();
+        tasks.commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None);
+        let cancel = CancellationToken::new();
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &ctx.bridge.snapshot());
+        let call = tool_call(
+            "wait",
+            "get_task_output",
+            &serde_json::json!({"task_id":id}).to_string(),
+        );
+        dispatcher.push(call.clone());
+        let execution = dispatcher.finish_native_batch(vec![call], None).await;
+        assert!(matches!(execution.batch, ToolBatch::Continue));
+        let snapshot = tasks.record_snapshot(&id).unwrap();
+        assert!(snapshot.delivery.is_some());
+        let (history, _) = chat.task_history().await.unwrap();
+        for case in [
+            "matching",
+            "foreign",
+            "stale",
+            "cropped",
+            "false_exit",
+            "other_source",
+        ] {
+            let mut items = history.to_vec();
+            let Some(ConversationItem::ToolResult(row)) = items.last_mut() else {
+                panic!("missing persisted builtin");
+            };
+            let display = row.display.as_mut().unwrap();
+            match case {
+                "foreign" => {
+                    display["task_delivery"][0]["owner_session_id"] = serde_json::json!("other")
+                }
+                "stale" => display["task_delivery"][0]["branch"] = serde_json::json!(1),
+                "cropped" => row.content.clear(),
+                "false_exit" => {
+                    // A contradictory footer at the original byte offset must
+                    // fail even if its display hint was changed to match.
+                    row.content = row.content.replace("exited (7)", "exited (0)");
+                    let line = &mut display["task_observations"][0]["visible_proof"]["line"];
+                    *line = serde_json::json!(line
+                        .as_str()
+                        .unwrap()
+                        .replace("exited (7)", "exited (0)"));
+                }
+                "other_source" => display["executed_tool"]["origin"] = serde_json::json!("mcp"),
+                _ => {}
+            }
+            let store = Arc::new(tools::TaskLogStore::in_memory(Default::default()));
+            store.register_task(&id, Some(snapshot.clone()));
+            let registry = tools::TaskRegistry::new().with_log_store(store);
+            registry.set_owner_session_id("session");
+            let mut recovered = crate::session::SessionTaskCoordinator::new();
+            recovered.restore_from_history(std::slice::from_ref(&snapshot), &items, &registry);
+            let delivered = case == "matching";
+            assert_eq!(
+                recovered.delivered_count(),
+                usize::from(delivered),
+                "{case}"
+            );
+            assert_eq!(
+                registry.undelivered_count(),
+                usize::from(!delivered),
+                "{case}"
+            );
+            assert_eq!(
+                registry.record_snapshot(&id).unwrap().delivery.is_some(),
+                delivered,
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_delivery_lost_notice_reply_precedes_builtin_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, chat, _rx) = turn_ctx_with_events(
+            dir.path().to_owned(),
+            Arc::new(AtomicPermission::allow_all()),
+            empty_policy(),
+        )
+        .await;
+        let registry = &ctx.bridge.tasks;
+        registry.set_owner_session_id("session");
+        let mut ids = Vec::new();
+        for code in [7, 0] {
+            let id = registry.register_reserved(
+                registry.reserve_capacity().unwrap(),
+                format!("exit {code}"),
+                1,
+                Default::default(),
+                None,
+            );
+            let snapshot = registry
+                .commit_terminal(
+                    &id,
+                    tools::TerminationReason::Exited(code),
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap();
+            ctx.tasks_coordinator
+                .lock()
+                .unwrap()
+                .on_task_completed(tools::TaskCompleteEvent {
+                    id: id.clone(),
+                    snapshot,
+                });
+            ids.push(id);
+        }
+        let (draft, reserved) = ctx
+            .tasks_coordinator
+            .lock()
+            .unwrap()
+            .reserve_next_batch(16, 16384)
+            .unwrap();
+        assert_eq!(reserved, ids);
+        let receipt = chat.append_background_task_notice(draft).await.unwrap();
+        ctx.tasks_coordinator
+            .lock()
+            .unwrap()
+            .rollback_reservation(&ids, &receipt.delivery_id);
+        assert_eq!(registry.undelivered_count(), 2);
+        let cancel = CancellationToken::new();
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &ctx.bridge.snapshot());
+        let call = tool_call(
+            "query",
+            "get_task_output",
+            &serde_json::json!({"task_id": ids[0]}).to_string(),
+        );
+        dispatcher.push(call.clone());
+        let execution = dispatcher.finish_native_batch(vec![call], None).await;
+        assert!(matches!(execution.batch, ToolBatch::Continue));
+        let items = chat.items().await.unwrap();
+        let ConversationItem::ToolResult(tool) = items.last().unwrap() else {
+            panic!("missing query result")
+        };
+        assert!(tool.content.contains("exited (7)"));
+        assert_eq!(
+            tool.display.as_ref().unwrap()["task_delivery"],
+            serde_json::json!([])
+        );
+        assert_eq!(ctx.tasks_coordinator.lock().unwrap().delivered_count(), 2);
+        assert_eq!(registry.undelivered_count(), 0);
+        for id in ids {
+            let saved = registry.record_snapshot(&id).unwrap().delivery.unwrap();
+            assert!(
+                matches!(saved.kind, tools::DeliverySource::Notice { delivery_id, notice_seq }
+                if delivery_id == receipt.delivery_id && notice_seq == receipt.notice_seq)
+            );
         }
     }
 
@@ -9740,7 +10133,7 @@ pub(super) mod tests {
         assert!(executed.content.contains(&fake));
         let cropped_status = &executed.task_observations[1];
         assert!(cropped_status.visible_proof.is_none());
-        let proofs = crate::session::SessionTaskCoordinator::new().tool_proofs(
+        let proofs = crate::session::SessionTaskCoordinator::new().tool_deliveries(
             &bridge.tasks,
             &executed.task_observations,
             None,
@@ -9886,7 +10279,7 @@ pub(super) mod tests {
         .await;
         let cancel = CancellationToken::new();
         let tool_ctx = tools::ToolContext::new(ctx.cwd.clone(), cancel.clone());
-        let mut args = serde_json::json!({"command":"true", "block_until_ms":0, "detach":true});
+        let mut args = serde_json::json!({"command":"true", "block_until_ms":0});
         let first = super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel)
             .await
             .ok()
@@ -9896,8 +10289,17 @@ pub(super) mod tests {
             .ok()
             .unwrap();
         assert_eq!(first.fingerprint, rebuilt.fingerprint);
-        let key = super::review_action_key("bash", &args, Some(&first));
-        args["detach"] = serde_json::json!(false);
+        let key = super::review_action_key("bash", &args, Some(&first), true);
+        for value in [false, true] {
+            args["detach"] = serde_json::json!(value);
+            assert!(
+                super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel)
+                    .await
+                    .is_err()
+            );
+        }
+        args.as_object_mut().unwrap().remove("detach");
+        args["command"] = serde_json::json!("false");
         let ordinary =
             super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel)
                 .await
@@ -9906,7 +10308,7 @@ pub(super) mod tests {
         assert_ne!(first.fingerprint, ordinary.fingerprint);
         assert_ne!(
             key,
-            super::review_action_key("bash", &args, Some(&ordinary))
+            super::review_action_key("bash", &args, Some(&ordinary), true)
         );
         args["detach"] = serde_json::json!(true);
         args.as_object_mut().unwrap().remove("block_until_ms");
@@ -9914,6 +10316,225 @@ pub(super) mod tests {
             super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel).await,
             Err(super::ShellApprovalFailure::Denied(reason)) if !reason.contains("Do not retry")
         ));
+    }
+
+    #[test]
+    fn bg_p0_stall_id_remap_requires_trusted_line() {
+        let id = "task_id: job\n";
+        let launch = format!("{id}auto_wake: true\n");
+        let alert = "wait_reason: suspected_stall\nidle_ms: 120000\nstall_count: 1\n";
+        let log = "output_file: /full/log\n";
+        let head = id.len();
+        // A matching untrusted ID survives in stdout for every cut.
+        let original = format!("{id}discard{launch}{alert}{log}");
+        let start = head + "discard".len();
+        for tail in [start, start + 1, start + launch.len()] {
+            let projected = format!("{id}[cut]{}", &original[tail..]);
+            let mut stalls = vec![(
+                tools::StallEvidence {
+                    task_id: "job".into(),
+                    owner_session_id: "s".into(),
+                    stall_count: 1,
+                    progress_version: 0,
+                },
+                tools::StallDiagnostic {
+                    task_id_line: Some(tools::TaskVisibleProof {
+                        offset: start,
+                        line: id.into(),
+                    }),
+                    alert: tools::TaskVisibleProof {
+                        offset: start + launch.len(),
+                        line: alert.into(),
+                    },
+                    material: Some(tools::TaskVisibleProof {
+                        offset: original.len() - log.len(),
+                        line: log.into(),
+                    }),
+                },
+            )];
+            super::remap_task_proofs(
+                &mut [],
+                &mut stalls,
+                head,
+                tail,
+                original.len(),
+                projected.len(),
+            );
+            let proof = &stalls[0].1;
+            assert_eq!(proof.task_id_line.is_some(), tail == start);
+            assert!(proof.alert.visible_in(&projected));
+            assert!(proof.material.as_ref().unwrap().visible_in(&projected));
+            assert_eq!(
+                proof.visible_in(&projected),
+                tail == start,
+                "tail starts at {tail}"
+            );
+        }
+    }
+
+    #[test]
+    fn bg_p0_stall_fragments_retain_only_copied_bytes() {
+        let reason = "wait_reason: suspected_stall\n";
+        let end = "stall_count: 1\n";
+        let alert = format!("{reason}idle_ms: 120000\n{end}");
+        // An identical line from stdout precedes the actual status. The
+        // head ends immediately after the host reason, the tail in its status.
+        let original = format!("{reason}{alert}log");
+        let head = reason.len() * 2;
+        let tail = original.len() - end.len() - 3;
+        let projected = format!("{}[cut]{}", &original[..head], &original[tail..]);
+        let e = tools::StallEvidence {
+            task_id: "job".into(),
+            owner_session_id: "s".into(),
+            stall_count: 1,
+            progress_version: 0,
+        };
+        let mut stalls = vec![(
+            e.clone(),
+            tools::StallDiagnostic {
+                task_id_line: None,
+                alert: tools::TaskVisibleProof {
+                    offset: reason.len(),
+                    line: alert,
+                },
+                material: Some(tools::TaskVisibleProof {
+                    offset: original.len() - 3,
+                    line: "log".into(),
+                }),
+            },
+        )];
+        super::remap_task_proofs(
+            &mut [],
+            &mut stalls,
+            head,
+            tail,
+            original.len(),
+            projected.len(),
+        );
+        assert_eq!(stalls.len(), 2);
+        for ((owner, proof), (offset, line)) in
+            stalls.iter().zip([(reason.len(), reason), (head + 5, end)])
+        {
+            assert_eq!(owner, &e);
+            assert_eq!(
+                (proof.alert.offset, proof.alert.line.as_str()),
+                (offset, line)
+            );
+            assert!(proof.alert.visible_in(&projected));
+            assert!(!proof.visible_in(&projected));
+        }
+        let meta = tools::ExecutedToolMetadata {
+            version: tools::EXECUTED_TOOL_METADATA_VERSION,
+            name: "get_task_output".into(),
+            origin: tools::ExecutedToolOrigin::Builtin,
+            bridged: true,
+        };
+        let key = serde_json::json!(["batch", 0, 3, "result"]);
+        let mut rows = [protocol::ConversationItem::ToolResult(
+            protocol::ToolResultItem {
+                tool_call_id: "call".into(),
+                content: projected,
+                images: vec![],
+                ok: Some(true),
+                display: Some(
+                    serde_json::json!({(tools::EXECUTED_TOOL_METADATA_KEY):meta,"execution_key":key}),
+                ),
+                outcome: Some(protocol::InvocationOutcome::Succeeded),
+                control: None,
+            },
+        )];
+        for (evidence, proof) in stalls {
+            let mut c = super::super::tasks::StallCandidate::builtin(
+                evidence,
+                proof,
+                &meta,
+                "call",
+                key.clone(),
+            );
+            assert!(!c.has_diagnostic(&rows));
+            assert!(c.withdraw(&mut rows));
+        }
+        let protocol::ConversationItem::ToolResult(row) = &rows[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            row.content.split_whitespace().collect::<Vec<_>>(),
+            ["wait_reason:", "suspected_stall", "[cut]", "log"]
+        );
+        assert!(row.content.starts_with(reason));
+        assert_eq!(&row.content[head..head + 5], "[cut]");
+    }
+
+    #[test]
+    fn bg_p0_stall_visibility_trimmed_duplicate() {
+        let evidence = tools::StallEvidence {
+            task_id: "t".into(),
+            owner_session_id: "s".into(),
+            stall_count: 1,
+            progress_version: 0,
+        };
+        let proof = |offset| {
+            (
+                evidence.clone(),
+                tools::StallDiagnostic {
+                    task_id_line: None,
+                    alert: tools::TaskVisibleProof {
+                        offset,
+                        line: "stall".into(),
+                    },
+                    material: Some(tools::TaskVisibleProof {
+                        offset: 0,
+                        line: "log".into(),
+                    }),
+                },
+            )
+        };
+        // The retained head has a forged copy. Only the host tail survives.
+        let mut stalls = vec![proof(45), proof(95)];
+        super::remap_task_proofs(&mut [], &mut stalls, 10, 90, 100, 40);
+        assert_eq!(stalls, vec![proof(35)]);
+        let mut cropped = proof(0);
+        cropped.1.material.as_mut().unwrap().offset = 50;
+        let mut mixed = vec![cropped, proof(95)];
+        super::remap_task_proofs(&mut [], &mut mixed, 10, 90, 100, 40);
+        assert!(mixed[0].1.material.is_none());
+        assert_eq!(mixed[1], proof(35));
+    }
+
+    #[tokio::test]
+    async fn bg_p0_stall_visibility_delayed_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _chat) = turn_ctx(
+            dir.path().into(),
+            Arc::new(ScriptedPermission::new([])),
+            empty_policy(),
+        )
+        .await;
+        let mut reads = super::committed_reads(&ctx);
+        let original = Arc::new(tools::StallView::new());
+        reads.sample = Some((0, "A".into(), original.clone()));
+        let delayed = reads.clone();
+        *ctx.current_request_id.lock().unwrap() = Some("B".into());
+        reads.sample = Some((0, "B".into(), Arc::default()));
+        let guard = |r: &super::BatchFileReads| {
+            super::guarded_context(
+                &ctx,
+                &empty_policy(),
+                &CancellationToken::new(),
+                None,
+                tools::ReadGuardPhase::Preview,
+                false,
+                r,
+            )
+        };
+        for _ in 0..2 {
+            let call = guard(&delayed);
+            assert_eq!(call.sampling_request_id.as_deref(), Some("A"));
+            assert!(Arc::ptr_eq(&original, &call.stall_view));
+        }
+        assert_eq!(guard(&reads).sampling_request_id.as_deref(), Some("B"));
+        reads.sample = Some((1, "stale".into(), original));
+        assert!(guard(&reads).sampling_request_id.is_none());
     }
 
     #[tokio::test]
@@ -10150,8 +10771,10 @@ pub(super) mod tests {
             executor_session_id: String::new(),
             change_turn: crate::session::TurnCtx::idle_change_turn(),
             background_task_auto_wake: true,
+            finish_policy: tools::FinishPolicy::InteractiveRoot,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
+            turn_key: None,
             current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,
@@ -10184,6 +10807,53 @@ pub(super) mod tests {
     ) -> (TurnCtx, ChatStateHandle) {
         let (ctx, chat, _rx) = turn_ctx_with_events(cwd, permission, policy).await;
         (ctx, chat)
+    }
+
+    #[tokio::test]
+    async fn bg_p0_stop_contract_nested_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, chat, _rx) = turn_ctx_with_events(
+            dir.path().into(),
+            Arc::new(AtomicPermission::allow_all()),
+            empty_policy(),
+        )
+        .await;
+        ctx.bridge = Arc::new(ToolBridge::mvp().with_tools_config(
+            tools::ToolsConfig::default().with_eager(["tool_search", "tool_call"]),
+        ));
+        let cancel = CancellationToken::new();
+        run_tool_calls(
+            vec![tool_call(
+                "review",
+                "tool_search",
+                r#"{"query":"select:kill_task"}"#,
+            )],
+            &ctx,
+            &cancel,
+        )
+        .await;
+        let args =
+            serde_json::json!({"name":"kill_task","arguments":{"task_id":"/root/worker:b-42"}});
+        let nested = serde_json::json!({"name":"tool_call","arguments":args});
+        run_tool_calls(
+            vec![
+                tool_call("wrapped", "tool_call", &args.to_string()),
+                tool_call("nested", "tool_call", &nested.to_string()),
+            ],
+            &ctx,
+            &cancel,
+        )
+        .await;
+        let history = chat.items().await.unwrap();
+        let rows = tool_results(&history);
+        assert_eq!(rows.len(), 3);
+        assert!(history.iter().any(|row|matches!(row,ConversationItem::ToolResult(r) if r.tool_call_id=="review" && r.content.contains("kill_task") && !r.content.contains("progress_version"))));
+        for (id, msg) in [
+            ("wrapped", "Stop refused"),
+            ("nested", "cannot invoke bridge tool"),
+        ] {
+            assert!(history.iter().any(|row|matches!(row,ConversationItem::ToolResult(r) if r.tool_call_id==id && r.ok==Some(false) && r.content.contains(msg))),"{history:?}");
+        }
     }
 
     #[tokio::test]

@@ -406,10 +406,14 @@ impl NodeActivityLog {
         activity_seq
     }
 
+    fn unread(&self, ev: &ActivityEvent) -> bool {
+        ev.activity_seq > self.cursor
+    }
+
     pub fn peek_unobserved(&self) -> Vec<ActivityEvent> {
         self.events
             .iter()
-            .filter(|ev| ev.activity_seq > self.cursor)
+            .filter(|ev| self.unread(ev))
             .cloned()
             .collect()
     }
@@ -531,9 +535,7 @@ impl NodeActivityLog {
     }
 
     pub fn has_unobserved(&self) -> bool {
-        self.events
-            .last()
-            .is_some_and(|ev| ev.activity_seq > self.cursor)
+        self.events.iter().rev().any(|ev| self.unread(ev))
     }
 
     pub fn notify(&self) -> Arc<Notify> {

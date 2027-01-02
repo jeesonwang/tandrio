@@ -2377,7 +2377,7 @@ fork_turns = "all"
         for text in [&system, &bash.description] {
             assert!(
                 text.contains("Completion will not wake this session")
-                    && text.contains("detach=true")
+                    && !text.contains("detach")
                     && text.contains("30000"),
                 "{text}"
             );
@@ -2388,6 +2388,15 @@ fork_turns = "all"
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bg_contract_legacy_fork() {
+        check_restored_fork(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bg_p1_restore_frozen_pre_handoff_policy() {
+        check_restored_fork(true).await;
+    }
+
+    async fn check_restored_fork(pre_handoff: bool) {
         let dir = tempfile::tempdir().unwrap();
         let (prefix, role) = PROBE_CONFIG_TOML
             .split_once("[subagents.roles.probe_full_all]")
@@ -2405,7 +2414,13 @@ fork_turns = "all"
         let store = SubagentStore::open(&state.root_session_path).unwrap();
         let id = &state.nodes["/root/live_all_full"];
         let path = store.fork_surface_path(id).unwrap();
-        let before = include_bytes!("../fixtures/fork-2e2d3051.json").to_vec();
+        let mut before = include_bytes!("../fixtures/fork-2e2d3051.json").to_vec();
+        if pre_handoff {
+            // Exact frozen parent policy from d5efbe5d. Keep the archived text intact.
+            let mut fixture: serde_json::Value = serde_json::from_slice(&before).unwrap();
+            fixture["effective_system_prompt"] = format!("{}\n- Completion may wake an eligible idle session. Only interactive roots should start long-lived services. Subagents must run work with a definite end.", fixture["effective_system_prompt"].as_str().unwrap()).into();
+            before = serde_json::to_vec(&fixture).unwrap();
+        }
         let transcript = store.directory().join(format!("{id}.jsonl"));
         let raw = std::fs::read_to_string(&transcript).unwrap();
         let start = raw.find(". Host background policy v1.").unwrap();
@@ -2424,7 +2439,7 @@ fork_turns = "all"
         std::fs::write(&transcript, &legacy).unwrap();
         std::fs::write(&path, &before).unwrap();
         for pass in 0..2 {
-            verify(dir.path(), true).await;
+            verify(dir.path(), Some(&old)).await;
             let persisted = std::fs::read_to_string(&transcript).unwrap();
             assert!(!persisted.contains("Host background policy v1."));
             if pass == 0 {
@@ -2492,10 +2507,10 @@ fork_turns = "all"
     }
 
     pub async fn run_verify(raw_dir: &Path) {
-        verify(raw_dir, false).await
+        verify(raw_dir, None).await
     }
 
-    async fn verify(raw_dir: &Path, legacy_fork: bool) {
+    async fn verify(raw_dir: &Path, legacy_fork: Option<&serde_json::Value>) {
         let (
             ws,
             isolated_home,
@@ -2776,7 +2791,7 @@ fork_turns = "all"
             );
             if case_name.ends_with("_all_full") {
                 let bash = reqs[0].tools.iter().find(|s| s.name == "bash").unwrap();
-                assert_eq!(bash.parameters["properties"]["detach"]["type"], "boolean");
+                assert!(bash.parameters["properties"].get("detach").is_none());
                 let contracts = reqs[0].items.iter().filter(|item| {
                     matches!(item, ConversationItem::SystemReminder(r)
                         if r.content.contains("Completion will not wake this session")
@@ -2785,14 +2800,16 @@ fork_turns = "all"
                 assert_eq!(contracts.count(), 1);
             }
             let surface = extract_surface(&reqs[0]);
-            if case_name == "live_all_full" && legacy_fork {
+            if let Some(legacy) = legacy_fork.filter(|_| case_name == "live_all_full") {
                 assert!(reqs[0].items.iter().any(|item| {
                     matches!(item, ConversationItem::SystemReminder(r)
-                        if r.content.contains("detach=true") && r.content.contains("Parent task IDs"))
+                        if r.content.contains("Never submit early")
+                            && r.content.contains("hand them off individually")
+                            && !r.content.contains("retain_task_ids")
+                            && r.content.contains("overrides inherited background and service instructions")
+                            && !r.content.contains("Only interactive roots")
+                            && r.content.contains("Parent task IDs"))
                 }));
-                let legacy: serde_json::Value =
-                    serde_json::from_slice(include_bytes!("../fixtures/fork-2e2d3051.json"))
-                        .unwrap();
                 assert_eq!(
                     surface.0,
                     legacy["effective_system_prompt"].as_str().unwrap()
@@ -2809,22 +2826,28 @@ fork_turns = "all"
                         .map(|s| s["name"].as_str().unwrap())
                         .collect::<Vec<_>>()
                 );
-                let mut bash = reqs[0]
+                let bash = reqs[0]
                     .tools
                     .iter()
                     .find(|s| s.name == "bash")
                     .unwrap()
                     .clone();
-                bash.parameters["properties"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("detach");
                 for key in ["if", "then"] {
                     assert!(bash.parameters.get(key).is_none(), "{key}");
                 }
                 assert_eq!(
-                    serde_json::to_value(bash).unwrap(),
-                    *tools.iter().find(|s| s["name"] == "bash").unwrap()
+                    bash,
+                    tools::ToolBridge::mvp()
+                        .with_background_policy(tools::BackgroundTaskPolicy {
+                            can_background_bash: true,
+                            auto_wake: false,
+                            finish_policy: tools::FinishPolicy::ChildBlock
+                        })
+                        .snapshot()
+                        .get("bash")
+                        .unwrap()
+                        .tool
+                        .definition()
                 );
                 continue;
             }

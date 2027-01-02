@@ -17,7 +17,7 @@ use super::background_finish::BackgroundTurnState;
 use super::background_finish::{
     evaluate, BackgroundAnswer, BackgroundCheck, CheckCause, CheckDecision, CommitAnswer,
     EndTicket, Evidence, InputClaim, InputProbe, InputState, InputTicket, ReportChannel,
-    TaskCheckSnapshot, TurnLimits,
+    TaskAction, TaskCheckSnapshot, TurnLimits,
 };
 use super::client_prompt::ClientSubmission;
 use super::commands::{
@@ -56,6 +56,11 @@ use crate::subagents::{
     CredentialRef, PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings,
     PersistedSessionPolicy, ProviderOrigin, SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
 };
+
+#[path = "handoff_notice.rs"]
+pub(super) mod handoff_notice;
+#[path = "wake.rs"]
+mod wake;
 
 pub(super) const EXTENSION_BUSY: &str = "busy";
 
@@ -179,13 +184,10 @@ pub(crate) fn quarantine_warning(count: usize, session: &str) -> SessionEvent {
 }
 
 fn background_verification_error(reason: protocol::BackgroundReportReason) -> String {
-    use super::background_finish::MAX_BACKGROUND_TASK_REMINDERS_PER_TURN;
     use protocol::BackgroundReportReason::*;
 
     let detail = match reason {
-        ReminderLimit => &format!(
-            "All {MAX_BACKGROUND_TASK_REMINDERS_PER_TURN} reminders for this turn have been used."
-        ),
+        ReminderLimit => "The historical reminder limit was reached.",
         MissingReport => "No new report was provided after reassessment.",
         MaxTurns => "The step limit for this turn was reached.",
         Stationarity => "The limit for repeated tool calls was reached.",
@@ -385,6 +387,7 @@ pub(crate) struct SessionActor {
     local_teardown_done: bool,
     shutdown_report: Option<Result<tools::ShutdownCleanupReport, String>>,
     pub(super) task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
+    pending_wake: Option<wake::Batch>,
     coordinator: Arc<Mutex<super::tasks::SessionTaskCoordinator>>,
     max_turns_exhausted: bool,
     task_turn_ids: HashMap<String, Option<String>>,
@@ -483,6 +486,7 @@ impl SessionActor {
             local_teardown_done: false,
             shutdown_report: None,
             task_event_rx,
+            pending_wake: None,
             coordinator,
             max_turns_exhausted: false,
             task_turn_ids: HashMap::new(),
@@ -648,6 +652,7 @@ impl SessionActor {
                     current_prompt_index,
                     in_synthetic_wake,
                 );
+                self.drain_handoff_notices();
             }
             tools::TaskLifecycleEvent::Completed(complete) => {
                 self.coordinator
@@ -662,6 +667,8 @@ impl SessionActor {
         while let Ok(event) = self.task_event_rx.try_recv() {
             self.handle_task_event_sync(event);
         }
+        // Also cover a missing Started event or a newly attached sink.
+        self.drain_handoff_notices();
     }
 
     async fn handle_task_event(&mut self, event: tools::TaskLifecycleEvent) {
@@ -2103,20 +2110,38 @@ impl SessionActor {
     }
 
     fn background_active(&self, key: &TurnKey, session: &str) -> bool {
+        self.background_admission(key, session, false)
+    }
+
+    // A worker may cancel its own sampler on an internal error. Only an
+    // accepted control operation or tree fence can veto its exit handoff.
+    fn background_admission(&self, key: &TurnKey, session: &str, worker_error: bool) -> bool {
         !self.exit_after_transition
             && self.turn_ctx.executor_session_id == session
             && self.running.as_ref().is_some_and(|run| {
                 run.key == *key
                     && run.frozen.is_none()
                     && run.finished_outcome.is_none()
-                    && !run.turn_cancel.is_cancelled()
+                    && if worker_error {
+                        run.pending.is_none()
+                    } else {
+                        !run.turn_cancel.is_cancelled()
+                    }
                     && run.admission_open
             })
     }
 
     fn check_background_turn(&mut self, request: BackgroundCheck) -> BackgroundAnswer {
+        self.check_background_submission(request, false)
+    }
+
+    fn check_background_submission(
+        &mut self,
+        mut request: BackgroundCheck,
+        worker_error: bool,
+    ) -> BackgroundAnswer {
         let key = request.turn.key.clone();
-        if !self.background_active(&key, &request.session) {
+        if !self.background_admission(&key, &request.session, worker_error) {
             return BackgroundAnswer::Interrupted;
         }
         let Some(inbox) = inbox_probe(&self.turn_ctx, &key) else {
@@ -2150,11 +2175,138 @@ impl SessionActor {
             return BackgroundAnswer::ContinueInput(input);
         }
         self.drain_task_events();
-        let (revision, cut, observation) = task_cut(&self.turn_ctx);
+        let (revision, mut cut, observation) = task_cut(&self.turn_ctx);
+        if self.turn_ctx.finish_policy != tools::FinishPolicy::InteractiveRoot
+            && successful
+            && !refused
+            && request.block_limit_reached
+            && !cut.actions.is_empty()
+        {
+            request
+                .hard_stop
+                .get_or_insert(protocol::BackgroundReportReason::MaxTurns);
+        }
+        if let Some(run) = &self.running {
+            cut.report.handoffs.clone_from(&run.task_handoffs);
+        }
+        // A failed delivery is an abnormal exit even at a batch boundary.
+        // Derive it again on every snapshot, since cleanup may still publish
+        // before the failure commits.
+        let delivery_failure = (request.cleanup_expired && cut.pending_cleanup().is_some())
+            || cut
+                .actions
+                .values()
+                .any(|action| *action == TaskAction::Wait(tools::TaskPhase::Terminal));
+        let normal = !request.batch
+            && !delivery_failure
+            && !refused
+            && request.hard_stop.is_none()
+            && request.channel == ReportChannel::Final;
+        let hard_limit = matches!(
+            request.hard_stop,
+            Some(
+                protocol::BackgroundReportReason::MaxTurns
+                    | protocol::BackgroundReportReason::Stationarity
+            )
+        );
+        if hard_limit {
+            if let Some(run) = &mut self.running {
+                run.limit_on_exit = request.hard_stop;
+            }
+        }
+        let fallback = request.hard_stop.is_some()
+            || delivery_failure
+            || refused
+            || self.abnormal_worker_exit(&key, &request.candidate);
+        let registry = &self.turn_ctx.bridge.tasks;
+        if self.turn_ctx.finish_policy == tools::FinishPolicy::ChildBlock {
+            let final_text = match &request.candidate {
+                TurnOutcome::Completed { final_text }
+                    if normal && !final_text.trim().is_empty() =>
+                {
+                    Some(final_text.as_str())
+                }
+                _ => None,
+            };
+            if final_text.is_some() || fallback {
+                if let Some((transfer, receipt)) = cut.next_handoff(
+                    registry,
+                    final_text,
+                    &key,
+                    &self.turn_ctx.executor_session_id,
+                    input.inbox.receiver.as_ref(),
+                    hard_limit,
+                ) {
+                    let mut report = protocol::BackgroundTaskReport::default();
+                    report.handoffs.push(receipt);
+                    // The transfer ticket is provisional. Carry the path
+                    // used for this item's capability recheck, while leaving
+                    // the final outcome to the fresh post-transfer snapshot.
+                    let frozen = Arc::new(FrozenTurn {
+                        key,
+                        candidate: if fallback && successful {
+                            TurnOutcome::Empty
+                        } else {
+                            request.candidate
+                        },
+                        report: report.for_owner(&input.inbox.owner).map(Arc::new),
+                        vetoed_through: request.turn.vetoed,
+                        original_stop: request.hard_stop,
+                    });
+                    return BackgroundAnswer::Ready(EndTicket {
+                        transfer: Some(transfer),
+                        input,
+                        revision,
+                        observation,
+                        frozen,
+                    });
+                }
+            }
+        } else if self.turn_ctx.finish_policy == tools::FinishPolicy::InteractiveRoot
+            && !request.batch
+            && !refused
+            && successful
+        {
+            let current = cut.retention_offer(registry);
+            if (!current.is_empty() || !request.turn.offered.is_empty())
+                && current.len() == cut.actions.len()
+            {
+                let answer = match &request.candidate {
+                    TurnOutcome::Completed { final_text }
+                        if request.channel == ReportChannel::Final =>
+                    {
+                        super::background_finish::retention_answer(
+                            final_text,
+                            &request.turn.offered,
+                            &current,
+                        )
+                    }
+                    _ => Err("The retention reply was missing or incomplete."),
+                };
+                match answer {
+                    Ok(text) if request.hard_stop.is_none() => {
+                        request.candidate = TurnOutcome::Completed { final_text: text };
+                        cut.report.retained_task_ids = current;
+                        cut.actions.clear();
+                    }
+                    Err(reason) => cut.retry_reason = Some(reason.into()),
+                    _ => {}
+                }
+            }
+        }
+        if request.block_limit_reached
+            && !refused
+            && successful
+            && (!cut.actions.is_empty() || cut.retry_reason.is_some())
+        {
+            request
+                .hard_stop
+                .get_or_insert(protocol::BackgroundReportReason::MaxTurns);
+        }
         let cause = match (request.batch, request.hard_stop) {
-            (Some(_), Some(reason)) => CheckCause::HardLimit(reason),
-            (Some(no_progress), None) => CheckCause::Batch { no_progress },
-            (None, _) => CheckCause::Finish {
+            (true, Some(reason)) => CheckCause::HardLimit(reason),
+            (true, None) => CheckCause::Batch,
+            (false, _) => CheckCause::Finish {
                 sample: request.sample,
                 final_text: match &request.candidate {
                     TurnOutcome::Completed { final_text }
@@ -2167,19 +2319,24 @@ impl SessionActor {
             },
         };
         // Refusal is an independent provider stop, not a delivery failure or
-        // an exhausted reminder budget. Use the same cut as the end ticket.
+        // a hard limit. Use the same cut as the end ticket.
         let refusal_blocked = refused && !cut.actions.is_empty();
         let decision = if refusal_blocked
             || (matches!(request.candidate, TurnOutcome::Error { .. }) && cut.actions.is_empty())
         {
             CheckDecision::Allow
+        } else if request.cleanup_expired
+            && request.hard_stop.is_none()
+            && cut.pending_cleanup().is_some()
+        {
+            CheckDecision::Error(protocol::BackgroundReportReason::DeliveryError)
         } else if successful || request.hard_stop.is_some() {
             evaluate(
                 &request.turn,
                 &cut,
                 &cause,
                 &TurnLimits {
-                    background_task_auto_wake: self.turn_ctx.background_task_auto_wake,
+                    finish_policy: self.turn_ctx.finish_policy,
                     intervening: false,
                     hard_stop: request.hard_stop,
                 },
@@ -2194,7 +2351,7 @@ impl SessionActor {
                 } else {
                     None
                 };
-                if reminder.is_some() && request.batch.is_none() {
+                if reminder.is_some() && !request.batch {
                     input.veto = Some(request.sample);
                 }
                 return BackgroundAnswer::ContinueWithEvidence(Box::new(Evidence {
@@ -2214,7 +2371,26 @@ impl SessionActor {
                     .into(),
             }
         } else if let Some(reason) = reason {
-            let diagnostic = background_verification_error(reason);
+            let mut diagnostic = background_verification_error(reason);
+            if reason == protocol::BackgroundReportReason::DeliveryError {
+                for entry in &report.unresolved {
+                    // Delivery and observation remain possible for confirmed
+                    // wait errors and for recovered failures with host notices.
+                    let Some(TaskAction::Wait(phase)) = cut.actions.get(&entry.task_id) else {
+                        continue;
+                    };
+                    let terminal = *phase == tools::TaskPhase::Terminal;
+                    if terminal || (request.cleanup_expired && entry.cleanup_unconfirmed) {
+                        let record = self.turn_ctx.bridge.tasks.record_snapshot(&entry.task_id);
+                        super::background_finish::append_unverified(
+                            &mut diagnostic,
+                            &entry.task_id,
+                            record.as_ref(),
+                            !terminal,
+                        );
+                    }
+                }
+            }
             match request.candidate {
                 TurnOutcome::Error { message } => TurnOutcome::Error {
                     message: format!("{message}\n{diagnostic}"),
@@ -2233,10 +2409,7 @@ impl SessionActor {
         let frozen = Arc::new(FrozenTurn {
             key,
             candidate,
-            report: (!self.turn_ctx.background_task_auto_wake)
-                .then(|| report.for_owner(&input.inbox.owner))
-                .flatten()
-                .map(Arc::new),
+            report: report.for_owner(&input.inbox.owner).map(Arc::new),
             vetoed_through: if refusal_blocked || reason.is_some() {
                 Some(request.sample)
             } else {
@@ -2245,6 +2418,7 @@ impl SessionActor {
             original_stop: request.hard_stop,
         });
         BackgroundAnswer::Ready(EndTicket {
+            transfer: None,
             input,
             revision,
             observation,
@@ -2253,13 +2427,22 @@ impl SessionActor {
     }
 
     fn commit_background_turn(&mut self, ticket: EndTicket) -> CommitAnswer {
+        self.commit_background_submission(ticket, false)
+    }
+
+    fn commit_background_submission(
+        &mut self,
+        ticket: EndTicket,
+        worker_error: bool,
+    ) -> CommitAnswer {
         let EndTicket {
+            transfer,
             input,
             revision,
             observation,
             frozen,
         } = ticket;
-        if !self.background_active(&input.key, &input.session) {
+        if !self.background_admission(&input.key, &input.session, worker_error) {
             return CommitAnswer::Interrupted;
         }
         self.drain_task_events();
@@ -2267,13 +2450,77 @@ impl SessionActor {
             return CommitAnswer::Retry;
         }
         let mut result = CommitAnswer::Interrupted;
+        if let Some(ticket) = &transfer {
+            let registry = &self.turn_ctx.bridge.tasks;
+            let context = match &frozen.candidate {
+                TurnOutcome::Completed { final_text } if frozen.original_stop.is_none() => {
+                    registry.service_context(final_text)
+                }
+                _ => registry.fallback_context(),
+            };
+            if ticket.recheck_receiver().is_err()
+                || context.is_none_or(|(dir, from)| {
+                    from != ticket.from
+                        || frozen
+                            .report
+                            .as_ref()
+                            .and_then(|r| r.handoffs.first())
+                            .is_none_or(|receipt| {
+                                dir.receiver(&receipt.task.task_id, &from).as_ref()
+                                    != Some(&ticket.to)
+                            })
+                })
+            {
+                return CommitAnswer::Retry;
+            }
+        }
         let drainer = self.turn_ctx.inbox_drainer.clone();
         with_inbox(&drainer, &input.key, |current| {
-            if current != input.inbox {
+            if current != input.inbox
+                || transfer
+                    .as_ref()
+                    .is_some_and(|batch| current.receiver.as_ref() != Some(&batch.to))
+            {
                 result = CommitAnswer::Retry;
                 return;
             }
             if let Some(run) = self.running.as_mut() {
+                if let Some(ticket) = &transfer {
+                    let Some(receipt) = frozen.report.as_ref().and_then(|r| r.handoffs.first())
+                    else {
+                        return;
+                    };
+                    let registry = &self.turn_ctx.bridge.tasks;
+                    ticket.set_takeover_turn_at_commit(current.takeover_turn.clone());
+                    let ok = ticket.commit_at(registry, revision, || {
+                        run.frozen.is_none()
+                            && run.key == input.key
+                            && if worker_error {
+                                run.pending.is_none()
+                            } else {
+                                !run.turn_cancel.is_cancelled()
+                            }
+                    });
+                    result = match ok {
+                        Ok(()) => {
+                            run.task_handoffs.push(receipt.clone());
+                            CommitAnswer::Transferred(frozen.original_stop)
+                        }
+                        Err(tools::TransferError::LogAdvanced) => {
+                            // Keep this item's log and obligation at source.
+                            // bind_stop_request clears this exclusion only on
+                            // a fresh model submission, never on a cut retry.
+                            ticket.decline();
+                            CommitAnswer::Deferred
+                        }
+                        Err(tools::TransferError::Storage) => {
+                            ticket.decline();
+                            CommitAnswer::Retry
+                        }
+                        Err(_) => CommitAnswer::Retry,
+                    };
+                    return;
+                }
                 result = Self::freeze_at_revision(
                     &self.turn_ctx,
                     run,
@@ -3709,6 +3956,11 @@ impl SessionActor {
             .pending_approval_guidance
             .begin_turn(&self.turn_ctx.execution_owner_for_turn(&prompt_id));
         self.active_turn_for_drop = Some(prompt_id.clone());
+        // A user/agent turn admitted before a deferred wake already has its
+        // committed notices. Pending stalls are consumed only on submission.
+        if let Some(batch) = &mut self.pending_wake {
+            batch.absorb_notices();
+        }
         let key = TurnKey {
             prompt_id: prompt_id.clone(),
             generation,
@@ -3751,6 +4003,8 @@ impl SessionActor {
             admission_open: true,
             injection_closed: false,
             frozen: None,
+            task_handoffs: Vec::new(),
+            limit_on_exit: None,
             runtime_generation: self
                 .turn_ctx
                 .inbox_drainer
@@ -3965,132 +4219,6 @@ impl SessionActor {
             .unwrap()
             .set_auto_wake_suppressed(false);
         flush_turn_notices(&self.turn_ctx).await;
-    }
-
-    async fn maybe_trigger_synthetic_wake(&mut self) {
-        if self.sampler_gate_closed()
-            || self.waiting_user
-            || !self.queued.is_empty()
-            || self.queue_edit_hold.is_some()
-            || self.cancel_episode.is_some()
-            || self.exit_after_transition
-            || self.shutdown_finished
-            || self.local_teardown_done
-            || !self.shutdown_replies.is_empty()
-            || !self.shutdown_with_report_replies.is_empty()
-            || !self.turn_ctx.background_task_auto_wake
-            || self.max_turns_exhausted()
-        {
-            return;
-        }
-
-        self.drain_task_events();
-        if !self.coordinator.lock().unwrap().has_pending_for_wake() {
-            return;
-        }
-
-        let turn_id = format!("wake-{}", uuid::Uuid::now_v7());
-        let request = TurnRequest::BackgroundWake;
-        let Ok(queue) = self.prepare_queue_change(Some((&turn_id, &request, false, false)), false)
-        else {
-            return;
-        };
-        let Ok(completion) = self.turn_ctx.events.prepare_completion(&turn_id) else {
-            return;
-        };
-        let generation = self.allocate_turn_generation();
-        let chat = self.turn_ctx.chat.clone();
-        let _delivery = chat.lock_task_delivery().await;
-        let reservation = self.coordinator.lock().unwrap().reserve_wake_batch();
-        let Some((draft, task_ids)) = reservation else {
-            return;
-        };
-        let delivery_id = draft.delivery_id.clone();
-        let event = SessionEvent::BackgroundWakeStarted {
-            turn_id: turn_id.clone(),
-            task_ids: task_ids.clone(),
-        };
-        let mut failure = None;
-        let start =
-            match self
-                .turn_ctx
-                .events
-                .prepare_turn_start(&turn_id, generation, event, &mut failure)
-            {
-                Ok(start) if start.can_bind_start(&turn_id, generation) => start,
-                _ => {
-                    self.coordinator
-                        .lock()
-                        .unwrap()
-                        .rollback_reservation(&task_ids, &delivery_id);
-                    return;
-                }
-            };
-        match self
-            .turn_ctx
-            .chat
-            .append_background_task_notice(draft)
-            .await
-        {
-            Ok(receipt) => {
-                let mut anchor = self
-                    .coordinator
-                    .lock()
-                    .unwrap()
-                    .last_committed_prompt_index();
-                if anchor.is_none() {
-                    anchor = match self.turn_ctx.chat.items().await {
-                        Ok(items) => chat::rewind::indexed_prompt_indices(&items).last().copied(),
-                        Err(_) => chat::rewind::load_points(&self.turn_ctx.rewind.points_path())
-                            .await
-                            .ok()
-                            .and_then(|pts| pts.last().map(|point| point.prompt_index)),
-                    };
-                    if let Some(idx) = anchor {
-                        self.coordinator
-                            .lock()
-                            .unwrap()
-                            .set_last_committed_prompt_index(Some(idx));
-                    }
-                }
-                self.commit_queue_change(queue);
-                let (dummy_tx, _) = oneshot::channel();
-                let started = self.start_turn_input_with_wake(
-                    turn_id,
-                    TurnStart {
-                        request,
-                        persisted_prompt_index: anchor,
-                    },
-                    dummy_tx,
-                    Some((generation, start)),
-                );
-                let mut coordinator = self.coordinator.lock().unwrap();
-                if started {
-                    completion.commit();
-                    coordinator.commit_batch_delivered(
-                        &receipt.task_ids,
-                        &receipt.delivery_id,
-                        receipt.notice_seq,
-                        anchor,
-                        &self.turn_ctx.bridge.tasks,
-                    );
-                } else {
-                    // Retrying the same delivery ID reuses the persisted notice.
-                    coordinator.rollback_reservation(&task_ids, &delivery_id);
-                }
-                drop(coordinator);
-                self.publish_queue_state();
-            }
-            Err(err) => {
-                self.coordinator
-                    .lock()
-                    .unwrap()
-                    .rollback_reservation(&task_ids, &delivery_id);
-                let _ = self.turn_ctx.events.send(SessionEvent::Error {
-                    message: format!("failed to append background task notice: {err}"),
-                });
-            }
-        }
     }
 
     fn steer_insert_index(&self) -> usize {
@@ -4748,6 +4876,7 @@ impl SessionActor {
         &mut self,
         turn_id: String,
         respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
+        _command_pause: tools::CommandPause,
     ) {
         if let Some(index) = self.queued_subagent_turn(&turn_id) {
             self.cancel_queued_subagent_turn(index);
@@ -5024,20 +5153,21 @@ impl SessionActor {
         if !coordinator.matches_version(observation) {
             return CommitAnswer::Retry;
         }
+        let freeze = || {
+            if run.key != frozen.key
+                || run.frozen.is_some()
+                || (!exiting && run.turn_cancel.is_cancelled())
+            {
+                return CommitAnswer::Interrupted;
+            }
+            run.injection_closed = true;
+            run.admission_open = false;
+            run.frozen = Some(frozen.clone());
+            CommitAnswer::Committed(frozen.clone())
+        };
         ctx.bridge
             .tasks
-            .if_revision(revision, || {
-                if run.key != frozen.key
-                    || run.frozen.is_some()
-                    || (!exiting && run.turn_cancel.is_cancelled())
-                {
-                    return CommitAnswer::Interrupted;
-                }
-                run.injection_closed = true;
-                run.admission_open = false;
-                run.frozen = Some(frozen.clone());
-                CommitAnswer::Committed(frozen.clone())
-            })
+            .if_revision(revision, freeze)
             .unwrap_or(CommitAnswer::Retry)
     }
 
@@ -5063,28 +5193,34 @@ impl SessionActor {
             }
         };
         let vetoed_through = run.vetoed_through;
+        let handoffs = run.task_handoffs.clone();
+        let original_stop = run.limit_on_exit;
         let freeze = |owner: Option<&str>, cut: TaskCheckSnapshot| {
             let mut candidate = candidate.clone();
-            let report = owner
-                .filter(|_| !ctx.background_task_auto_wake)
-                .and_then(|owner| {
-                    let mut report = cut.report;
-                    if ctx.events.budget_failed() && !report.unresolved.is_empty() {
-                        if let TurnOutcome::Error { message } = &mut candidate {
-                            let reason = protocol::BackgroundReportReason::ContextLimit;
-                            message.push('\n');
-                            message.push_str(&background_verification_error(reason));
-                            report.reason = Some(reason);
-                        }
+            let report = owner.and_then(|owner| {
+                let mut report = cut.report;
+                report.handoffs.clone_from(&handoffs);
+                report.reason = original_stop;
+                if original_stop.is_none()
+                    && ctx.finish_policy.blocks()
+                    && ctx.events.budget_failed()
+                    && !report.unresolved.is_empty()
+                {
+                    if let TurnOutcome::Error { message } = &mut candidate {
+                        let reason = protocol::BackgroundReportReason::ContextLimit;
+                        message.push('\n');
+                        message.push_str(&background_verification_error(reason));
+                        report.reason = Some(reason);
                     }
-                    report.for_owner(owner).map(Arc::new)
-                });
+                }
+                report.for_owner(owner).map(Arc::new)
+            });
             Arc::new(FrozenTurn {
                 key: key.clone(),
                 candidate,
                 report,
                 vetoed_through,
-                original_stop: None,
+                original_stop,
             })
         };
         let mut probe = None;
@@ -5143,6 +5279,84 @@ impl SessionActor {
         }
     }
 
+    // An approval denial with guidance continues the delegation in the same
+    // child. Leave its tasks there and let settlement consume the guidance.
+    // Sampling interruptions and pending questions are not worker failures.
+    fn abnormal_worker_exit(&self, key: &TurnKey, outcome: &TurnOutcome) -> bool {
+        match outcome {
+            TurnOutcome::Error { .. } | TurnOutcome::RejectedInteraction { .. } => true,
+            TurnOutcome::PermissionDenied => {
+                let owner = self.turn_ctx.execution_owner_for_turn(&key.prompt_id);
+                self.turn_ctx
+                    .pending_approval_guidance
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry
+                    .as_ref()
+                    .is_none_or(|(stored, _)| stored != &owner)
+            }
+            _ => false,
+        }
+    }
+
+    // Errors may escape before the worker reaches its normal boundary (e.g.
+    // sampler errors or a panic). The actor still owns admission at this point.
+    async fn handoff_failed_worker(&mut self, key: &TurnKey, outcome: &TurnOutcome) {
+        use protocol::BackgroundReportReason as Reason;
+        let stop = match outcome {
+            TurnOutcome::MaxTurnsReached { .. } => Some(Reason::MaxTurns),
+            TurnOutcome::StationarityEnded => Some(Reason::Stationarity),
+            _ if self.abnormal_worker_exit(key, outcome) => {
+                self.running.as_ref().and_then(|run| run.limit_on_exit)
+            }
+            _ => return,
+        };
+        let deadline = tokio::time::Instant::now() + tools::SHUTDOWN_BUDGET;
+        while self.background_admission(key, &self.turn_ctx.executor_session_id, true) {
+            let state = super::background_finish::BackgroundTurnState::new(key.clone());
+            let check = BackgroundCheck::finish(&self.turn_ctx, state, 0, outcome.clone(), stop);
+            let BackgroundAnswer::Ready(ticket) = self.check_background_submission(check, true)
+            else {
+                break;
+            };
+            let Some(transfer) = ticket.transfer.clone() else {
+                break;
+            };
+            match tokio::time::timeout_at(deadline, transfer.prepare()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    transfer.decline();
+                    continue;
+                }
+                Err(_) => break,
+            }
+            match self.commit_background_submission(ticket, true) {
+                CommitAnswer::Transferred(_) => self.publish_task_transfer(&transfer).await,
+                CommitAnswer::Deferred | CommitAnswer::Retry
+                    if tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::task::yield_now().await
+                }
+                _ => break,
+            }
+        }
+    }
+
+    async fn publish_task_transfer(&self, transfer: &tools::TransferReservation) {
+        for attempt in 0..2 {
+            if transfer.publish().await.is_ok() {
+                return;
+            }
+            if attempt == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let _=self.turn_ctx.events.send(SessionEvent::Notice {
+            text:format!("Task handoff {} committed. Durable publication failed twice. Check the current owner in /tasks.",transfer.commit_id),
+        });
+    }
+
     async fn handle_turn_finished(&mut self, finished: TurnFinished) -> bool {
         let TurnFinished {
             key,
@@ -5156,18 +5370,81 @@ impl SessionActor {
         if run.key != key || run.finished_outcome.is_some() {
             return false;
         }
+        if self.turn_ctx.finish_policy == tools::FinishPolicy::ChildBlock
+            && run.frozen.is_none()
+            && run.pending.is_none()
+        {
+            if matches!(outcome, TurnOutcome::PermissionDenied) {
+                // Seal this owner's guidance before selecting the exit path.
+                self.turn_ctx
+                    .pending_approval_guidance
+                    .close_turn(&self.turn_ctx.execution_owner_for_turn(&key.prompt_id));
+            }
+            self.handoff_failed_worker(&key, &outcome).await;
+        }
         self.drain_task_events();
         let run = self
             .running
             .as_mut()
             .expect("matching running turn checked above");
         let was_open = run.admission_open;
+        // A buffered retention reply is checked before the user-visible row is
+        // persisted. Only acknowledge it when that write also succeeded.
+        if let Some(frozen) = &run.frozen {
+            if let Some(report) = frozen
+                .report
+                .as_ref()
+                .filter(|r| !r.retained_task_ids.is_empty())
+            {
+                if matches!(&outcome, TurnOutcome::Completed { .. })
+                    && worker_error.is_none()
+                    && checkpoint_error.is_none()
+                {
+                    self.turn_ctx
+                        .bridge
+                        .tasks
+                        .mark_retained(&report.retained_task_ids);
+                } else {
+                    let mut failed = (**report).clone();
+                    failed.retained_task_ids.clear();
+                    failed.reason = Some(protocol::BackgroundReportReason::DeliveryError);
+                    let candidate = match &outcome {
+                        TurnOutcome::Completed { .. } => TurnOutcome::Error {
+                            message: "Retention reply could not be persisted".into(),
+                        },
+                        _ => outcome.clone(),
+                    };
+                    run.frozen = Some(Arc::new(FrozenTurn {
+                        key: frozen.key.clone(),
+                        candidate,
+                        report: Some(Arc::new(failed)),
+                        vetoed_through: frozen.vetoed_through,
+                        original_stop: frozen.original_stop,
+                    }));
+                }
+            }
+        }
         let frozen = Self::freeze_worker_exit(&self.turn_ctx, run, outcome);
         if was_open {
             self.publish_queue_state();
         }
         let mut outcome = frozen.candidate.clone();
         for error in worker_error.into_iter().chain(checkpoint_error) {
+            if frozen
+                .report
+                .as_ref()
+                .is_some_and(|report| !report.handoffs.is_empty())
+            {
+                // The owner's obligations have already changed. Surface a
+                // late maintenance failure without rewriting that decision.
+                tracing::warn!(%error,"post-handoff finalization failed");
+                let _ = self.turn_ctx.events.send(SessionEvent::Notice {
+                    text: format!(
+                        "Task handoff committed. Turn cleanup reported an error: {error}"
+                    ),
+                });
+                continue;
+            }
             match &mut outcome {
                 TurnOutcome::Completed { .. } | TurnOutcome::Empty => {
                     outcome = TurnOutcome::Error { message: error }
@@ -5339,10 +5616,11 @@ impl SessionActor {
                     self.handle_cancel(drop_queue, quiet_drop, respond_to);
                 }
                 SessionCommand::InterruptAgent {
+                    command_pause,
                     turn_id,
                     respond_to,
                 } => {
-                    self.handle_agent_interrupt(turn_id, respond_to);
+                    self.handle_agent_interrupt(turn_id, respond_to, command_pause);
                 }
                 SessionCommand::CancelTurn {
                     expected_turn_id,
@@ -5535,6 +5813,70 @@ impl SessionActor {
             .frozen
             .take()
             .expect("finished outcome always follows turn closure");
+        // The report and candidate were committed before cleanup. Only
+        // enrich the published failure with the subsequent registry facts.
+        let mut outcome = outcome;
+        let hard_limit = matches!(
+            frozen.original_stop,
+            Some(
+                protocol::BackgroundReportReason::MaxTurns
+                    | protocol::BackgroundReportReason::Stationarity
+            )
+        ) || matches!(
+            outcome,
+            TurnOutcome::MaxTurnsReached { .. } | TurnOutcome::StationarityEnded
+        );
+        let child_error = self.turn_ctx.finish_policy == tools::FinishPolicy::ChildBlock
+            && self.abnormal_worker_exit(&frozen.key, &frozen.candidate);
+        if (hard_limit || child_error)
+            && !self.exit_after_transition
+            && matches!(
+                pending,
+                PendingTurnTransition::TerminalError | PendingTurnTransition::Finish
+            )
+        {
+            let tasks = &self.turn_ctx.bridge.tasks;
+            let cleanup = if hard_limit {
+                tasks
+                    .cleanup_turn(
+                        &self.turn_ctx.executor_session_id,
+                        &frozen.key.prompt_id,
+                        frozen.key.generation,
+                        tools::SHUTDOWN_BUDGET,
+                    )
+                    .await
+            } else {
+                tasks
+                    .cleanup_owner(&self.turn_ctx.executor_session_id, tools::SHUTDOWN_BUDGET)
+                    .await
+            };
+            if let (Some(report), TurnOutcome::Error { message }) = (&frozen.report, &mut outcome) {
+                for entry in &report.unresolved {
+                    // Never override the deadline evidence frozen at the cut
+                    // with a late cleanup result, or print it a second time.
+                    if report.reason == Some(protocol::BackgroundReportReason::DeliveryError)
+                        && (entry.cleanup_unconfirmed
+                            || entry.phase == Some(protocol::BackgroundReportPhase::Terminal))
+                    {
+                        continue;
+                    }
+                    let record = tasks.record_snapshot(&entry.task_id);
+                    let timed_out = cleanup.timed_out
+                        && cleanup
+                            .cleanup_unconfirmed_task_ids
+                            .contains(&entry.task_id)
+                        && record
+                            .as_ref()
+                            .is_none_or(|snap| snap.phase != tools::TaskPhase::Terminal);
+                    super::background_finish::append_unverified(
+                        message,
+                        &entry.task_id,
+                        record.as_ref(),
+                        timed_out,
+                    );
+                }
+            }
+        }
         let finalized = self.finalize_turn(frozen, outcome);
         let outcome = finalized.outcome.clone();
         if !run.is_synthetic_wake {
@@ -6768,7 +7110,10 @@ impl SessionActor {
             skills: self.turn_ctx.extensions.skills_config(),
             discovery_roots: self.turn_ctx.extensions.discovery_roots(),
             auto_compact_threshold_percent: self.turn_ctx.sampler.auto_compact_threshold_percent(),
-            max_turns: self.turn_ctx.max_turns.unwrap_or(100),
+            max_turns: self
+                .turn_ctx
+                .max_turns
+                .unwrap_or(super::background_finish::DEFAULT_CHILD_MAX_TURNS),
             route: PersistedRouteSettings::from_route(route, self.stored_thinking()),
             provider: ConfigRef {
                 source: ConfigSourceRef::Ephemeral,
@@ -7940,16 +8285,18 @@ impl SessionActor {
                 self.handle_cancel(drop_queue, quiet_drop, respond_to);
             }
             SessionCommand::InterruptAgent {
+                command_pause,
                 turn_id,
                 respond_to,
             } => {
                 if self.committing_prompt.is_some() {
                     self.deferred.push_back(SessionCommand::InterruptAgent {
+                        command_pause,
                         turn_id,
                         respond_to,
                     });
                 } else {
-                    self.handle_agent_interrupt(turn_id, respond_to);
+                    self.handle_agent_interrupt(turn_id, respond_to, command_pause);
                 }
             }
             SessionCommand::CancelTurn {
@@ -9674,10 +10021,11 @@ impl SessionActor {
                 None
             }
             Some(SessionCommand::InterruptAgent {
+                command_pause,
                 turn_id,
                 respond_to,
             }) => {
-                self.handle_agent_interrupt(turn_id, respond_to);
+                self.handle_agent_interrupt(turn_id, respond_to, command_pause);
                 None
             }
             Some(SessionCommand::CancelTurn {
@@ -10094,10 +10442,8 @@ impl SessionActor {
         let (report, bind, origin, rewound_skills) = loop {
             tokio::select! {
                 finished = &mut work => break finished,
-                task_event = self.task_event_rx.recv() => {
-                    if let Some(event) = task_event {
-                        self.handle_task_event_sync(event);
-                    }
+                Some(event) = self.task_event_rx.recv() => {
+                    self.handle_task_event_sync(event);
                 }
                 cmd = self.mailbox.recv(), if !nested.shutting_down => match cmd {
                     Some(SessionCommand::SubmitConfig { change, cancel, respond_to }) => {
@@ -10235,10 +10581,11 @@ impl SessionActor {
                         self.handle_nested_cancel(&mut nested, drop_queue, quiet_drop, respond_to);
                     }
                     Some(SessionCommand::InterruptAgent {
+                        command_pause,
                         turn_id,
                         respond_to,
                     }) => {
-                        self.handle_agent_interrupt(turn_id, respond_to);
+                        self.handle_agent_interrupt(turn_id, respond_to, command_pause);
                     }
                     Some(SessionCommand::CancelTurn {
                         expected_turn_id,
@@ -10617,10 +10964,8 @@ impl SessionActor {
         let result = loop {
             tokio::select! {
                 result = &mut work => break result,
-                task_event = self.task_event_rx.recv() => {
-                    if let Some(event) = task_event {
-                        self.handle_task_event_sync(event);
-                    }
+                Some(event) = self.task_event_rx.recv() => {
+                    self.handle_task_event_sync(event);
                 }
                 cmd = self.mailbox.recv(), if !nested.shutting_down => {
                     if let Some(remaining) = self
@@ -10824,6 +11169,11 @@ impl SessionActor {
         let _ = self.note_runtime_windows(false);
         let mut windows_open = true;
         let mut stop = false;
+        // Keep the subscription across mailbox work. notify_waiters does not
+        // retain a permit for a subscription created after the alert.
+        let alerts = self.turn_ctx.bridge.tasks.stall_notify();
+        let mut stalled = std::pin::pin!(alerts.notified());
+        self.maybe_trigger_synthetic_wake().await;
         loop {
             if self.client_insert_pending {
                 self.drain_pending_client_insert().await;
@@ -10848,10 +11198,17 @@ impl SessionActor {
                         }
                         continue;
                     }
-                    task_event = self.task_event_rx.recv() => {
-                        if let Some(event) = task_event {
-                            self.handle_task_event(event).await;
-                        }
+                    Some(event) = self.task_event_rx.recv() => {
+                        self.handle_task_event(event).await;
+                        continue;
+                    }
+                    _ = &mut stalled => {
+                        stalled.set(alerts.notified());
+                        self.maybe_trigger_synthetic_wake().await;
+                        continue;
+                    }
+                    _ = tokio::task::yield_now(), if self.wake_ready() => {
+                        self.maybe_trigger_synthetic_wake().await;
                         continue;
                     }
                     changed = windows.changed(), if windows_open => {
@@ -11084,10 +11441,11 @@ impl SessionActor {
                     self.handle_cancel(drop_queue, quiet_drop, respond_to);
                 }
                 Some(SessionCommand::InterruptAgent {
+                    command_pause,
                     turn_id,
                     respond_to,
                 }) => {
-                    self.handle_agent_interrupt(turn_id, respond_to);
+                    self.handle_agent_interrupt(turn_id, respond_to, command_pause);
                 }
                 Some(SessionCommand::CancelTurn {
                     expected_turn_id,
@@ -11170,7 +11528,14 @@ impl SessionActor {
                 }
                 Some(SessionCommand::CommitBackgroundTurn { ticket, respond_to }) => {
                     if !respond_to.is_closed() {
-                        let _ = respond_to.send(self.commit_background_turn(*ticket));
+                        let transfer = ticket.transfer.clone();
+                        let answer = self.commit_background_turn(*ticket);
+                        if let Some(transfer) =
+                            transfer.filter(|_| matches!(answer, CommitAnswer::Transferred(_)))
+                        {
+                            self.publish_task_transfer(&transfer).await;
+                        }
+                        let _ = respond_to.send(answer);
                     }
                 }
                 Some(SessionCommand::ClaimBackgroundInput { input, respond_to }) => {
@@ -12019,7 +12384,7 @@ pub(super) struct InputNoticeFlush {
 pub(super) async fn flush_turn_notices(ctx: &super::TurnCtx) {
     let fixed = {
         let c = ctx.tasks_coordinator.lock().unwrap();
-        if ctx.background_task_auto_wake {
+        if !ctx.finish_policy.blocks() {
             c.pending_tasks()
         } else {
             c.input_tasks()
@@ -12028,7 +12393,7 @@ pub(super) async fn flush_turn_notices(ctx: &super::TurnCtx) {
     if fixed.is_empty() {
         return;
     }
-    let budget = if ctx.background_task_auto_wake {
+    let budget = if !ctx.finish_policy.blocks() {
         super::tasks::DEFAULT_MAX_NOTICE_BYTES
     } else {
         ctx.events.budget().map_or(usize::MAX, |b| {
@@ -12036,15 +12401,7 @@ pub(super) async fn flush_turn_notices(ctx: &super::TurnCtx) {
             s.max_bytes.saturating_sub(s.bytes)
         })
     };
-    let report = flush_input_notices(
-        &ctx.tasks_coordinator,
-        &ctx.chat,
-        &ctx.bridge.tasks,
-        fixed,
-        budget,
-        ctx.background_task_auto_wake,
-    )
-    .await;
+    let report = dispatch_task_notices(ctx, fixed, budget, !ctx.finish_policy.blocks()).await;
     let reason = match report.stop {
         NoticeFlush::WriteFailed {
             delivery_id,
@@ -12074,15 +12431,7 @@ pub(super) async fn flush_required_notices(
         let s = b.snapshot();
         s.max_bytes.saturating_sub(s.bytes)
     });
-    let report = flush_input_notices(
-        &ctx.tasks_coordinator,
-        &ctx.chat,
-        &ctx.bridge.tasks,
-        ids,
-        budget,
-        false,
-    )
-    .await;
+    let report = dispatch_task_notices(ctx, ids, budget, false).await;
     match report.stop {
         NoticeFlush::WriteFailed { error, .. } => Err(TurnOutcome::Error {
             message: format!("failed to append background task notice: {error}"),
@@ -12094,18 +12443,62 @@ pub(super) async fn flush_required_notices(
     }
 }
 
+async fn dispatch_task_notices(
+    ctx: &TurnCtx,
+    ids: Vec<String>,
+    budget: usize,
+    interactive_root: bool,
+) -> InputNoticeFlush {
+    flush_notice_batches(
+        &ctx.tasks_coordinator,
+        &ctx.chat,
+        &ctx.bridge.tasks,
+        ids,
+        budget,
+        interactive_root,
+        true,
+    )
+    .await
+}
+
+/// Exercise the first attempt in isolation, e.g. to reopen a failed writer
+/// before the second attempt.
+#[cfg(test)]
 pub(super) async fn flush_input_notices(
+    coordinator: &Mutex<super::tasks::SessionTaskCoordinator>,
+    chat: &chat::ChatStateHandle,
+    tasks: &tools::TaskRegistry,
+    fixed: Vec<String>,
+    budget: usize,
+    interactive_root: bool,
+) -> InputNoticeFlush {
+    flush_notice_batches(
+        coordinator,
+        chat,
+        tasks,
+        fixed,
+        budget,
+        interactive_root,
+        false,
+    )
+    .await
+}
+
+async fn flush_notice_batches(
     coordinator: &Mutex<super::tasks::SessionTaskCoordinator>,
     chat: &chat::ChatStateHandle,
     tasks: &tools::TaskRegistry,
     mut fixed: Vec<String>,
     mut budget: usize,
-    auto_wake: bool,
+    interactive_root: bool,
+    retry: bool,
 ) -> InputNoticeFlush {
     let mut committed = Vec::new();
+    let mut retried = None;
     let stop = loop {
         let result =
-            flush_pending_task_notices(coordinator, chat, tasks, &fixed, budget, auto_wake).await;
+            flush_pending_task_notices(coordinator, chat, tasks, &fixed, budget, interactive_root)
+                .await;
         let before = fixed.len();
         {
             let state = coordinator.lock().unwrap();
@@ -12119,13 +12512,34 @@ pub(super) async fn flush_input_notices(
             });
         }
         match result {
+            // A successful receipt lookup can settle a write even though
+            // the append returned an error. Do not resend a committed row.
+            NoticeFlush::WriteFailed { .. } if fixed.is_empty() => break NoticeFlush::Empty,
+            NoticeFlush::WriteFailed {
+                delivery_id,
+                ref task_ids,
+                ..
+            } if retry
+                && retried.as_ref() != Some(&delivery_id)
+                && !task_ids.iter().any(|id| {
+                    coordinator
+                        .lock()
+                        .unwrap()
+                        .get_task(id)
+                        .is_some_and(|t| t.delivery_exhausted)
+                }) =>
+            {
+                // Same membership and ID. The coordinator also bounds retries
+                // across dispatches, e.g. after a cancellation or tool race.
+                retried = Some(delivery_id);
+            }
             NoticeFlush::InFlight(mut settled) if !fixed.is_empty() => {
                 if settled.changed().await.is_err() {
                     break NoticeFlush::Empty;
                 }
             }
             NoticeFlush::Committed { bytes, ref receipt }
-                if !auto_wake
+                if !interactive_root
                     && !fixed.is_empty()
                     && fixed.len() < before
                     && !receipt.task_ids.is_empty() =>
@@ -12171,7 +12585,7 @@ pub(super) async fn flush_pending_task_notices(
     tasks: &tools::TaskRegistry,
     fixed: &[String],
     budget: usize,
-    auto_wake: bool,
+    interactive_root: bool,
 ) -> NoticeFlush {
     let _delivery = chat.lock_task_delivery().await;
     // Receipt lookup is read-only and precedes all budget checks. Compaction
@@ -12228,7 +12642,7 @@ pub(super) async fn flush_pending_task_notices(
             fixed,
             super::tasks::DEFAULT_MAX_NOTICE_ENTRIES,
             budget,
-            auto_wake,
+            interactive_root,
         ) else {
             return NoticeFlush::BudgetBlocked;
         };
@@ -12917,17 +13331,23 @@ mod tests {
         oneshot::Receiver<TurnOutcome>,
         super::super::SessionEventReceiver,
     ) {
-        let (mut actor, _, _, _, events) = build_actor_for_test(
-            dir.path().join("test.jsonl"),
-            dir.path().to_owned(),
-            vec![],
-            "test",
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            vec![],
-        );
+        let cwd = dir.path().to_owned();
+        let (mut actor, _, _, _, events) = tokio::task::spawn_blocking(move || {
+            build_actor_for_test(
+                cwd.join("test.jsonl"),
+                cwd,
+                vec![],
+                "test",
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                vec![],
+            )
+        })
+        .await
+        .unwrap();
         actor.turn_ctx.background_task_auto_wake = false;
+        actor.turn_ctx.finish_policy = tools::FinishPolicy::HeadlessBlock;
         actor.next_turn_generation = 2; // Leave a prior generation for stale receipts.
         let (reply, rx) = oneshot::channel();
         assert!(actor.start_turn("t1".into(), bg_prompt(), reply).await);
@@ -12946,7 +13366,7 @@ mod tests {
         }
     }
 
-    async fn close_bg_actor(mut actor: SessionActor) {
+    pub(super) async fn close_bg_actor(mut actor: SessionActor) {
         stop_bg_worker(&mut actor).await;
         let chat = actor.turn_ctx.chat.clone();
         drop(actor);
@@ -13101,6 +13521,1371 @@ mod tests {
         let _lease = rx.await.unwrap();
         assert_eq!(actor.probe_turn_input(&key).state, InputState::Leased);
         close_bg_actor(actor).await;
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CleanupOrder {
+        WithinBudget,
+        BeforeRecheck,
+        BeforeCommit,
+        RetryStillPending,
+        StillPending,
+        AfterCommit,
+    }
+
+    // Intercept only the worker's mailbox traffic. In particular the second
+    // CheckBackgroundTurn is a real request made after wait_cleanup returns.
+    async fn cleanup_order(order: CleanupOrder) {
+        use tokio::time::{self, Duration, Instant};
+        use tools::{TerminationReason::Exited, SHUTDOWN_BUDGET};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_owned();
+        let answer = |text| {
+            sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant(text, vec![]),
+            }])
+        };
+        // The synchronous actor fixture uses block_in_place for chat startup.
+        let (mut actor, tx, _, probe, _events) = tokio::task::spawn_blocking(move || {
+            build_actor_for_test(
+                cwd.join("test.jsonl"),
+                cwd,
+                vec![],
+                "test",
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                vec![answer("premature"), answer("verified exit 7")],
+            )
+        })
+        .await
+        .unwrap();
+        actor.turn_ctx.background_task_auto_wake = false;
+        actor.turn_ctx.finish_policy = tools::FinishPolicy::HeadlessBlock;
+        let tasks = actor.turn_ctx.bridge.tasks.clone();
+        let owner = actor.turn_ctx.executor_session_id.clone();
+        tasks.set_owner_session_id(owner.clone());
+        let (sink, events) = tools::TaskEventSink::channel();
+        tasks.set_event_sink(sink);
+        actor.task_event_rx = events;
+        let (proxy, mut commands) = mpsc::unbounded_channel();
+        actor.turn_ctx.cmd_tx = proxy;
+        let runner = tokio::spawn(actor.run());
+        let (reply, mut result) = oneshot::channel();
+        tx.send(SessionCommand::Prompt {
+            prompt_id: "cleanup".into(),
+            text: "verify".into(),
+            image_spans: vec![],
+            route: FollowUpRoute::Queue,
+            respond_to: reply,
+            accepted_to: None,
+            client_submission: None,
+        })
+        .unwrap();
+
+        let publish = |id: &str| {
+            let record = tasks
+                .commit_terminal(id, Exited(7), false, false, None)
+                .unwrap();
+            assert_eq!(record.termination, Some(Exited(7)));
+            assert!(!record.cleanup_unconfirmed && record.delivery.is_none());
+        };
+        let mut checks = 0;
+        let mut id = String::new();
+        let mut deadline = None;
+        let mut frozen = None;
+        let mut retried = false;
+        let invalidate_ticket = matches!(
+            order,
+            CleanupOrder::BeforeCommit | CleanupOrder::RetryStillPending
+        );
+        let settled_at_recheck = matches!(
+            order,
+            CleanupOrder::WithinBudget | CleanupOrder::BeforeRecheck
+        );
+        let outcome = loop {
+            let command = tokio::select! {
+                reply = &mut result => break reply.unwrap(),
+                cmd = commands.recv() => cmd.unwrap(),
+                _ = time::sleep(Duration::from_secs(10)) => panic!("stuck at check {checks} for {order:?}"),
+            };
+            match command {
+                SessionCommand::CheckBackgroundTurn {
+                    request,
+                    respond_to,
+                } if !request.batch => {
+                    checks += 1;
+                    assert_eq!(request.turn.key.prompt_id, "cleanup");
+                    if checks == 1 {
+                        assert!(!request.cleanup_expired);
+                        id = tasks.register_reserved(
+                            tasks.reserve_capacity().unwrap(),
+                            "fixture".into(),
+                            1,
+                            Default::default(),
+                            None,
+                        );
+                        assert!(tasks.transition_to_draining(&id, Exited(7)));
+                        tasks.mark_cleanup_unconfirmed(&id);
+                        time::pause();
+                        deadline = Some(Instant::now() + SHUTDOWN_BUDGET);
+                    } else if checks == 2 {
+                        let limit = deadline.unwrap();
+                        assert_eq!(request.cleanup_expired, order != CleanupOrder::WithinBudget);
+                        assert_eq!(Instant::now() >= limit, request.cleanup_expired);
+                        // Tokio timers round up to the next millisecond.
+                        assert!(Instant::now() <= limit + Duration::from_millis(1));
+                        if order == CleanupOrder::BeforeRecheck {
+                            // The deadline has fired. The actor has not received
+                            // the check yet, so publication must win this race.
+                            time::advance(Duration::from_millis(1)).await;
+                            publish(&id);
+                        }
+                        let record = tasks.record_snapshot(&id).unwrap();
+                        assert_eq!(record.cleanup_unconfirmed, !settled_at_recheck);
+                        assert!(record.delivery.is_none());
+                    } else if invalidate_ticket && checks == 3 {
+                        // Only the optimistic commit backoff may have elapsed.
+                        assert!(retried && request.cleanup_expired);
+                        assert!(Instant::now() <= deadline.unwrap() + Duration::from_millis(5));
+                        assert_eq!(probe.captured_requests().len(), 1);
+                        assert!(tasks.record_snapshot(&id).unwrap().delivery.is_none());
+                    } else {
+                        assert!(
+                            (settled_at_recheck && checks == 3)
+                                || (order == CleanupOrder::BeforeCommit && checks == 4),
+                            "unexpected retry for {order:?}"
+                        );
+                    }
+                    let (ack, receipt) = oneshot::channel();
+                    tx.send(SessionCommand::CheckBackgroundTurn {
+                        request,
+                        respond_to: ack,
+                    })
+                    .unwrap();
+                    let answer = receipt.await.unwrap();
+                    if checks == 1 {
+                        assert!(matches!(&answer, BackgroundAnswer::ContinueWithEvidence(e)
+                            if e.cut.pending_cleanup() == Some(id.as_str())));
+                    } else if checks == 2 {
+                        if settled_at_recheck {
+                            assert!(matches!(&answer, BackgroundAnswer::ContinueWithEvidence(e)
+                                if e.cut.pending_cleanup().is_none() && e.cut.actions.contains_key(&id)));
+                        } else {
+                            let BackgroundAnswer::Ready(ticket) = &answer else {
+                                panic!("expired cleanup must not start another wait or sample");
+                            };
+                            assert!(
+                                matches!(&ticket.frozen.candidate, TurnOutcome::Error { message }
+                                if message.contains("Unverified") && message.contains("cleanup unconfirmed") && message.contains(&id))
+                            );
+                        }
+                        if !invalidate_ticket {
+                            time::resume();
+                        }
+                    } else if invalidate_ticket && checks == 3 {
+                        if order == CleanupOrder::BeforeCommit {
+                            let BackgroundAnswer::ContinueWithEvidence(e) = &answer else {
+                                panic!("settlement without observation must not authorize the old answer");
+                            };
+                            assert!(e.cut.pending_cleanup().is_none());
+                            assert!(e.cut.actions.contains_key(&id));
+                            assert_eq!(e.cut.report.unresolved[0].exit_code, Some(7));
+                        } else {
+                            assert!(matches!(&answer, BackgroundAnswer::Ready(t)
+                                if matches!(&t.frozen.candidate, TurnOutcome::Error { message }
+                                    if message.contains("Unverified") && message.contains(&id))));
+                        }
+                        time::resume();
+                    }
+                    assert!(respond_to.send(answer).is_ok());
+                    if checks == 1 && order == CleanupOrder::WithinBudget {
+                        time::sleep(SHUTDOWN_BUDGET / 2).await;
+                        publish(&id);
+                    }
+                }
+                SessionCommand::CommitBackgroundTurn { ticket, respond_to } => {
+                    let invalidate = invalidate_ticket && checks == 2;
+                    if invalidate {
+                        assert!(!retried && frozen.is_none());
+                        assert!(
+                            matches!(&ticket.frozen.candidate, TurnOutcome::Error { message }
+                            if message.contains("Unverified") && message.contains(&id))
+                        );
+                        assert!(
+                            ticket.frozen.report.as_ref().unwrap().unresolved[0]
+                                .cleanup_unconfirmed
+                        );
+                        // The failure ticket is ready but has not reached freeze_at_revision.
+                        if order == CleanupOrder::BeforeCommit {
+                            publish(&id);
+                        } else {
+                            // A newer unconfirmed cleanup report also changes
+                            // the revision but cannot grant a fresh budget.
+                            tasks.mark_cleanup_unconfirmed(&id);
+                        }
+                    }
+                    let (ack, receipt) = oneshot::channel();
+                    tx.send(SessionCommand::CommitBackgroundTurn {
+                        ticket,
+                        respond_to: ack,
+                    })
+                    .unwrap();
+                    let answer = receipt.await.unwrap();
+                    if invalidate {
+                        assert!(matches!(answer, CommitAnswer::Retry));
+                        retried = true;
+                    }
+                    if let CommitAnswer::Committed(decision) = &answer {
+                        assert!(frozen.replace(decision.clone()).is_none());
+                        if order == CleanupOrder::AfterCommit {
+                            // Delay delivery of the committed decision to the
+                            // worker until the live task is fully settled.
+                            publish(&id);
+                        }
+                    }
+                    assert!(respond_to.send(answer).is_ok());
+                }
+                other => tx.send(other).unwrap(),
+            }
+        };
+        let frozen = frozen.unwrap();
+        assert_eq!(retried, invalidate_ticket);
+        assert_eq!(frozen.candidate, outcome);
+        let record = tasks.record_snapshot(&id).unwrap();
+        assert_eq!(record.owner_session_id.as_ref(), Some(&owner));
+        assert_eq!(tasks.stop_reason(&id), None);
+        if settled_at_recheck || order == CleanupOrder::BeforeCommit {
+            assert_eq!(checks, 3 + usize::from(retried));
+            let requests = probe.captured_requests();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].items.iter().any(|item| matches!(item,
+                protocol::ConversationItem::BackgroundTaskNotice(n)
+                if n.entries.iter().any(|e| e.task_id == id && e.exit_code == Some(7))
+            )));
+            assert!(
+                matches!(outcome, TurnOutcome::Completed { final_text } if final_text == "verified exit 7")
+            );
+            let delivered = record.delivery.unwrap();
+            assert_eq!(delivered.task_id, id);
+            assert_eq!(delivered.owner_session_id.as_ref(), Some(&owner));
+            assert!(matches!(
+                delivered.kind,
+                tools::DeliverySource::Notice { .. }
+            ));
+        } else {
+            assert_eq!(probe.captured_requests().len(), 1);
+            assert_eq!(checks, 2 + usize::from(retried));
+            assert!(record.delivery.is_none());
+            let report = frozen.report.as_ref().unwrap();
+            assert_eq!(
+                report.reason,
+                Some(protocol::BackgroundReportReason::DeliveryError)
+            );
+            assert_eq!(report.unresolved.len(), 1);
+            assert_eq!(report.unresolved[0].task_id, id);
+            assert!(report.unresolved[0].cleanup_unconfirmed);
+        }
+        if matches!(
+            order,
+            CleanupOrder::StillPending | CleanupOrder::RetryStillPending
+        ) {
+            assert!(record.cleanup_unconfirmed);
+            publish(&id);
+        } else {
+            assert_eq!(record.termination, Some(Exited(7)));
+            assert!(!record.cleanup_unconfirmed);
+        }
+        let (shutdown, done) = oneshot::channel();
+        tx.send(SessionCommand::ConfirmShutdown {
+            respond_to: shutdown,
+        })
+        .unwrap();
+        done.await.unwrap().unwrap();
+        runner.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bg_p0_cleanup_within_budget() {
+        cleanup_order(CleanupOrder::WithinBudget).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p0_cleanup_after_timeout_before_recheck() {
+        cleanup_order(CleanupOrder::BeforeRecheck).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p0_cleanup_after_failure_candidate_before_commit() {
+        cleanup_order(CleanupOrder::BeforeCommit).await;
+        cleanup_order(CleanupOrder::RetryStillPending).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p0_cleanup_pending_at_recheck() {
+        cleanup_order(CleanupOrder::StillPending).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p0_cleanup_after_failure_commit() {
+        cleanup_order(CleanupOrder::AfterCommit).await;
+    }
+
+    struct ServiceTree {
+        dir: Arc<tools::TaskDirectory>,
+        child: tools::OwnerKey,
+    }
+    impl tools::TaskSupervisor for ServiceTree {
+        fn child_tasks(&self, _: &str) -> Option<Arc<tools::TaskRegistry>> {
+            None
+        }
+        fn service_context(&self, _: &str) -> Option<(Arc<tools::TaskDirectory>, tools::OwnerKey)> {
+            Some((self.dir.clone(), self.child.clone()))
+        }
+    }
+
+    fn running_job(tasks: &tools::TaskRegistry, key: &TurnKey) -> String {
+        tasks.register_reserved(
+            tasks
+                .reserve_capacity()
+                .unwrap()
+                .with_origin(tools::TaskOriginRef {
+                    origin_session_id: tasks.owner_session_id().unwrap(),
+                    origin_agent_path: "/root/worker".into(),
+                    started_turn_id: key.prompt_id.clone(),
+                    generation: key.generation,
+                }),
+            "background".into(),
+            0,
+            Default::default(),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn bg_p1_root_retention_rechecks_before_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, key, _rx, _events) = bg_actor(&dir).await;
+        actor.turn_ctx.finish_policy = tools::FinishPolicy::InteractiveRoot;
+        let tasks = actor.turn_ctx.bridge.tasks.clone();
+        tasks.set_owner_session_id(actor.turn_ctx.executor_session_id.clone());
+        let (sink, rx) = tools::TaskEventSink::channel();
+        tasks.set_event_sink(sink);
+        actor.task_event_rx = rx;
+        let id = running_job(&tasks, &key);
+        let check = |actor: &mut SessionActor, ids: Vec<String>| {
+            let mut state = BackgroundTurnState::new(key.clone());
+            state.offered = ids.clone();
+            let candidate = TurnOutcome::Completed {
+                final_text: serde_json::json!({"answer":"pending","retain_task_ids":ids})
+                    .to_string(),
+            };
+            let request = BackgroundCheck::finish(&actor.turn_ctx, state, 1, candidate, None);
+            actor.check_background_turn(request)
+        };
+        let BackgroundAnswer::Ready(first) = check(&mut actor, vec![id.clone()]) else {
+            panic!("first")
+        };
+        let other = running_job(&tasks, &key);
+        assert!(matches!(
+            actor.commit_background_turn(first),
+            CommitAnswer::Retry
+        ));
+        assert!(!tasks.is_retained(&id));
+        assert!(matches!(
+            check(&mut actor, vec![id.clone()]),
+            BackgroundAnswer::ContinueWithEvidence(_)
+        ));
+        let mut both = vec![id.clone(), other.clone()];
+        both.sort();
+        let BackgroundAnswer::Ready(second) = check(&mut actor, both.clone()) else {
+            panic!("second")
+        };
+        tasks
+            .commit_terminal(
+                &other,
+                tools::TerminationReason::Exited(7),
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            actor.commit_background_turn(second),
+            CommitAnswer::Retry
+        ));
+        assert!(matches!(
+            check(&mut actor, both),
+            BackgroundAnswer::ContinueWithEvidence(_)
+        ));
+        actor.drain_task_events();
+        {
+            let mut coordinator = actor.coordinator.lock().unwrap();
+            let (draft, ids) = coordinator.reserve_next_batch(1, 16384).unwrap();
+            assert_eq!(ids, [other]);
+            coordinator.commit_batch_delivered(&ids, &draft.delivery_id, 1, None, &tasks);
+        }
+        let BackgroundAnswer::Ready(last) = check(&mut actor, vec![id.clone()]) else {
+            panic!("last")
+        };
+        tasks.append_log_chunk(&id, b"progress");
+        let CommitAnswer::Committed(frozen) = actor.commit_background_turn(last) else {
+            panic!("log output must not invalidate retention")
+        };
+        let report = frozen.report.as_ref().unwrap();
+        assert_eq!(report.retained_task_ids, std::slice::from_ref(&id));
+        assert_eq!(report.unresolved.len(), 1);
+        assert_eq!(report.unresolved[0].task_id, id);
+        assert!(
+            !tasks.is_retained(&id),
+            "no retention before the answer is durable"
+        );
+        assert!(
+            matches!(&frozen.candidate,TurnOutcome::Completed{final_text} if final_text=="pending")
+        );
+        tasks
+            .commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None)
+            .unwrap();
+        close_bg_actor(actor).await;
+    }
+
+    type ActorTransfer = (
+        Arc<tools::TaskRegistry>,
+        Arc<tools::TaskRegistry>,
+        Arc<tools::TaskDirectory>,
+        tools::OwnerKey,
+        tools::OwnerKey,
+    );
+
+    fn setup_actor_transfer(actor: &mut SessionActor, dir: &tempfile::TempDir) -> ActorTransfer {
+        actor.turn_ctx.finish_policy = tools::FinishPolicy::ChildBlock;
+        let child = actor.turn_ctx.bridge.tasks.clone();
+        child.set_owner_session_id(actor.turn_ctx.executor_session_id.clone());
+        let parent = Arc::new(tools::TaskRegistry::new());
+        let from = tools::OwnerKey {
+            session_id: child.owner_session_id().unwrap(),
+            generation: 1,
+        };
+        let to = tools::OwnerKey {
+            session_id: "parent".into(),
+            generation: 2,
+        };
+        parent.set_owner_session_id(to.session_id.clone());
+        if child.log_store().is_some() {
+            parent.set_log_store(Arc::new(
+                tools::TaskLogStore::new_persistent(
+                    dir.path().join("parent.jsonl"),
+                    Default::default(),
+                )
+                .unwrap(),
+            ));
+        }
+        let directory = Arc::new(tools::TaskDirectory::default());
+        directory.bind(from.clone(), Some(to.session_id.clone()), &child);
+        directory.bind(to.clone(), None, &parent);
+        child.set_supervisor(Arc::new(ServiceTree {
+            dir: directory.clone(),
+            child: from.clone(),
+        }));
+        let inbox = Arc::new(RaceInbox::default());
+        inbox.probe.lock().unwrap().receiver = Some(to.clone());
+        actor.turn_ctx.inbox_drainer = Some(inbox);
+        (child, parent, directory, from, to)
+    }
+
+    #[tokio::test]
+    async fn bg_p1_b03_expired_cleanup_transfers_peer_without_renewal() {
+        use tokio::time::{self, Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, key, rx, _events) = bg_actor(&dir).await;
+        let (child, parent, directory, from, to) = setup_actor_transfer(&mut actor, &dir);
+        let draining = running_job(&child, &key);
+        let live = running_job(&child, &key);
+        let exit = tools::TerminationReason::Exited(7);
+        assert!(child.transition_to_draining(&draining, exit.clone()));
+        child.mark_cleanup_unconfirmed(&draining);
+        let check = |actor: &mut SessionActor| {
+            let mut req = BackgroundCheck::finish(
+                &actor.turn_ctx,
+                BackgroundTurnState::new(key.clone()),
+                1,
+                TurnOutcome::Empty,
+                None,
+            );
+            req.cleanup_expired = true;
+            req.batch = true;
+            req.channel = ReportChannel::Fallback;
+            let BackgroundAnswer::Ready(ticket) = actor.check_background_turn(req) else {
+                panic!("expected a settlement ticket")
+            };
+            ticket
+        };
+        let at = Instant::now();
+        child.wait_cleanup(&draining, at).await;
+        let first = check(&mut actor);
+        first.transfer.as_ref().unwrap().prepare().await.unwrap();
+        assert!(matches!(
+            actor.commit_background_turn(first),
+            CommitAnswer::Transferred(None)
+        ));
+        let last = check(&mut actor);
+        let CommitAnswer::Committed(frozen) = actor.commit_background_turn(last) else {
+            panic!("must fail the unsettled item")
+        };
+        let report = frozen.report.as_ref().unwrap();
+        assert_eq!(
+            report.reason,
+            Some(protocol::BackgroundReportReason::DeliveryError)
+        );
+        assert_eq!(report.unresolved.len(), 1);
+        assert_eq!(report.unresolved[0].task_id, draining);
+        assert_eq!(report.handoffs[0].task.task_id, live);
+        stop_bg_worker(&mut actor).await;
+        // Poll the cleanup boundary itself. The asynchronous history write
+        // after it can otherwise advance Tokio's paused clock to the live
+        // peer's 120s stall timer while the file worker finishes.
+        time::pause();
+        assert_eq!(
+            child.settlement_deadline(std::iter::once(draining.as_str())),
+            Some(at)
+        );
+        let cleanup = tokio::select! {
+            biased;
+            result = child.cleanup_owner(&from.session_id,tools::SHUTDOWN_BUDGET)=> result,
+            _ = std::future::ready(()) => panic!("expired cleanup was pending on first poll"),
+        };
+        assert!(cleanup.timed_out);
+        assert_eq!(
+            cleanup.cleanup_unconfirmed_task_ids,
+            std::slice::from_ref(&draining)
+        );
+        time::resume();
+        time::timeout(
+            Duration::from_secs(1),
+            actor.handle_turn_finished(TurnFinished {
+                key,
+                outcome: frozen.candidate.clone(),
+                worker_error: None,
+                checkpoint_error: None,
+            }),
+        )
+        .await
+        .expect("actor must not wait through a new cleanup budget");
+        assert!(
+            matches!(rx.await.unwrap(),TurnOutcome::Error{message} if message.contains("Unverified") && message.contains(&draining))
+        );
+
+        assert_eq!(directory.lookup(&live), Some(to));
+        assert_eq!(directory.lookup(&draining), Some(from));
+        assert!(parent.record_snapshot(&live).unwrap().termination.is_none());
+        assert!(child.stop_reason(&draining).is_none());
+        child
+            .commit_terminal(&draining, exit, false, false, None)
+            .unwrap();
+        assert!(report.unresolved[0].cleanup_unconfirmed);
+        child
+            .commit_terminal(
+                &live,
+                tools::TerminationReason::Exited(0),
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        close_bg_actor(actor).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p1_b03_limit_conflict_preserves_scope_on_worker_failure() {
+        use protocol::BackgroundReportReason::{MaxTurns, Stationarity};
+        for stop in [MaxTurns, Stationarity] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut actor, key, rx, _events) = bg_actor(&dir).await;
+            let (child, parent, directory, from, to) = setup_actor_transfer(&mut actor, &dir);
+            let live = running_job(&child, &key);
+            let earlier = TurnKey {
+                prompt_id: "previous".into(),
+                generation: key.generation - 1,
+            };
+            let old = running_job(&child, &earlier);
+            let request = BackgroundCheck::finish(
+                &actor.turn_ctx,
+                BackgroundTurnState::new(key.clone()),
+                1,
+                TurnOutcome::Empty,
+                Some(stop),
+            );
+            let BackgroundAnswer::Ready(ticket) = actor.check_background_turn(request) else {
+                panic!("limit")
+            };
+            ticket.transfer.as_ref().unwrap().prepare().await.unwrap();
+            let another = running_job(&child, &earlier);
+            assert!(matches!(
+                actor.commit_background_turn(ticket),
+                CommitAnswer::Retry
+            ));
+            stop_bg_worker(&mut actor).await;
+            let (tx, report) = oneshot::channel();
+            actor
+                .turn_ctx
+                .events
+                .downgrade()
+                .subscribe_report(&key.prompt_id, tx);
+            actor
+                .handle_turn_finished(TurnFinished {
+                    key,
+                    outcome: TurnOutcome::Error {
+                        message: "commit conflicts exhausted".into(),
+                    },
+                    worker_error: None,
+                    checkpoint_error: None,
+                })
+                .await;
+            assert!(matches!(rx.await.unwrap(), TurnOutcome::Error { .. }));
+            assert_eq!(report.await.unwrap().unwrap().reason, Some(stop));
+            assert_eq!(directory.lookup(&live), Some(to));
+            assert!(parent.record_snapshot(&live).unwrap().termination.is_none());
+            for id in [&old, &another] {
+                assert_eq!(directory.lookup(id), Some(from.clone()));
+                assert!(child.stop_reason(id).is_none());
+            }
+            for id in [live, old, another] {
+                child
+                    .commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None)
+                    .unwrap();
+            }
+            close_bg_actor(actor).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_p1_b03_rejected_interaction_hands_off_unless_control_won() {
+        for control in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut actor, key, rx, _events) = bg_actor(&dir).await;
+            let (child, parent, directory, from, to) = setup_actor_transfer(&mut actor, &dir);
+            let id = running_job(&child, &key);
+            stop_bg_worker(&mut actor).await;
+            if control {
+                let run = actor.running.as_mut().unwrap();
+                run.pending = Some(PendingTurnTransition::Cancel {
+                    drop_queue: false,
+                    quiet_drop: false,
+                });
+                run.turn_cancel.cancel();
+            }
+            let outcome = TurnOutcome::RejectedInteraction {
+                code: -32602,
+                message: "invalid answer".into(),
+            };
+            actor
+                .handle_turn_finished(TurnFinished {
+                    key,
+                    outcome: outcome.clone(),
+                    worker_error: None,
+                    checkpoint_error: None,
+                })
+                .await;
+            assert_eq!(rx.await.unwrap(), outcome);
+            assert_eq!(directory.lookup(&id), Some(if control { from } else { to }));
+            let (owner, other) = if control {
+                (&child, &parent)
+            } else {
+                (&parent, &child)
+            };
+            assert!(other.record_snapshot(&id).is_none());
+            assert!(owner.stop_reason(&id).is_none());
+            let snapshot = owner.record_snapshot(&id).unwrap();
+            assert!(snapshot.termination.is_none() && snapshot.delivery.is_none());
+            owner
+                .commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None)
+                .unwrap();
+            close_bg_actor(actor).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_p1_b03_guidance_and_pauses_keep_child_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, key, _rx, _events) = bg_actor(&dir).await;
+        let (child, parent, directory, from, _) = setup_actor_transfer(&mut actor, &dir);
+        let id = running_job(&child, &key);
+        let owner = actor.turn_ctx.execution_owner_for_turn(&key.prompt_id);
+        let guidance = actor.turn_ctx.pending_approval_guidance.clone();
+        assert!(guidance.record(&owner, "continue".into()));
+        guidance.close_turn(&owner);
+        for outcome in [
+            TurnOutcome::PermissionDenied,
+            TurnOutcome::WaitingUser {
+                question_id: "q".into(),
+                message: "next?".into(),
+            },
+            TurnOutcome::Cancelled,
+        ] {
+            assert!(!actor.abnormal_worker_exit(&key, &outcome));
+            actor.handoff_failed_worker(&key, &outcome).await;
+            assert_eq!(directory.lookup(&id), Some(from.clone()));
+            assert!(parent.record_snapshot(&id).is_none());
+            assert!(child.stop_reason(&id).is_none());
+        }
+        assert_eq!(guidance.take(&owner).as_deref(), Some("continue"));
+        child
+            .commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None)
+            .unwrap();
+        close_bg_actor(actor).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p1_b03_worker_error_with_cancelled_sampler_respects_host_decision() {
+        for host_cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut actor, key, rx, _events) = bg_actor(&dir).await;
+            let (child, parent, directory, from, to) = setup_actor_transfer(&mut actor, &dir);
+            let id = running_job(&child, &key);
+            stop_bg_worker(&mut actor).await;
+            let run = actor.running.as_mut().unwrap();
+            run.turn_cancel.cancel();
+            if host_cancel {
+                run.pending = Some(PendingTurnTransition::Cancel {
+                    drop_queue: false,
+                    quiet_drop: false,
+                });
+            }
+            let outcome = TurnOutcome::Error {
+                message: "content budget exceeded".into(),
+            };
+            actor
+                .handle_turn_finished(TurnFinished {
+                    key,
+                    outcome,
+                    worker_error: None,
+                    checkpoint_error: None,
+                })
+                .await;
+            let result = rx.await.unwrap();
+            if host_cancel {
+                assert_eq!(directory.lookup(&id), Some(from));
+                assert!(parent.record_snapshot(&id).is_none());
+            } else {
+                assert!(
+                    matches!(result,TurnOutcome::Error{message} if message.contains("content budget exceeded"))
+                );
+                assert_eq!(directory.lookup(&id), Some(to));
+                assert!(parent.record_snapshot(&id).unwrap().termination.is_none());
+            }
+            child
+                .commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None)
+                .unwrap();
+            close_bg_actor(actor).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_p1_b01_retention_persistence_failure_keeps_obligation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, key, rx, _events) = bg_actor(&dir).await;
+        actor.turn_ctx.finish_policy = tools::FinishPolicy::InteractiveRoot;
+        let tasks = actor.turn_ctx.bridge.tasks.clone();
+        tasks.set_owner_session_id(actor.turn_ctx.executor_session_id.clone());
+        let id = running_job(&tasks, &key);
+        let mut state = BackgroundTurnState::new(key.clone());
+        state.offered = vec![id.clone()];
+        let candidate = TurnOutcome::Completed {
+            final_text: serde_json::json!({"answer":"pending","retain_task_ids":[id]}).to_string(),
+        };
+        let mut request = BackgroundCheck::finish(&actor.turn_ctx, state, 1, candidate, None);
+        request.block_limit_reached = true;
+        let BackgroundAnswer::Ready(ticket) = actor.check_background_turn(request) else {
+            panic!("valid reply at limit")
+        };
+        let CommitAnswer::Committed(cut) = actor.commit_background_turn(ticket) else {
+            panic!("valid cut")
+        };
+        assert_eq!(
+            cut.report.as_ref().unwrap().retained_task_ids,
+            std::slice::from_ref(&id)
+        );
+        let (tx, report) = oneshot::channel();
+        actor
+            .turn_ctx
+            .events
+            .downgrade()
+            .subscribe_report(&key.prompt_id, tx);
+        stop_bg_worker(&mut actor).await;
+        actor
+            .handle_turn_finished(TurnFinished {
+                key,
+                outcome: TurnOutcome::Error {
+                    message: "history write failed".into(),
+                },
+                worker_error: None,
+                checkpoint_error: None,
+            })
+            .await;
+        assert!(
+            matches!(rx.await.unwrap(),TurnOutcome::Error{message} if message.contains("history write failed"))
+        );
+        let failed = report.await.unwrap().unwrap();
+        assert!(failed.retained_task_ids.is_empty());
+        assert_eq!(failed.unresolved[0].task_id, id);
+        assert!(!tasks.is_retained(&id));
+        tasks
+            .commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None)
+            .unwrap();
+        close_bg_actor(actor).await;
+    }
+
+    fn review_check(
+        actor: &mut SessionActor,
+        key: &TurnKey,
+        mode: Option<protocol::BackgroundReportReason>,
+    ) -> BackgroundAnswer {
+        let candidate = if mode.is_some() {
+            TurnOutcome::Error {
+                message: "original error".into(),
+            }
+        } else {
+            TurnOutcome::Completed {
+                final_text: "report".into(),
+            }
+        };
+        let request = BackgroundCheck::finish(
+            &actor.turn_ctx,
+            BackgroundTurnState::new(key.clone()),
+            1,
+            candidate,
+            mode,
+        );
+        actor.check_background_turn(request)
+    }
+
+    async fn review_noisy_handoff(mode: Option<protocol::BackgroundReportReason>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, key, rx, _events) = bg_actor(&dir).await;
+        let (child, parent, directory, from, to) = setup_actor_transfer(&mut actor, &dir);
+        for reg in [&child, &parent] {
+            if reg.log_store().is_none() {
+                reg.set_log_store(Arc::new(
+                    tools::TaskLogStore::new_persistent(
+                        dir.path().join(reg.owner_session_id().unwrap()),
+                        Default::default(),
+                    )
+                    .unwrap(),
+                ));
+            }
+        }
+        let mut jobs = [running_job(&child, &key), running_job(&child, &key)];
+        jobs.sort();
+        let [busy, quiet] = jobs;
+        let mut changes = 0;
+        let mut moved = false;
+        for _ in 0..4 {
+            let BackgroundAnswer::Ready(ticket) = review_check(&mut actor, &key, mode) else {
+                break;
+            };
+            let Some(transfer) = ticket.transfer.clone() else {
+                break;
+            };
+            let id = ticket.frozen.report.as_ref().unwrap().handoffs[0]
+                .task
+                .task_id
+                .clone();
+            transfer.prepare().await.unwrap();
+            // Advance only A's log between every prepare and commit,
+            // including B's. The global revision must stay meaningful.
+            child.append_log_chunk(&busy, b"new\n");
+            changes += 1;
+            if id == busy {
+                assert!(matches!(
+                    actor.commit_background_turn(ticket),
+                    CommitAnswer::Deferred
+                ));
+                assert_eq!(directory.lookup(&id), Some(from.clone()));
+            } else {
+                assert_eq!(id, quiet);
+                assert!(
+                    matches!(actor.commit_background_turn(ticket),CommitAnswer::Transferred(reason) if reason==mode)
+                );
+                transfer.publish().await.unwrap();
+                moved = true;
+                break;
+            }
+        }
+        assert!(
+            moved,
+            "a hot log starved the independent task after {changes} stale cuts"
+        );
+        assert_eq!(changes, 2, "B must be next after deferring A");
+        assert_eq!(directory.lookup(&quiet), Some(to.clone()));
+        assert_eq!(directory.lookup(&busy), Some(from.clone()));
+        assert!(parent.stop_reason(&quiet).is_none());
+        assert!(parent
+            .record_snapshot(&quiet)
+            .unwrap()
+            .termination
+            .is_none());
+        assert_eq!(actor.running.as_ref().unwrap().task_handoffs.len(), 1);
+        if mode.is_none() {
+            let BackgroundAnswer::ContinueWithEvidence(e) = review_check(&mut actor, &key, None)
+            else {
+                panic!("only A must block this submission")
+            };
+            let reminder = e.reminder.unwrap();
+            assert!(reminder.content.contains(&busy) && !reminder.content.contains(&quiet));
+            assert_eq!(e.cut.report.unresolved[0].task_id, busy);
+            assert_eq!(e.cut.report.handoffs[0].task.task_id, quiet);
+            assert!(child.stop_reason(&busy).is_none());
+            child.bind_stop_request("next submission", &Default::default());
+            let BackgroundAnswer::Ready(next) = review_check(&mut actor, &key, None) else {
+                panic!("fresh answer")
+            };
+            let reservation = next.transfer.clone().unwrap();
+            reservation.prepare().await.unwrap();
+            assert!(matches!(
+                actor.commit_background_turn(next),
+                CommitAnswer::Transferred(None)
+            ));
+            reservation.publish().await.unwrap();
+            assert_eq!(directory.lookup(&busy), Some(to));
+            assert_eq!(
+                parent.read_task_log_page(&busy, 0, 100).unwrap().content,
+                "new\n".repeat(changes)
+            );
+        } else {
+            let BackgroundAnswer::Ready(last) = review_check(&mut actor, &key, mode) else {
+                panic!("failed worker")
+            };
+            assert!(last.transfer.is_none());
+            let CommitAnswer::Committed(frozen) = actor.commit_background_turn(last) else {
+                panic!("original failure")
+            };
+            assert!(
+                matches!(&frozen.candidate,TurnOutcome::Error{message} if message.contains("original error"))
+            );
+            let r = frozen.report.as_ref().unwrap();
+            assert_eq!(r.unresolved.len(), 1);
+            assert_eq!(r.unresolved[0].task_id, busy);
+            assert_eq!(r.handoffs[0].task.task_id, quiet);
+            // Exercise the real worker finalization. Publish A's terminal
+            // only after the host has actually requested the stop.
+            let signal = child.stop_notify(&busy).unwrap();
+            let registry = child.clone();
+            let id = busy.clone();
+            child.attach_waiter(
+                &busy,
+                tokio::spawn(async move {
+                    signal.notified().await;
+                    let reason = registry.stop_reason(&id).unwrap();
+                    registry
+                        .commit_terminal(&id, reason, false, false, None)
+                        .unwrap();
+                }),
+            );
+            stop_bg_worker(&mut actor).await;
+            actor
+                .handle_turn_finished(TurnFinished {
+                    key,
+                    outcome: frozen.candidate.clone(),
+                    worker_error: None,
+                    checkpoint_error: None,
+                })
+                .await;
+            assert!(
+                matches!(rx.await.unwrap(),TurnOutcome::Error{message} if message.contains("original error"))
+            );
+            assert_eq!(
+                child
+                    .record_snapshot(&busy)
+                    .unwrap()
+                    .confirmed_termination(),
+                Some(&tools::TerminationReason::SessionClosed)
+            );
+            assert!(parent.stop_reason(&quiet).is_none());
+            assert!(parent
+                .record_snapshot(&quiet)
+                .unwrap()
+                .termination
+                .is_none());
+        }
+        if mode.is_none() {
+            parent
+                .commit_terminal(
+                    &busy,
+                    tools::TerminationReason::Exited(0),
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap();
+        }
+        parent
+            .commit_terminal(
+                &quiet,
+                tools::TerminationReason::Exited(0),
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        close_bg_actor(actor).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p1_review_noisy_log_normal() {
+        review_noisy_handoff(None).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p1_review_noisy_log_fallback() {
+        review_noisy_handoff(Some(protocol::BackgroundReportReason::DeliveryError)).await;
+        review_noisy_handoff(Some(protocol::BackgroundReportReason::MaxTurns)).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p1_review_noisy_log_global_change_still_invalidates_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, key, _rx, _events) = bg_actor(&dir).await;
+        let (child, parent, directory, from, to) = setup_actor_transfer(&mut actor, &dir);
+        let busy = running_job(&child, &key);
+        let first = bg_ticket(&mut actor, &key);
+        first.transfer.as_ref().unwrap().prepare().await.unwrap();
+        child.append_log_chunk(&busy, b"latest");
+        let other = running_job(&child, &key);
+        assert!(matches!(
+            actor.commit_background_turn(first),
+            CommitAnswer::Retry
+        ));
+        assert!(!directory.storage_declined(&busy, &from));
+        for id in [&busy, &other] {
+            assert_eq!(directory.lookup(id), Some(from.clone()));
+            assert!(parent.record_snapshot(id).is_none());
+        }
+        let next = bg_ticket(&mut actor, &key);
+        next.transfer.as_ref().unwrap().prepare().await.unwrap();
+        assert!(matches!(
+            actor.commit_background_turn(next),
+            CommitAnswer::Transferred(None)
+        ));
+        assert_eq!(directory.lookup(&busy), Some(to));
+        for id in [busy, other] {
+            child
+                .commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None)
+                .unwrap();
+        }
+        close_bg_actor(actor).await;
+    }
+
+    #[tokio::test]
+    async fn bg_p1_review_stall_during_handoff_preparation() {
+        use tokio::time::{self, Duration};
+        for mode in [
+            None,
+            Some(protocol::BackgroundReportReason::MaxTurns),
+            Some(protocol::BackgroundReportReason::DeliveryError),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut actor, key, _rx, _events) = bg_actor(&dir).await;
+            let (child, parent, directory, from, to) = setup_actor_transfer(&mut actor, &dir);
+            time::pause();
+            let id = running_job(&child, &key);
+            time::advance(Duration::from_secs(119)).await;
+            assert!(child.stall_round(&id).is_none());
+            let BackgroundAnswer::Ready(ticket) = review_check(&mut actor, &key, mode) else {
+                panic!("expected 119 s ticket")
+            };
+            let notify = child.stall_notify();
+            let pending = notify.notified();
+            ticket.transfer.as_ref().unwrap().prepare().await.unwrap();
+            time::advance(Duration::from_secs(1)).await;
+            time::timeout(Duration::from_millis(2), pending)
+                .await
+                .unwrap();
+            let round = child.stall_round(&id).unwrap();
+            assert!(!child.stall_reminded(&id));
+            let result = actor.commit_background_turn(ticket);
+            if mode.is_none() {
+                assert!(
+                    matches!(result, CommitAnswer::Retry),
+                    "119 s ticket skipped first stall reminder"
+                );
+                assert_eq!(directory.lookup(&id), Some(from));
+                let BackgroundAnswer::ContinueWithEvidence(e) =
+                    review_check(&mut actor, &key, None)
+                else {
+                    panic!("remind first")
+                };
+                let r = e.reminder.unwrap();
+                assert_eq!(r.stall_rounds.get(&id), Some(&round));
+                assert!(child.mark_stall_reminded(&id, round));
+                let BackgroundAnswer::Ready(next) = review_check(&mut actor, &key, None) else {
+                    panic!("second submission")
+                };
+                next.transfer.as_ref().unwrap().prepare().await.unwrap();
+                let pending = notify.notified();
+                time::advance(Duration::from_secs(120)).await;
+                time::timeout(Duration::from_millis(2), pending)
+                    .await
+                    .unwrap();
+                assert_eq!(child.stall_round(&id), Some(round));
+                assert!(matches!(
+                    actor.commit_background_turn(next),
+                    CommitAnswer::Transferred(None)
+                ));
+                assert!(parent.stall_reminded(&id));
+            } else {
+                assert!(matches!(result,CommitAnswer::Transferred(reason) if reason==mode));
+            }
+            assert_eq!(directory.lookup(&id), Some(to));
+            assert!(parent.stop_reason(&id).is_none());
+            time::resume();
+            parent
+                .commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None)
+                .unwrap();
+            close_bg_actor(actor).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_p1_b04_mixed_transfer_stall_and_failed_item_are_independent() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, key, _rx, _events) = bg_actor(&dir).await;
+        let (child, parent, directory, from, to) = setup_actor_transfer(&mut actor, &dir);
+        tokio::time::pause();
+        let stalled = running_job(&child, &key);
+        let notify = child.stall_notify();
+        let published = notify.notified();
+        tokio::time::advance(Duration::from_secs(120)).await;
+        tokio::time::timeout(Duration::from_millis(2), published)
+            .await
+            .unwrap();
+        let round = child.stall_round(&stalled).unwrap();
+        let ok = running_job(&child, &key);
+        let failed = running_job(&child, &key);
+        directory
+            .reserve_transfer(std::slice::from_ref(&failed), &from, &to)
+            .unwrap()
+            .decline();
+        let pass = bg_ticket(&mut actor, &key);
+        pass.transfer.as_ref().unwrap().prepare().await.unwrap();
+        assert!(matches!(
+            actor.commit_background_turn(pass),
+            CommitAnswer::Transferred(_)
+        ));
+        assert_eq!(directory.lookup(&ok), Some(to.clone()));
+        for _ in 0..2 {
+            let state = BackgroundTurnState::new(key.clone());
+            let request = BackgroundCheck::finish(
+                &actor.turn_ctx,
+                state,
+                1,
+                TurnOutcome::Completed {
+                    final_text: "report".into(),
+                },
+                None,
+            );
+            let BackgroundAnswer::ContinueWithEvidence(e) = actor.check_background_turn(request)
+            else {
+                panic!("should block")
+            };
+            let r = e.reminder.unwrap();
+            assert_eq!(r.stall_rounds.get(&stalled), Some(&round));
+            assert!(
+                r.content.contains(&failed)
+                    && r.content.contains(&stalled)
+                    && !r.content.contains(&ok)
+            );
+            assert!(!child.stall_reminded(&stalled));
+        }
+        assert!(child.mark_stall_reminded(&stalled, round));
+        tokio::time::advance(Duration::from_secs(120)).await;
+        let pass = bg_ticket(&mut actor, &key);
+        pass.transfer.as_ref().unwrap().prepare().await.unwrap();
+        assert!(matches!(
+            actor.commit_background_turn(pass),
+            CommitAnswer::Transferred(_)
+        ));
+        assert_eq!(directory.lookup(&stalled), Some(to));
+        assert!(parent.stall_reminded(&stalled));
+        assert_eq!(directory.lookup(&failed), Some(from));
+        assert_eq!(actor.running.as_ref().unwrap().task_handoffs.len(), 2);
+        for id in [ok, failed, stalled] {
+            child
+                .commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None)
+                .unwrap();
+        }
+        tokio::time::resume();
+        close_bg_actor(actor).await;
+    }
+
+    async fn service_order(exit_first: bool, cancel: bool, retry_delivery: bool) {
+        use tools::{OwnerKey, TaskDirectory, TaskRegistry, TerminationReason::Exited};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, key, rx, _events) = bg_actor(&dir).await;
+        actor.turn_ctx.finish_policy = tools::FinishPolicy::ChildBlock;
+        let child = actor.turn_ctx.bridge.tasks.clone();
+        let parent = Arc::new(TaskRegistry::new());
+        let from = OwnerKey {
+            session_id: child.owner_session_id().unwrap_or_else(|| "worker".into()),
+            generation: 1,
+        };
+        child.set_owner_session_id(from.session_id.clone());
+        let to = OwnerKey {
+            session_id: "receiver".into(),
+            generation: 1,
+        };
+        parent.set_owner_session_id(to.session_id.clone());
+        if child.log_store().is_some() {
+            parent.set_log_store(Arc::new(
+                tools::TaskLogStore::new_persistent(
+                    dir.path().join("parent.jsonl"),
+                    Default::default(),
+                )
+                .unwrap(),
+            ));
+        }
+        let directory = Arc::new(TaskDirectory::default());
+        directory.bind(from.clone(), Some(to.session_id.clone()), &child);
+        directory.bind(to.clone(), None, &parent);
+        child.set_supervisor(Arc::new(ServiceTree {
+            dir: directory.clone(),
+            child: from.clone(),
+        }));
+        let id = child.register_reserved(
+            child
+                .reserve_capacity()
+                .unwrap()
+                .with_origin(tools::TaskOriginRef {
+                    origin_session_id: from.session_id.clone(),
+                    origin_agent_path: "/root/worker".into(),
+                    started_turn_id: "t1".into(),
+                    generation: 1,
+                }),
+            "retain me".into(),
+            0,
+            Default::default(),
+            None,
+        );
+        let inbox = Arc::new(RaceInbox::default());
+        inbox.probe.lock().unwrap().receiver = Some(to.clone());
+        actor.turn_ctx.inbox_drainer = Some(inbox.clone());
+        let stale = bg_ticket(&mut actor, &key);
+        inbox.probe.lock().unwrap().receiver = None;
+        assert!(matches!(
+            actor.commit_background_turn(stale),
+            CommitAnswer::Retry
+        ));
+        assert_eq!(directory.lookup(&id), Some(from.clone()));
+        inbox.probe.lock().unwrap().receiver = Some(to.clone());
+        let ticket = bg_ticket(&mut actor, &key);
+        // The ticket is the barrier between check and freeze. Commit can
+        // race only after the receiver has actually reserved its slot.
+        ticket.transfer.as_ref().unwrap().prepare().await.unwrap();
+        let publish = || {
+            child
+                .commit_terminal(&id, Exited(7), false, false, None)
+                .unwrap()
+        };
+        if cancel {
+            actor.running.as_ref().unwrap().turn_cancel.cancel();
+            assert!(matches!(
+                actor.commit_background_turn(ticket),
+                CommitAnswer::Interrupted
+            ));
+            assert_eq!(directory.lookup(&id), Some(from));
+            publish();
+            close_bg_actor(actor).await;
+            return;
+        }
+        let (r, owner) = if exit_first {
+            publish();
+            assert!(matches!(
+                actor.commit_background_turn(ticket),
+                CommitAnswer::Retry
+            ));
+            assert!(actor.running.as_ref().unwrap().frozen.is_none());
+            (&child, from)
+        } else {
+            let duplicate = ticket.clone();
+            assert!(matches!(
+                actor.commit_background_turn(ticket),
+                CommitAnswer::Transferred(_)
+            ));
+            let final_ticket = bg_ticket(&mut actor, &key);
+            assert!(matches!(
+                actor.commit_background_turn(final_ticket),
+                CommitAnswer::Committed(_)
+            ));
+            let receipts = &actor.running.as_ref().unwrap().task_handoffs;
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].task.task_id, id);
+            assert_eq!(receipts[0].owner_session_id, to.session_id);
+            assert!(receipts[0].task.exit_code.is_none());
+            assert!(!matches!(
+                actor.commit_background_turn(duplicate),
+                CommitAnswer::Committed(_)
+            ));
+            publish();
+            (&parent, to)
+        };
+        assert_eq!(directory.lookup(&id), Some(owner.clone()));
+        let snapshots = [&child, &parent]
+            .into_iter()
+            .filter_map(|r| r.record_snapshot(&id))
+            .collect::<Vec<_>>();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].termination, Some(Exited(7)));
+        let mut c = super::super::tasks::SessionTaskCoordinator::new();
+        c.on_task_completed(tools::TaskCompleteEvent {
+            id: id.clone(),
+            snapshot: snapshots[0].clone(),
+        });
+        if !exit_first && retry_delivery {
+            c.commit_rewind_view(2, &[], r, &Default::default());
+            assert_eq!(
+                c.quarantined_count(),
+                0,
+                "idle receiver owns the task across rewind"
+            );
+        }
+        let (draft, ids) = c.reserve_next_batch(1, 16384).unwrap();
+        if retry_delivery {
+            c.rollback_reservation(&ids, &draft.delivery_id);
+            let (retry, retried) = c.reserve_next_batch(1, 16384).unwrap();
+            assert_eq!(retry.delivery_id, draft.delivery_id);
+            assert_eq!(ids, retried);
+        }
+        c.commit_batch_delivered(&ids, &draft.delivery_id, 1, None, r);
+        let delivered = r.record_snapshot(&id).unwrap().delivery.unwrap();
+        assert_eq!(delivered.owner_session_id, Some(owner.session_id));
+        assert_eq!(delivered.task_id, id);
+        assert_eq!(c.delivered_count(), 1);
+        assert!(c.reserve_next_batch(1, 16384).is_none());
+        if !exit_first {
+            stop_bg_worker(&mut actor).await;
+            actor
+                .handle_turn_finished(TurnFinished {
+                    key,
+                    outcome: TurnOutcome::Empty,
+                    worker_error: None,
+                    checkpoint_error: Some("late failure".into()),
+                })
+                .await;
+            assert!(matches!(rx.await.unwrap(), TurnOutcome::Completed { .. }));
+        }
+        close_bg_actor(actor).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bg_p1_commit_order() {
+        service_order(false, false, false).await;
+        service_order(true, false, false).await;
+        service_order(false, true, false).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bg_p1_delivery_retry() {
+        service_order(false, false, true).await;
     }
 
     fn bg_ticket(actor: &mut SessionActor, key: &TurnKey) -> EndTicket {
@@ -14289,8 +16074,10 @@ mod tests {
             executor_session_id: "sess-1".into(),
             change_turn: TurnCtx::idle_change_turn(),
             background_task_auto_wake: false,
+            finish_policy: tools::FinishPolicy::HeadlessBlock,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
+            turn_key: None,
             current_turn_id: TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,
@@ -14370,6 +16157,7 @@ mod tests {
         task_sink.emit_completed(tools::TaskCompleteEvent {
             id: "bg-delayed-1".into(),
             snapshot: tools::TaskRecordSnapshot {
+                provenance: None,
                 origin: tools::TaskOrigin::Background,
                 detached: false,
                 id: "bg-delayed-1".into(),
@@ -14388,7 +16176,7 @@ mod tests {
                 log_availability: tools::LogAvailability::Available,
                 output_bytes: 0,
                 tail_preview: String::new(),
-                observed: None,
+                delivery: None,
                 needs_model_delivery: false,
                 origin_branch_active: true,
             },
@@ -14421,6 +16209,7 @@ mod tests {
         task_sink.emit_completed(tools::TaskCompleteEvent {
             id: "bg-late-complete".into(),
             snapshot: tools::TaskRecordSnapshot {
+                provenance: None,
                 origin: tools::TaskOrigin::Background,
                 detached: true,
                 id: "bg-late-complete".into(),
@@ -14439,7 +16228,7 @@ mod tests {
                 log_availability: tools::LogAvailability::Available,
                 output_bytes: 0,
                 tail_preview: String::new(),
-                observed: None,
+                delivery: None,
                 needs_model_delivery: false,
                 origin_branch_active: true,
             },
@@ -14578,8 +16367,10 @@ mod tests {
             executor_session_id: "sess-drop".into(),
             change_turn: TurnCtx::idle_change_turn(),
             background_task_auto_wake: false,
+            finish_policy: tools::FinishPolicy::HeadlessBlock,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
+            turn_key: None,
             current_turn_id: TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,
@@ -14717,8 +16508,10 @@ mod tests {
             executor_session_id: "sess-teardown".into(),
             change_turn: TurnCtx::idle_change_turn(),
             background_task_auto_wake: true,
+            finish_policy: tools::FinishPolicy::InteractiveRoot,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
+            turn_key: None,
             current_turn_id: TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,
@@ -14765,6 +16558,7 @@ mod tests {
             .on_task_completed(tools::TaskCompleteEvent {
                 id: "t-late".into(),
                 snapshot: tools::TaskRecordSnapshot {
+                    provenance: None,
                     origin: tools::TaskOrigin::Background,
                     detached: false,
                     id: "t-late".into(),
@@ -14783,7 +16577,7 @@ mod tests {
                     log_availability: tools::LogAvailability::Available,
                     output_bytes: 0,
                     tail_preview: String::new(),
-                    observed: None,
+                    delivery: None,
                     needs_model_delivery: true,
                     origin_branch_active: true,
                 },
@@ -14848,7 +16642,7 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_actor_for_test(
+    pub(super) fn build_actor_for_test(
         jsonl: std::path::PathBuf,
         cwd: std::path::PathBuf,
         routes: Vec<super::super::RouteSnapshot>,
@@ -14916,8 +16710,10 @@ mod tests {
             executor_session_id: "sess-test".into(),
             change_turn: TurnCtx::idle_change_turn(),
             background_task_auto_wake: true,
+            finish_policy: tools::FinishPolicy::InteractiveRoot,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
+            turn_key: None,
             current_turn_id: TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,
@@ -16472,7 +18268,8 @@ mod tests {
             None
         ));
         let (tx, rx) = oneshot::channel();
-        actor.handle_agent_interrupt("claimed".into(), tx);
+        let pause = actor.turn_ctx.bridge.try_pause_commands().unwrap();
+        actor.handle_agent_interrupt("claimed".into(), tx, pause);
         rx.await.unwrap();
         assert_eq!(agent_rx.await.unwrap(), TurnOutcome::Cancelled);
         assert_eq!(actor.queued.len(), 2);

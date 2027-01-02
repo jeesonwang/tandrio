@@ -227,42 +227,225 @@ pub struct ToolSnapshot {
     surface_cache: Arc<OnceLock<ToolSurfacePlan>>,
 }
 
-/// Exact standard native Bash declaration before detach was introduced.
-/// The historical registry reserved unqualified names for host tools.
+/// Match the entire historical declaration, including its provider schema and guidance.
 pub fn matches_legacy_bash(spec: &ToolSpec) -> bool {
-    static LEGACY: OnceLock<ToolSpec> = OnceLock::new();
-    let legacy = LEGACY.get_or_init(|| {
-        serde_json::from_str(include_str!("bash-2e2d3051.json")).expect("pinned Bash declaration")
-    });
-    spec == legacy && is_host_tool_name(&spec.name) && !is_valid_mcp_qualified_tool_name(&spec.name)
+    spec.name == "bash" && {
+        let digest = bash_digest(spec);
+        BASH_DECLARATIONS
+            .iter()
+            .any(|family| family.prior.contains(&digest.as_str()))
+    }
 }
 
+fn bash_digest(spec: &ToolSpec) -> String {
+    use sha2::{Digest, Sha256};
+    let mut value = serde_json::to_value(spec).expect("serializable tool declaration");
+    value.sort_all_objects();
+    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+}
+
+// Canonical full-declaration digests. Keep backend families separate so a
+// deferred catalog cannot authorize a different shell. Within each family,
+// current covers waking/quiet interactive roots, headless root and child.
+struct BashDeclarations {
+    prior: &'static [&'static str],
+    current: &'static [&'static str],
+}
+
+const BASH_DECLARATIONS: &[BashDeclarations] = &[
+    // Native /bin/bash
+    BashDeclarations {
+        prior: &[
+            // Pre-detach and previously migrated declarations
+            "6a0406797807aabb58c230df1d45e61159a1b8fd24cce2e606206b8a42849b97",
+            "72a93bbbcbd3b165e24fb89a5f430d3ed94da9c07d8db8b8870888efce6b9265",
+            "6cc77dd3e4ba7ff09318fdbd19101b70048ca03235f6c014a7a47455bb4ff8af",
+            "a6fd5599e663f1cb30a030c201085a4233cdc162c83162b1222fbdd351ad58a9",
+            "8601af2b16277a9e43aec4fbc003802789fa007eba6514d45ed74034ba51fbba",
+            // Conditional schema
+            "714b7f707a2698334e28fc310263c247c7e59b85cc316f6eda2f362dd57f97e8",
+            "2a09d94c595bffbb83c28b3ae32dbb375524d5527095a3e3e3e2a12d67eacca0",
+            // 4620d303
+            "da7b7bc25a570d17b142159481ccbd1ae79b15fed13b1b0e96f2bb11bac52b74",
+            "9d6ed71ae012838815aaee36f9b61775f6668ad20423d1974c37046506a7a49f",
+            "7aedd895c2b307dc58162413f8f92bd1a12b453284a392f88ba31cf757452acc",
+            // 30-second default before retirement
+            "a68a36c3f5523a39060f20e43190d57c1c9e52d2a3c917304a97495238f73fab",
+            "3c6e4b40f87282e35946edb9a4601b8c5ccad510d98a9bb2849b8bf9912a31b7",
+            "7bf33d40ad68da3d04a79fc98c6dece186f6274e42e7dd3de1892fc8c35e6574",
+            // Last declarations before host-authorized service handoff
+            "74cfb2435ad5a2fae8884e562bc0cfc6859fcbcf60ae91daa585b1614b765d6e",
+            "062c3bc94d6ee2beccc8abcb50d267e2c2d999ea01656ab05cd9b465f72651df",
+            "4e777d0a6bb6f99608a52a71b84123431ec4d1fc0e8b04630d697de633864e88",
+            // Guidance before explicit host opt-in
+            "a28edf4f3c07856ea047be3510a2e20daef5755ea5dcea27bc3d0a6569d36523",
+            "0deca765a725f5ecf718bf99c1587940c3f63e941fdde15aa0824f4ae12ff9a8",
+            "604f71c517ed9f5c8d81c46174c88ee3d0823566bf813418ce2ccc8b8aecf01c",
+            // c390d0a7 with both values of the former host switch
+            "db531f948497d9db7d253c73de1657fbab337120a7eb31551ffff94203afe627",
+            "d8c5b9b7d1bc19e61f050aa0034b46a4a23e856cd9c6698dd5958941e17e7c45",
+            "6d68f16bf434c76b464f293f6faca39e234d8a1974ce9f97f6131e8b2b7b2b99",
+            "9fadb4aac0eec2bfe73f86a022986c6bedbac6d2b52ea50807ddefe344a906fa",
+            "91f989644d05667d08fd0ad330a938f9b8868a07632661fb07f0b919d9765380",
+            "5a2ca0aba2c1ad17cf6e0d1bf2900765500b8a20b9ebcf9f91d84b6961cc5dcd",
+            "22def0b7a94833e19a2093608d811c2b04c170f6ece0d885200dcfcf87020395",
+            "2b81e578f3b1ffc85b3e9b1868ce03b29ce55cd817d0884bb5812b911027973d",
+            // 0.2.0 declarations before prompt compaction
+            "d9fcbc3b103b6fc30eec41851a31428736401462a0cd60fa43b421faa8d5ceae",
+            "06a54eccf7e476bdb80ec66121e9c5cc328e0a1f7ffc4a27a1c72a1db832fa60",
+            "5e6c3cab72014abf8c85865bc6e59099536fbdd3b29cd654401bb0cd041d9ba0",
+            "5719a66fdd3eda0de7f6f9d822c7739ca5f329ff8eabfd88eb07723cf8b04829",
+            // Before the timeout cap was documented in the parameter schema.
+            "b6bea029260ea7e2ede3fe94292d88853d883015a79d299c82811e4057e7e939",
+            "dbdd2ad02830dc7485015d4cfe87cbfb4e0a5891ec3a2940bf2372b6ee69af91",
+            "4f35b8d5c2ed4a49bb3fa1708cac512baffd22de2eee81268e8c7d4dd0cba66f",
+            "81a339ffca4bb9594b58d34ea69efa4b8f63409cd4c6fdd313ab1e8cf87811fc",
+        ],
+        current: &[
+            "c0e6913470b67fd2f090ea13c2a51b548e6745498e5cea8e962a6cffde2d2fe9",
+            "def5acefc8ecabe81e8017095fb8da607b798b3b1001ea0480eca92e0974aa9f",
+            "1fab03d492472c03180271ef7bf71fa0a6b1cd30dd61b65478253bafb42f489f",
+            "16639310e9416e128c2b0d9b81013f3e7fbb12db43580b87652d4040c4868461",
+        ],
+    },
+    // POSIX /bin/sh
+    BashDeclarations {
+        prior: &[
+            // Conditional schema
+            "6f0a80c1dd6a148fd291739ce77d37e44bf9bcff2beaa7e40fee23ef7f76c3e7",
+            "0a35eb9a9eaf619d0a58816b1b8646a274c9cb10cb47b73247a5fe9f291a09a9",
+            // 4620d303
+            "94496a018dab0d7caf799db56226e3ee01bcb3f67d505701e3f9fe4188b9b26e",
+            "ba16049771c28bc94c0e45a01865ea6802164a197004a3f225f78ff932a26211",
+            "f765e510e8cd1a78f03228df9aceb0c55691b82ac834acd7e330aaf976bb02df",
+            // 30-second default before retirement
+            "c2ceec4b5d368590293c0fb15e14773e19093c0b6c52164730d5c40a32973001",
+            "0ef7f59b45a47cae882b1c662098d9edd6e9ca25ffbaf454129cf9e8ae52f2bf",
+            "ad189af50aca78e09c4de2767f36c0b274d992122bcf8bc1dd017eaf52051dfe",
+            // Last declarations before host-authorized service handoff
+            "a1422b18aa68ad650583c25eddff98339378bbb43486b401d16801f2b69f4c3d",
+            "f161d67b5ac3782a5d68b03b18c001a7d0bd0588b8f03c5801066d72b1c9723d",
+            "c10e902500e9c1b5cb221889b711274e5c1ef8a3d28019103caf28917bf71888",
+            // Guidance before explicit host opt-in
+            "729b056e190a5ebf1ab782e74546bf1c0fc53c4aba2e126b20206d156ea4837a",
+            "3a937cb81b5fa5c6e0b4dbed5734117e88c3987a50ee93c226e417f5ecc517fa",
+            "b8066984fa5ae964f149ccb06a5f7b72490f64cde81061925cf6cd820659d16d",
+            // c390d0a7 with both values of the former host switch
+            "17ebbf84996bc6e0d6e123f3bf3bb09557edfb2736b9360fd103c3ed486b9733",
+            "67c7f8cf31aef8c07cd4e0b5e07c19709ee12060d7032acf766931ba7b220341",
+            "c822fbec41c6f0f16e5acd3ec004ac184905e8646c3d83224326ba6909f87b14",
+            "10b22858d0b276ff6e52895194593ad45c8c6243ca2fa03e0ad94c91f44a9f35",
+            "ccf8ab30477b2364031a96981c2b71445884d31b2c6f8596e1b36cdee52a61e2",
+            "f6d0db7ecc79573c05216e6529934758f1c20845e5d4ebbff6a7852058391824",
+            "5e8a3ce6b6bf3b9943e1699c5c205ee4b11be32d4ddc5e5c6b25313a30e6ba0c",
+            "ccf5e51494773718e8f624dcc5a8bbc849f4be3e928f21d0ea5d747cccbc7816",
+            // 0.2.0 declarations before prompt compaction
+            "a57f2fea6a95739e23fd9832e723b16edd73eb13628466b310c5d5ccb80dfd79",
+            "86e3dbc35e212cabd4b54dc39686b9d90869f59eb1a1067ed355a6b4b40eb5ca",
+            "525c53867c623bb7757c86672112ca341ac9af7aa6d8791e0bb0a5b038b5732e",
+            "6c9151e509bba6252e6ec26deada30cc299fc1ed2f86a7dabb821c53b43e7f80",
+            // Before the timeout cap was documented in the parameter schema.
+            "fb6957c35ae5f2a3141933efbbc7c17304ab96af11649ed26e3ec3b188dc1e43",
+            "b7799f9eab16ad8f873dbdd3e861976ed275e8d4fbbc74bd9e92771a2a355d0f",
+            "bae73057cf747e3018bfb8e8cfeb282f25d443094d9c8522da2c3fb3cf844a3b",
+            "3016ff23019ccbe3b3ce5cd2abdb775ffd55d05ede100ce2c2ec0c45eb2b9a93",
+        ],
+        current: &[
+            "a77340ed53a30d4328a7b104dea7af6601ccd8c7b45e459960aadb9c1d3ee85f",
+            "96396ae8810b425a9395df7b6ef3afdc23539d48c3ce10872429aaf9a338772f",
+            "5711e3337908ecbe67ee1e559f7a2af79cffef665f547e35091fb0479efe8860",
+            "19866e81a248159c3e78eec6356c2ba0ec83e6c8802bcd3fede30412f9f3dd76",
+        ],
+    },
+    // Unspecified host shell
+    BashDeclarations {
+        prior: &[
+            // Conditional schema
+            "17f3ee0f16420b0d9d30d997334e539256d9508ce45694f2805379acdf5c5c54",
+            "cbe3fb2b384fa80bb762f9758666ea6d2e0f41d7ee0240390e4cd1c7dd05f7df",
+            // 4620d303
+            "b3ffe560993204c317c18ca5b562ed66eb740c81dc53246041002acee7c54386",
+            "db85cda2bb0b7e3068ddc9093a1674e90e9c47ea9fed5cf67de15b8737b3df0d",
+            "73bfcee4f3625ae1c83bf53ead33c7425684db6e21d10b697fe8e5e1094f87cd",
+            // 30-second default before retirement
+            "2d2e9cd5447a4238b932cf36074de26509416c8f6d0c58a85247c348c56a8009",
+            "deb9226b87bbe79381b49f96c2859abaf0fff67b9938690352a900feb87ad1cb",
+            "e494f18f74c7de5280dc1b737805e5a1696f231085b4bd40be720f8303e5d35c",
+            // Last declarations before host-authorized service handoff
+            "547f18fcdd0fada690ae89686fdcdfc6a4e73e4d825cd8e26ea6f45c716f6bb9",
+            "47d0d95af99433d2efb4435235c1152182995d6c5c10317925237da33cfe444d",
+            "909d748d78bcff8585eb01debc2c273855e61c784cf680edc33ee3f11d39281d",
+            // Guidance before explicit host opt-in
+            "80fcbcb380fc5febfd3e90de28444680c74a388a0e3ddf276ac2f21bbc10ade9",
+            "a96ccab71d0e44f78adb59e5c431e7027db27f90160eb55b9da55e07397f46c4",
+            "c4ba2e746038a2ce0705a546eecc1ff0411adea9677474d11f9935d6acc31b29",
+            // c390d0a7 with both values of the former host switch
+            "0e49418e376d34b8c09afed6e8a389702d3f1439e8237c0ea5214e37031df321",
+            "990d57e88ae0bc2e0fd98a4d36f56927c6a1b7fb50337e5a24bfe4536942c968",
+            "3b44ddc3222913dc5cffe0490a628874641877ff6dd66dbcd2ae5c8f152b52df",
+            "8551c98ac0482bf5745bc23d09d502124d0d2a9011448e1859d6590e09098273",
+            "ddcda8f2193e19b8caba0912ad3d9d0aa55e3b4e7f871ce8cf54957ee1e7c803",
+            "ff1e9d2dd06a9782451e28cd0740c9b6f1e3faf11ba781058e82d9b3b729857a",
+            "f96976c21eb187a9c1096a6d5dabe0bb7c874425ed615c1dba448d5e68d95e0d",
+            "ee8ecc9b9338adce1d969af6b123734f5fade373947b0bc5d5baac13bd4a89c8",
+            // 0.2.0 declarations before prompt compaction
+            "caf49baf27755502aa72c3cf9daef12f561d0d70324c44bec74de006d7d9762c",
+            "e5fd33d78f9060347096ea7c026b4ff87d9b7a6a269a9734153581143690349f",
+            "fe89f4f85df3ecf02a7b204f8b2fbc5d49d847e43b304fa718f1081d8bfc1f9f",
+            "55db24dc9bb8f79f60e06d9b7dd322354204778d6beb35781da206c58271377b",
+            // Before the timeout cap was documented in the parameter schema.
+            "abb639ed0c6e6687372fc90631f71d02c16cb53921f86fe300a0ece4f5c9bca5",
+            "f96506e33e1cd8bbc43cfb550684dc7db381286be3c1cbac8f48f0e6d9621b4b",
+            "f40ef0dfde4e3555c2b8335892b455f218708399c673b1ab257b4f320d955840",
+            "6ea6c00fe643c5849f6b70023b609aaef566a3a75cb18ba0c3faa3d03a56044f",
+        ],
+        current: &[
+            "2c69a70dfe9ae31b0938543f9b8b139221f70ea3cbbca4edb3650005724d2fd8",
+            "4ae305ae0ea5fa51b5dd2979918808d1bbd9db76d7f13cf766ca8a51646aefd0",
+            "9ce06c2730669da9c0453c46b32e49d049c15a48924ae324fae804eb5bc2f8c8",
+            "3af3b9797c6e935d23bb637ea67c6278fbae207ba7788348ae764dd8caac5b6d",
+        ],
+    },
+];
+
 impl ToolSnapshot {
-    /// Caller has checked declaration provenance and the saved execution ceiling.
+    /// Accept only exact host declarations from the same backend family.
+    pub fn compatible_bash_declarations(prior: &str, current: &str) -> bool {
+        BASH_DECLARATIONS.iter().any(|family| {
+            (family.prior.contains(&prior) || family.current.contains(&prior))
+                && family.current.contains(&current)
+        })
+    }
+
+    /// Recognize an exact current declaration in an origin-less saved fork.
+    pub fn current_bash_declaration(digest: &str) -> bool {
+        BASH_DECLARATIONS
+            .iter()
+            .any(|family| family.current.contains(&digest))
+    }
+
+    /// Caller checks provenance. Never widen the child's execution scope.
     pub fn migrate_verified_bash(&self, spec: &mut ToolSpec) {
-        let props = &spec.parameters["properties"];
-        if spec.name != "bash" || props.get("block_until_ms").is_none() {
+        // Full-history forks preserve current parent declarations byte-for-byte.
+        // The child's live bridge and boundary enforce its effective scope.
+        if !matches_legacy_bash(spec) {
             return;
         }
-        let Some(entry) = self.get("bash").filter(|e| e.origin == ToolOrigin::Builtin) else {
+        let Some(entry) = self
+            .tools
+            .get("bash")
+            .filter(|e| e.origin == ToolOrigin::Builtin)
+        else {
             return;
         };
         let current = entry.tool.definition();
-        let Some(detach) = current.parameters["properties"].get("detach") else {
-            return;
-        };
-        if props.get("detach").is_none() {
-            spec.parameters["properties"]["detach"] = detach.clone();
-        } else if props.get("detach") == Some(detach)
-            && spec.parameters["if"]
-                == serde_json::json!({"required":["detach"],"properties":{"detach":{"const":true}}})
-            && spec.parameters["then"] == serde_json::json!({"required":["block_until_ms"]})
+        // A restricted host may narrow a verified legacy declaration to foreground.
+        if current.parameters["properties"]
+            .get("block_until_ms")
+            .is_none()
+            || Self::compatible_bash_declarations(&bash_digest(spec), &bash_digest(&current))
         {
-            // The previous host expressed the preflight rule in the provider schema.
-            if let Some(schema) = spec.parameters.as_object_mut() {
-                schema.remove("if");
-                schema.remove("then");
-            }
+            *spec = current;
         }
     }
 
@@ -345,7 +528,8 @@ impl ToolSnapshot {
                 "list_dir" => props.get("target_directory").is_some(),
                 "write_file" => props.get("path").is_some(),
                 "ask_user" => props.get("question").is_some() || props.get("schema").is_some(),
-                "get_task_output" => props.get("offset").is_some() || props.get("length").is_some(),
+                // The fork surface handles these only after verifying provenance.
+                "bash" | "kill_task" | "get_task_output" => continue,
                 "grep" => ["-B", "-A", "-C"]
                     .iter()
                     .any(|key| props.get(*key).is_some()),
@@ -418,10 +602,11 @@ impl ToolSnapshot {
     pub(crate) fn matches_inherited_tasks(&self, name: &str) -> bool {
         !matches!(name, "bash" | "get_task_output" | "kill_task")
             || self.inherited_task_specs.iter().all(|spec| {
-                self.tools.get(&spec.name).is_some_and(|registered| {
-                    registered.origin == ToolOrigin::Builtin
-                        && registered.tool.definition() == *spec
-                })
+                self.scope.allows(&spec.name)
+                    && self.tools.get(&spec.name).is_some_and(|registered| {
+                        registered.origin == ToolOrigin::Builtin
+                            && registered.tool.definition() == *spec
+                    })
             })
     }
 
@@ -779,6 +964,83 @@ fn validate_registered(registered: &RegisteredTool) -> Result<String, Registrati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bg_contract_fork_full_bash_digests_stay_with_the_backend() {
+        use crate::{BackendShell, BackgroundTaskPolicy, FinishPolicy, ToolBridge};
+
+        struct Backend(BackendShell);
+        #[async_trait::async_trait]
+        impl crate::CommandBackend for Backend {
+            fn shell_capability(&self) -> BackendShell {
+                self.0.clone()
+            }
+
+            async fn spawn(
+                &self,
+                _: crate::CommandSpec,
+                _: tokio_util::sync::CancellationToken,
+            ) -> crate::BackendResult<Arc<dyn crate::CommandHandle>> {
+                panic!("reading a tool declaration must not launch a command");
+            }
+        }
+
+        let shells = [
+            BackendShell::Bash {
+                program: "/bin/bash".into(),
+            },
+            BackendShell::PosixSh {
+                program: "/bin/sh".into(),
+            },
+            BackendShell::Unknown,
+        ];
+        assert_eq!(shells.len(), BASH_DECLARATIONS.len());
+        for (index, shell) in shells.into_iter().enumerate() {
+            let mut bridge =
+                ToolBridge::mvp_with(None, Arc::new(Backend(shell)), crate::FileOpLock::new());
+            for (auto_wake, finish_policy) in [
+                (true, FinishPolicy::InteractiveRoot),
+                (false, FinishPolicy::InteractiveRoot),
+                (false, FinishPolicy::HeadlessBlock),
+                (false, FinishPolicy::ChildBlock),
+            ] {
+                bridge = bridge.with_background_policy(BackgroundTaskPolicy {
+                    can_background_bash: true,
+                    auto_wake,
+                    finish_policy,
+                });
+                let spec = bridge.snapshot().get("bash").unwrap().tool.definition();
+                let current = bash_digest(&spec);
+                let mut previous = spec.clone();
+                previous.parameters["properties"]["timeout"]["description"] =
+                    "Total timeout in ms. Omit or pass 0 for the host limit.".into();
+                assert!(matches_legacy_bash(&previous));
+                assert!(ToolSnapshot::compatible_bash_declarations(
+                    &bash_digest(&previous),
+                    &current
+                ));
+                previous.parameters["properties"]["timeout"]["description"] = "changed".into();
+                assert!(!ToolSnapshot::compatible_bash_declarations(
+                    &bash_digest(&previous),
+                    &current
+                ));
+                assert!(
+                    ToolSnapshot::current_bash_declaration(&current),
+                    "{current}"
+                );
+                assert!(!matches_legacy_bash(&spec));
+                for (other, family) in BASH_DECLARATIONS.iter().enumerate() {
+                    for prior in family.prior.iter().chain(family.current) {
+                        assert_eq!(
+                            ToolSnapshot::compatible_bash_declarations(prior, &current),
+                            index == other,
+                            "{prior} -> {current}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     struct Stub(&'static str);
 

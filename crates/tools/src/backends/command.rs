@@ -141,6 +141,8 @@ pub struct CommandOutput {
     pub stdout_total: usize,
     pub stderr_total: usize,
     pub budget: usize,
+    /// Includes both local display projection and upstream loss. Only report
+    /// absolute spans and gaps when the original stream offsets are known.
     pub truncated: bool,
     pub view: OutputView,
     pub cursor: OutputCursor,
@@ -157,6 +159,72 @@ pub struct CommandOutput {
 }
 
 impl CommandOutput {
+    /// A local head/tail projection can still prove cumulative progress.
+    /// Require a complete accounting for both streams, including the final
+    /// byte. A clipped upstream buffer has no absolute positions.
+    pub fn has_reliable_progress(&self) -> bool {
+        if self.view != OutputView::Snapshot {
+            return false;
+        }
+        if !self.truncated {
+            return true;
+        }
+        let exact = |total: usize,
+                     head: &[u8],
+                     tail: &[u8],
+                     head_span: Option<ByteSpan>,
+                     tail_span: Option<ByteSpan>,
+                     gap: Option<ByteSpan>| {
+            if total <= self.budget {
+                return head.len() == total
+                    && tail.is_empty()
+                    && gap.is_none()
+                    && tail_span.is_none()
+                    && head_span
+                        == (total > 0).then_some(ByteSpan {
+                            start: 0,
+                            end: total as u64,
+                        });
+            }
+            let Some(start) = total.checked_sub(tail.len()) else {
+                return false;
+            };
+            let start = start as u64;
+            let end = head.len() as u64;
+            !head.is_empty()
+                && !tail.is_empty()
+                && end < start
+                && head_span == Some(ByteSpan { start: 0, end })
+                && gap
+                    == Some(ByteSpan {
+                        start: end,
+                        end: start,
+                    })
+                && tail_span
+                    == Some(ByteSpan {
+                        start,
+                        end: total as u64,
+                    })
+        };
+        (self.stdout_total > self.budget || self.stderr_total > self.budget)
+            && exact(
+                self.stdout_total,
+                &self.stdout,
+                &self.stdout_tail,
+                self.stdout_head_span,
+                self.stdout_tail_span,
+                self.stdout_gap,
+            )
+            && exact(
+                self.stderr_total,
+                &self.stderr,
+                &self.stderr_tail,
+                self.stderr_head_span,
+                self.stderr_tail_span,
+                self.stderr_gap,
+            )
+    }
+
     pub fn empty(view: OutputView) -> Self {
         Self {
             stdout: Vec::new(),
@@ -255,8 +323,29 @@ pub struct CommandCompletion {
     pub output_failed: bool,
 }
 
+/// How the task registry can observe output while a command is still running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputMonitoring {
+    /// Every new chunk reaches the registry's raw log sink.
+    Stream,
+    /// A bounded call to output(None) can obtain the current terminal snapshot.
+    Snapshot,
+    /// No reliable source of live progress.
+    Unavailable,
+}
+
 #[async_trait]
 pub trait CommandHandle: Send + Sync {
+    /// Confirmed process start in the host's monotonic clock domain.
+    /// Leave unknown for opaque RPCs. Dispatch time includes transport and queueing.
+    fn started_at(&self) -> Option<tokio::time::Instant> {
+        None
+    }
+
+    fn output_monitoring(&self) -> OutputMonitoring {
+        OutputMonitoring::Unavailable
+    }
+
     /// Local group for a read-only liveness check after a supervisor restart.
     /// Remote backends must never return a remote PID here.
     fn local_process_group(&self) -> Option<i32> {
