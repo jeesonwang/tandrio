@@ -41,6 +41,8 @@ pub(crate) struct ApprovalContent {
     pub(crate) scope: Range<usize>,
     pub(crate) truncated: bool,
     pub(crate) scope_omitted: bool,
+    /// Exact leading whitespace represented by one selectable cell after the prompt.
+    pub(crate) command_indent: Option<String>,
     pub(crate) plain_command_rows: usize,
     pub(crate) expandable: bool,
 }
@@ -95,6 +97,7 @@ pub(crate) fn may_omit_scope(
         || state.approval_source().is_some()
         || state.expanded
         || trial.truncated
+        || trial.command_indent.is_some()
         || trial.scope.is_empty()
         || trial.action.is_empty()
         || visible.start > trial.action.start
@@ -237,14 +240,19 @@ impl ApprovalContent {
 // Split the sanitized string before slicing syntax spans. Highlighting boundaries
 // are not necessarily grapheme boundaries. Spaces at word breaks belong to the
 // preceding row, including when it is the last row on a page.
-fn command_ranges(command: &str, width: usize) -> Vec<(Range<usize>, SelectionJoiner)> {
+fn command_ranges(
+    command: &str,
+    width: usize,
+    indent: usize,
+) -> Vec<(Range<usize>, SelectionJoiner)> {
     let mut rows = Vec::new();
-    let mut offset = 0;
+    let mut offset = indent;
     let mut joiner = SelectionJoiner::Boundary;
-    for line in command.split('\n') {
+    for line in command[indent..].split('\n') {
         let mut rest = line;
         loop {
-            let budget = width.saturating_sub(2).max(1);
+            let marker = usize::from(indent > 0 && offset == indent);
+            let budget = width.saturating_sub(2 + marker).max(1);
             let mut used = 0;
             let mut split = 0;
             let mut boundary = 0;
@@ -277,21 +285,38 @@ fn command_ranges(command: &str, width: usize) -> Vec<(Range<usize>, SelectionJo
     rows
 }
 
+// Keep ordinary indentation. Reserve space for the prompt and a possible
+// continuation so rewrapping a multi-page command cannot hide its first word.
+fn leading_indent(command: &str, width: usize) -> &str {
+    let rest = command.trim_start();
+    let indent = &command[..command.len() - rest.len()];
+    if indent.is_empty() {
+        return "";
+    }
+    let word = rest.split_whitespace().next().unwrap_or_default();
+    if indent.contains(['\n', '\t']) || indent.width() + word.width() > width.saturating_sub(4) {
+        indent
+    } else {
+        ""
+    }
+}
+
 pub(crate) fn command_rows(
     theme: ThemePreference,
     command: &str,
     width: usize,
     height: usize,
+    leading: &str,
 ) -> Vec<ApprovalRow> {
-    let command = crate::tui::transcript::sanitize_user_visible(command);
     if width == 0 || command.trim().is_empty() {
         return Vec::new();
     }
-    let mut ranges = command_ranges(&command, width);
+    let indent = leading.len();
+    let mut ranges = command_ranges(command, width, indent);
     if height > 0 && ranges.len() > height && width >= 6 {
-        ranges = command_ranges(&command, width - 2);
+        ranges = command_ranges(command, width - 2, indent);
     }
-    let logical = crate::tui::tool_renderers::command_line(&command);
+    let logical = crate::tui::tool_renderers::command_line(command);
     let style = |span: &MdSpan| {
         compose_style_with_theme(theme, LineStyle::ToolOutput, &span.style, None, false)
     };
@@ -301,7 +326,7 @@ pub(crate) fn command_rows(
     let mut base = 0;
     ranges
         .into_iter()
-        .map(|(source, joiner)| {
+        .map(|(mut source, joiner)| {
             let mut line = Line::default();
             let prefix = if width < 4 || source.is_empty() {
                 ""
@@ -314,6 +339,17 @@ pub(crate) fn command_rows(
                 line.push_span(Span::styled(prefix, style(prompt)));
             }
             let mut cursor = source.start;
+            if indent > 0 && joiner == SelectionJoiner::Boundary {
+                let marker = if leading.contains('\n') {
+                    "↵"
+                } else if leading.contains('\t') {
+                    "⇥"
+                } else {
+                    "␠"
+                };
+                line.push_span(Span::styled(marker, style(prompt)));
+                source.start = 0;
+            }
             while cursor < source.end {
                 let Some(span) = spans.peek() else {
                     // Even a short highlighter result must not hide any of the command.
@@ -372,7 +408,19 @@ pub(crate) fn approval_content(
     if state.edit_preview {
         body.path(&state.summary, width, theme);
     } else if let Some(command) = &state.command {
-        body.rows = command_rows(theme, command, width, usize::MAX);
+        let command = crate::tui::transcript::sanitize_user_visible(command);
+        let leading = leading_indent(&command, width);
+        body.expandable = !leading.is_empty();
+        if body.expandable && !state.expanded {
+            body.command_indent = Some(leading.to_owned());
+        }
+        body.rows = command_rows(
+            theme,
+            &command,
+            width,
+            usize::MAX,
+            body.command_indent.as_deref().unwrap_or_default(),
+        );
         body.action = 0..body.rows.len();
     } else {
         let text = state.details.as_deref().unwrap_or(&state.summary);
@@ -445,8 +493,9 @@ pub(crate) fn approval_content(
 
     if state.plain_ask && state.command.is_some() {
         body.plain_command_rows = body.action.len();
-        body.expandable = body.plain_command_rows > PLAIN_COMMAND_LIMIT;
-        body.truncated = !state.expanded && body.expandable;
+        let long = body.plain_command_rows > PLAIN_COMMAND_LIMIT;
+        body.expandable |= long;
+        body.truncated = !state.expanded && long;
     }
     if state
         .command

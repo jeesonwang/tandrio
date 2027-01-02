@@ -1232,3 +1232,19 @@ async fn approval8fix_size_error_still_allows_a_fresh_interrupt() {
         Some(InputEvent::CtrlC { .. })
     ));
 }
+
+#[test]
+fn approval8_leading_whitespace_preserves_scope_and_immediate_approval() {
+    for prefix in ["\n".to_owned(), " ".repeat(50)] {
+        let command = prefix + "printf approval-probe";
+        let card = command_card(&command, Some(&command));
+        let mut v = show(55, 14, &card);
+        assert!(card_has(&v, "printf"), "{}", v.test_backend());
+        assert!(card_has(&v, "Scope:"), "{}", v.test_backend());
+        assert_permission_action(&mut v, key('a'), PermissionAction::AllowSession);
+
+        let mut v = show(55, 14, &command_card(&command, None));
+        assert!(card_has(&v, "printf"), "{}", v.test_backend());
+        assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+    }
+}

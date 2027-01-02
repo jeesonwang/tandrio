@@ -312,7 +312,15 @@ impl TuiView {
                 height = height.min(PLAIN_COMMAND_LIMIT);
             }
             if body.action.len() > height {
-                body.replace_command(command_rows(self.theme, cmd, width, height));
+                let cmd = crate::tui::transcript::sanitize_user_visible(cmd);
+                let rows = command_rows(
+                    self.theme,
+                    &cmd,
+                    width,
+                    height,
+                    body.command_indent.as_deref().unwrap_or_default(),
+                );
+                body.replace_command(rows);
                 command = Some(CommandViewport {
                     height,
                     lines: body.action.len(),
@@ -403,6 +411,15 @@ impl TuiView {
     pub(crate) fn painted_approval_lines(&self) -> Option<(Rect, Vec<Option<SelectableLine>>)> {
         let painted = self.approval_layout.as_ref()?;
         Some((painted.layout.outer, painted.selectable.clone()))
+    }
+
+    pub(crate) fn painted_command_indent(&self) -> Option<(usize, &str)> {
+        let plan = self.approval_layout.as_ref()?;
+        if !plan.layout.visible_body.contains(&0) {
+            return None;
+        }
+        let row = usize::from(plan.layout.body.y - plan.layout.outer.y);
+        Some((row, plan.body.command_indent.as_deref()?))
     }
 
     pub(crate) fn painted_approval_omissions(&self) -> Vec<Vec<Range<usize>>> {

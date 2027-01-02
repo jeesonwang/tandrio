@@ -27,8 +27,8 @@ use crate::tui::card::{
 use crate::tui::clipboard::CopyKind;
 use crate::tui::input_box::edit_window;
 use crate::tui::text_selection::{
-    drag_hit, drag_range, selected_cell_range, selected_segments, selected_text,
-    selected_text_with_omissions, Edge, SelectableLine, SelectionJoiner, TextHit, TextSelection,
+    drag_hit, drag_range, selected_cell_range, selected_segments, selected_text_mapped, Edge,
+    SelectableLine, SelectionJoiner, TextHit, TextSelection,
 };
 use crate::tui::wrap::{wrap_spans_with_options, WrapOptions};
 use crate::tui::{LineStyle, MdSpan};
@@ -326,12 +326,26 @@ pub(crate) fn copy_selection(view: &mut TuiView) -> bool {
     let Some(selection) = state.selection else {
         return false;
     };
-    let line = |i: usize| state.lines.get(i)?.clone();
-    let text = if state.omissions.iter().all(Vec::is_empty) {
-        selected_text(selection, line)
-    } else {
-        selected_text_with_omissions(selection, line, |i| state.omissions[i].clone())
-    };
+    let indent = view.painted_command_indent();
+    let text = selected_text_mapped(
+        selection,
+        |i| state.lines.get(i)?.clone(),
+        |i| state.omissions[i].clone(),
+        |out, row, start, text| {
+            // Only the cell immediately after the prompt represents the
+            // original indent. A partial selection of the word stays literal.
+            if let Some((_, original)) =
+                indent.filter(|(line, _)| *line == row && start == "$ ".len())
+            {
+                out.push_str(original);
+                let mut chars = text.chars();
+                chars.next();
+                out.push_str(chars.as_str());
+            } else {
+                out.push_str(text);
+            }
+        },
+    );
     let Some(text) = text else {
         return false;
     };

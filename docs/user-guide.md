@@ -243,6 +243,11 @@ edit in the conversation. With very little room, the card may show only
 one line of the operation and some choices. Choice shortcuts still work
 when their rows are out of view.
 
+When leading whitespace would hide the command, the card shows one marker
+for the prefix (␠ for spaces, ⇥ for tabs, ↵ for line breaks). Select the
+marker to include the original whitespace when copying, or expand details
+with Ctrl+F to inspect the full command.
+
 Use `PageDown` and `PageUp` to read a long command. The title shows the
 current page and total when space permits, and a trailing `…` indicates
 more command text. Keep paging to see any remaining warnings and scope.

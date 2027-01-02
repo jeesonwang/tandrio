@@ -310,6 +310,7 @@ pub(crate) fn selected_segments<'a>(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn selected_text<F>(selection: TextSelection, line_text: F) -> Option<String>
 where
     F: FnMut(usize) -> Option<SelectableLine>,
@@ -320,13 +321,25 @@ where
 /// Resolve screen cells to graphemes before removing display-only byte ranges.
 pub(crate) fn selected_text_with_omissions<F, G>(
     selection: TextSelection,
-    mut line_text: F,
-    mut omit: G,
+    line_text: F,
+    omit: G,
 ) -> Option<String>
 where
     F: FnMut(usize) -> Option<SelectableLine>,
     G: FnMut(usize) -> Vec<Range<usize>>,
 {
+    selected_text_mapped(selection, line_text, omit, |out, _, _, text| {
+        out.push_str(text)
+    })
+}
+
+/// Write each selected run after resolving display cells and removing decorations.
+pub(crate) fn selected_text_mapped(
+    selection: TextSelection,
+    mut line_text: impl FnMut(usize) -> Option<SelectableLine>,
+    mut omit: impl FnMut(usize) -> Vec<Range<usize>>,
+    mut append: impl FnMut(&mut String, usize, usize, &str),
+) -> Option<String> {
     let (start, end) = selection.ordered();
     let mut selected = String::new();
     let mut found = false;
@@ -344,7 +357,7 @@ where
         let mut joiner = if found { selectable.joiner.text() } else { "" };
         for (bytes, _) in selected_segments(selection, line, &selectable, &omit(line)) {
             selected.push_str(joiner);
-            selected.push_str(&selectable.text[bytes]);
+            append(&mut selected, line, bytes.start, &selectable.text[bytes]);
             joiner = "";
             found = true;
         }

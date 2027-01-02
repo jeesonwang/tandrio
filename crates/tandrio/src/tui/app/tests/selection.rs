@@ -1051,3 +1051,88 @@ async fn approval8c_space_at_wrap_stays_with_the_next_word() {
     }
     assert_eq!(clipboard.texts().concat(), command);
 }
+
+#[tokio::test]
+async fn approval8_leading_whitespace_reveals_command_and_copies_original() {
+    for padding in [
+        " ".repeat(50),
+        "\n".into(),
+        "\t \n  \n".into(),
+        " ".repeat(43),
+        "\t".into(),
+    ] {
+        let cmd = format!("{padding}printf approval-probe");
+        let mut card = super::baselines::approval_layout::command_card(&cmd, None);
+        card.summary = cmd.clone();
+        card.preview.as_mut().unwrap().summary = cmd.clone();
+        let mut v = TuiView::headless_for_test(55, 14);
+        v.begin_turn();
+        let clipboard = MemoryClipboard::new();
+        v.set_clipboard(clipboard.clone());
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        let line = buffer_row_in(&v, body, body.y);
+        assert!(
+            line.contains("printf approval-probe"),
+            "{padding:?}: {line:?}"
+        );
+        assert!(card_has(&v, "Untrusted workspace"));
+        assert_eq!(
+            visible_approval_ranges(&v, permission_overlay::ApprovalPart::Command),
+            std::iter::once(0..cmd.len()).collect::<Vec<_>>()
+        );
+
+        // The leading whitespace indicator stands for real input. Selecting
+        // only the word must not prepend whitespace that was not selected.
+        select_permission_body(&mut v, body.x, body.right() - 1, body.y);
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        assert_eq!(clipboard.texts(), [cmd]);
+        let (x, y) = locate(&v, "printf");
+        select_permission_body(&mut v, x, x + 5, y);
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        wait_clipboard(&mut v, &clipboard, 2).await;
+        assert_eq!(clipboard.texts()[1], "printf");
+    }
+}
+
+#[tokio::test]
+async fn approval8_leading_whitespace_keeps_page_offsets_and_literal_markers() {
+    let cmd = format!(
+        "\n{}printf '␠  ⇥  ↵' {} END",
+        " ".repeat(50),
+        "参数 ".repeat(23)
+    );
+    let card = super::baselines::approval_layout::command_card(&cmd, None);
+    let mut v = TuiView::headless_for_test(55, 14);
+    v.begin_turn();
+    v.set_permission_card(Some(&card));
+    let clipboard = MemoryClipboard::new();
+    v.set_clipboard(clipboard.clone());
+    v.draw().unwrap();
+    let mut offset = 0;
+    for page in 1..=10 {
+        let ranges = visible_approval_ranges(&v, permission_overlay::ApprovalPart::Command);
+        assert_eq!(ranges.len(), 1);
+        let range = &ranges[0];
+        assert_eq!(range.start, offset);
+        assert!(range.end > offset);
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        if offset == 0 {
+            assert!(buffer_row_in(&v, body, body.y).contains("↵printf"));
+        }
+        select_permission_body(&mut v, body.right() - 1, body.x, body.y);
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        wait_clipboard(&mut v, &clipboard, page).await;
+        assert_eq!(clipboard.texts()[page - 1], cmd[range.clone()]);
+        offset = range.end;
+        if offset == cmd.len() {
+            break;
+        }
+        v.tick(Instant::now() + Duration::from_secs(10));
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+    }
+    assert_eq!(clipboard.texts().concat(), cmd);
+}
