@@ -1222,25 +1222,62 @@ mod tests {
         let chat = chat::ChatStateHandle::spawn(session_path.clone(), "sys".into())
             .await
             .unwrap();
-        let (sampler, _) = sampler::scripted_handle(write_and_background_scripts());
+        let mut scripts = write_and_background_scripts();
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (reply, events) = tokio::sync::oneshot::channel();
+        scripts.insert(
+            2,
+            sampler::ScriptedResponse::DeferredEvents {
+                started: ready.clone(),
+                events,
+            },
+        );
+        let (sampler, _) = sampler::scripted_handle(scripts);
         let handle = shell::AgentHost::new_session_with_handles(
             cwd.clone(),
             sampler,
             chat,
             std::sync::Arc::new(crate::HeadlessPermission::new(true)),
-            test_wiring(),
+            crate::headless_session_wiring(test_wiring()),
         );
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let started = tokio::time::Instant::now();
-        let code = run_headless(
+        let tasks = handle.tasks().unwrap();
+        let stop = async {
+            ready.notified().await;
+            let running = tasks.running_snapshots();
+            let [task] = running.as_slice() else {
+                panic!("{running:?}")
+            };
+            let args = serde_json::json!({"task_id": task.id}).to_string();
+            let sampler::ScriptedResponse::Events(events) = scripted_call("c3", "kill_task", &args)
+            else {
+                unreachable!()
+            };
+            reply.send(events).unwrap();
+        };
+        let run = run_headless(
             handle,
             "go".into(),
             &mut stdout,
             &mut stderr,
             tokio_util::sync::CancellationToken::new(),
-        )
-        .await;
+        );
+        let (code, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(run, stop)
+        })
+        .await
+        .expect("headless command did not settle");
+        let records = tasks.record_snapshots();
+        let [record] = records.as_slice() else {
+            panic!("{records:?}")
+        };
+        assert_eq!(
+            record.confirmed_termination(),
+            Some(&tools::TerminationReason::ModelStopped)
+        );
+        assert!(record.delivery.is_some());
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "headless waited on the background command"

@@ -1147,6 +1147,7 @@ enum Script {
     Tool,
     Raw(String),
     Text(String),
+    RetainBackground,
     Hang,
     ProviderError {
         stream: bool,
@@ -1261,6 +1262,7 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
         })
         .unwrap_or(0);
     let mut is_auto_title = false;
+    let mut background_id = None;
     if length > 0 {
         let mut body = vec![0; length];
         tokio::io::AsyncReadExt::read_exact(&mut socket, &mut body).await?;
@@ -1290,6 +1292,17 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
         }
         if let Ok(value) = serde_json::from_slice::<Value>(&body) {
             if let Some(messages) = value.get("messages").and_then(Value::as_array) {
+                background_id = messages
+                    .iter()
+                    .rev()
+                    .find(|message| message["role"] == "tool")
+                    .and_then(|message| message["content"].as_str())
+                    .and_then(|text| {
+                        text.lines()
+                            .rev()
+                            .find_map(|line| line.strip_prefix("task_id: "))
+                    })
+                    .map(str::to_owned);
                 if messages.iter().any(|message| {
                     message.get("role").and_then(Value::as_str) == Some("system")
                         && message
@@ -1460,6 +1473,11 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
             write_bytes(&mut socket, &sse_response(&body)).await
         }
         Some(Script::Text(text)) => write_text(&mut socket, &text).await,
+        Some(Script::RetainBackground) => {
+            let id = background_id.expect("background bash receipt must include a task_id");
+            let reply = json!({"answer":"background started","retain_task_ids":[id]});
+            write_text(&mut socket, &reply.to_string()).await
+        }
         None => write_text(&mut socket, "ok").await,
     }
 }
@@ -1468,9 +1486,10 @@ async fn write_text<W: tokio::io::AsyncWrite + Unpin>(
     socket: &mut W,
     text: &str,
 ) -> std::io::Result<()> {
-    let first = format!(
-        r#"{{"choices":[{{"index":0,"delta":{{"content":"{text}"}},"finish_reason":null}}]}}"#
-    );
+    let first = json!({
+        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]
+    })
+    .to_string();
     let body = sse(&[
         &first,
         r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
@@ -2268,7 +2287,7 @@ async fn remote_helper_background_process_is_reaped_on_session_close() {
     let bash = Script::Raw(json!({"choices":[{"index":0,"delta":{"tool_calls":[{
         "index":0,"id":"remote-background","type":"function","function":{"name":"bash","arguments":arguments}
     }]},"finish_reason":"tool_calls"}]}).to_string());
-    let mock = Mock::spawn_with([bash, Script::Text("background started".into())]).await;
+    let mock = Mock::spawn_with([bash, Script::RetainBackground]).await;
     write_config(state.path(), &mock.url, "helper-test-secret");
     let args = json!([
         "--namespace",
@@ -2611,7 +2630,7 @@ async fn remote_helper_runs_and_reaps_commands_in_isolated_linux_namespace() {
         bash_script("docker-second", "printf '%s' \"$ACP_DOCKER_STATE\" > state.txt", false),
         Script::Text("second done".into()),
         bash_script("docker-background", "printf '%s' $$ > running.pid; sleep 300 & printf '%s' $! > child.pid; wait", true),
-        Script::Text("background started".into()),
+        Script::RetainBackground,
     ]).await;
     let state = tempfile::tempdir().unwrap();
     write_config(state.path(), &mock.url, "docker-helper-test-secret");

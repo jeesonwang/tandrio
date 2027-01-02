@@ -6706,6 +6706,9 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
     let a_release = Arc::new(Notify::new());
     let leaf_started = Arc::new(Notify::new());
     let leaf_release = Arc::new(Notify::new());
+    let direct_started = Arc::new(Notify::new());
+    let interrupts_ready = Arc::new(Notify::new());
+    let allow_interrupts = Arc::new(Notify::new());
     let peer_running_started = Arc::new(Notify::new());
     let peer_running_release = Arc::new(Notify::new());
 
@@ -6761,14 +6764,26 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
                     ],
                     // /root/lead: init -> AgentWake executes mixed ops (rejected spawn, accepted spawn, accepted note, effective interrupt, noop interrupt)
                     vec![
+                        calls_response(vec![tool_call(
+                            "l-init-running",
+                            "spawn_agent",
+                            json!({"task_name": "running", "message": "keep running", "agent_type": "default", "fork_turns": "none"}),
+                        )]),
                         completed_with_usage("lead-init", 22_222),
                         calls_response(vec![
                             tool_call("l-bad-spawn", "spawn_agent", json!({"task_name": "bad", "message": "x", "agent_type": "no_such_role"})),
                             tool_call("l-good-spawn", "spawn_agent", json!({"task_name": "sub", "message": "sub work", "agent_type": "default", "fork_turns": "none"})),
                             tool_call("l-note-idle", "send_agent_message", json!({"target": "/root/peer_idle", "message": "sibling note", "mode": "note"})),
-                            tool_call("l-int-run", "interrupt_agent", json!({"target": "/root/peer_running"})),
-                            tool_call("l-int-noop", "interrupt_agent", json!({"target": "/root/peer_idle"})),
                         ]),
+                        gated_calls(
+                            Arc::clone(&interrupts_ready),
+                            Arc::clone(&allow_interrupts),
+                            vec![
+                                tool_call("l-int-sibling", "interrupt_agent", json!({"target": "/root/peer_running"})),
+                                tool_call("l-int-run", "interrupt_agent", json!({"target": "/root/lead/running"})),
+                                tool_call("l-int-noop", "interrupt_agent", json!({"target": "/root/lead/sub"})),
+                            ],
+                        ),
                         completed("lead-wake-done"),
                     ],
                 ],
@@ -6793,6 +6808,8 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
                             },
                         }],
                     )],
+                    // /root/lead/running stays live until its direct parent interrupts it.
+                    vec![gated_text(Arc::clone(&direct_started), Arc::new(Notify::new()), "unexpected exit")],
                     // /root/peer_idle
                     vec![completed("peer-idle-done")],
                     // /root/peer_running
@@ -6900,7 +6917,9 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
     )
     .await
     .unwrap();
-    let lead_snap = wait_for_status(ctrl.as_ref(), "/root/lead", AgentStatus::Completed).await;
+    let setup = wait_for_status(ctrl.as_ref(), "/root/lead", AgentStatus::Completed).await;
+    let setup_turn = setup.last_turn_id.expect("lead setup turn");
+    direct_started.notified().await;
     ctrl.spawn_agent(
         "peer_idle",
         "init pi".into(),
@@ -6949,15 +6968,38 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
     )
     .await
     .unwrap();
+    interrupts_ready.notified().await;
     wait_for_status(ctrl.as_ref(), "/root/lead/sub", AgentStatus::Completed).await;
+    allow_interrupts.notify_one();
+    wait_for_status(
+        ctrl.as_ref(),
+        "/root/lead/running",
+        AgentStatus::Interrupted,
+    )
+    .await;
+    let lead_snap = wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/lead",
+        AgentStatus::Completed,
+        "lead-wake-done",
+    )
+    .await;
+    assert_eq!(
+        snap_by_path(ctrl.as_ref(), "/root/peer_running")
+            .await
+            .status,
+        AgentStatus::Running,
+        "a sibling cannot interrupt the peer"
+    );
+    ctrl.interrupt_agent("/root/peer_running", None, "root-int-peer", &cancel)
+        .await
+        .unwrap();
     wait_for_status(
         ctrl.as_ref(),
         "/root/peer_running",
         AgentStatus::Interrupted,
     )
     .await;
-    wait_for_status(ctrl.as_ref(), "/root/lead", AgentStatus::Completed).await;
-
     let user_prompts_after = f
         .root_chat
         .items()
@@ -6973,10 +7015,11 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
 
     let store = f.store();
     let lead_rec = store.read_record(&lead_snap.session_id).unwrap();
+    // The initial spawn belongs to the setup turn. Count every subsequent effect.
     let accepted: Vec<_> = lead_rec
         .turn_effects
         .iter()
-        .filter(|e| e.state == TurnEffectState::Accepted)
+        .filter(|e| e.state == TurnEffectState::Accepted && e.turn_id != setup_turn)
         .collect();
     assert_eq!(
         accepted.len(),
@@ -6992,6 +7035,9 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
     assert!(accepted
         .iter()
         .any(|e| e.kind == TurnEffectKind::InterruptAgent));
+    assert!(accepted
+        .iter()
+        .all(|e| Some(&e.turn_id) == lead_snap.last_turn_id.as_ref()));
     let wake_turn_ids: BTreeSet<_> = accepted.iter().map(|e| e.turn_id.as_str()).collect();
     assert_eq!(
         wake_turn_ids.len(),

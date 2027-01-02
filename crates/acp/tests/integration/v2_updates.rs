@@ -655,6 +655,9 @@ async fn background_output_releases_content(start_next_turn: bool) {
         "printf '%4096s' '' | tr ' ' 'Q'; ",
         "while [ ! -f acp-background-finish ]; do sleep 0.02; done"
     );
+    let started = Arc::new(Notify::new());
+    let (next_reply, next_events) = tokio::sync::oneshot::channel();
+    let (reply_tx, events) = tokio::sync::oneshot::channel();
     let (mut gateway, scripts) = start(Scripts::new(vec![vec![
         finish(
             vec![],
@@ -665,15 +668,14 @@ async fn background_output_releases_content(start_next_turn: bool) {
                 &format!(r#"{{"command":"{command}","block_until_ms":0}}"#),
             )],
         ),
-        finish(
-            vec![SamplingEvent::TextDelta {
-                request_id: String::new(),
-                text: "after-tool".into(),
-            }],
-            "after-tool",
-            vec![],
-        ),
-        finish(vec![], "next-turn", vec![]),
+        ScriptedResponse::DeferredEvents {
+            started: started.clone(),
+            events,
+        },
+        ScriptedResponse::DeferredEvents {
+            started: Arc::new(Notify::new()),
+            events: next_events,
+        },
     ]]))
     .await;
     let session = gateway.open_session().await;
@@ -683,6 +685,38 @@ async fn background_output_releases_content(start_next_turn: bool) {
     assert!(response["result"]["messageId"].is_string(), "{response}");
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut answered = std::collections::HashSet::new();
+    // The root can finish with a live command only by explicitly retaining
+    // the task registered by Bash. Pump permissions until the post-tool sample.
+    let ready = started.notified();
+    tokio::pin!(ready);
+    loop {
+        answer_permissions(&mut gateway, &mut answered).await;
+        tokio::select! {
+            _ = &mut ready => break,
+            _ = gateway.collect() => {},
+            _ = tokio::time::sleep_until(deadline) => panic!("post-Bash sample did not start"),
+        }
+    }
+    let lifecycle = gateway.gateway().lifecycle();
+    let cell = lifecycle.session(&session).expect("resident session");
+    let tasks = cell.handle().tasks().expect("session tasks");
+    let running = tasks.running_snapshots();
+    assert_eq!(running.len(), 1);
+    let task_id = &running[0].id;
+    let retain = |answer: &str| {
+        let mut reply = ConversationResponse::assistant(
+            json!({"answer":answer,"retain_task_ids":[task_id]}).to_string(),
+            vec![],
+        );
+        reply.stop_reason = Some(StopReason::Stop);
+        vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: reply,
+        }]
+    };
+    reply_tx
+        .send(retain("after-tool"))
+        .expect("send retention reply");
     loop {
         answer_permissions(&mut gateway, &mut answered).await;
         let idle = session_updates(gateway.trace())
@@ -702,11 +736,15 @@ async fn background_output_releases_content(start_next_turn: bool) {
             .call("session/prompt", prompt(&session, "next turn"))
             .await;
         assert!(response["result"]["messageId"].is_string(), "{response}");
+        // Each interactive turn must confirm the still-live task.
+        next_reply
+            .send(retain("next-turn"))
+            .expect("confirm retention on next turn");
         drive_until_idle(&mut gateway, 2).await;
     }
     gateway.collect().await;
-    let lifecycle = gateway.gateway().lifecycle();
-    let cell = lifecycle.session(&session).expect("resident session");
+    assert!(tasks.is_retained(task_id));
+    drop(tasks);
     let baseline_pending = cell.handle().pending_event_content_bytes();
     let baseline_projection = cell.v2_projection_retained_bytes_for_test();
     std::fs::write(gateway.cwd().join("acp-background-release"), b"")

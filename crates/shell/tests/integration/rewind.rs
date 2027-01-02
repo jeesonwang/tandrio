@@ -481,6 +481,8 @@ async fn bash_checkpoint_has_no_file_taint() {
 
 #[tokio::test]
 async fn background_bash_checkpoint_has_no_file_taint() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (reply, events) = tokio::sync::oneshot::channel();
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
@@ -490,10 +492,28 @@ async fn background_bash_checkpoint_has_no_file_taint() {
                 r#"{"command":"sleep 30","block_until_ms":0}"#,
             )],
         ),
-        completed_text("bg"),
+        ScriptedResponse::DeferredEvents {
+            started: started.clone(),
+            events,
+        },
     ])
     .await;
-    let outcome = prompt_and_wait(&spawned.handle, "p1", "bg").await;
+    let retain = async {
+        started.notified().await;
+        let tasks = spawned.handle.running_tasks();
+        let [task] = tasks.as_slice() else {
+            panic!("{tasks:?}")
+        };
+        let body = serde_json::json!({"answer": "bg", "retain_task_ids": [task.id]});
+        reply
+            .send(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(body.to_string(), vec![]),
+            }])
+            .unwrap();
+    };
+    let (outcome, ()) = tokio::join!(prompt_and_wait(&spawned.handle, "p1", "bg"), retain);
+
     assert_eq!(
         outcome,
         TurnOutcome::Completed {

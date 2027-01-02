@@ -435,6 +435,22 @@ mod tests {
         started
     }
 
+    // A pending chat or log write must not let Tokio jump to the next
+    // 120-second alert while another thread services the request.
+    async fn at_current_time<T>(op: impl std::future::Future<Output = T>) -> T {
+        let started = std::time::Instant::now();
+        tokio::pin!(op);
+        loop {
+            tokio::select! {
+                biased;
+                value = &mut op => return value,
+                _ = tokio::task::yield_now() => {
+                    assert!(started.elapsed() < Duration::from_secs(5), "wake operation stalled");
+                }
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn bg_p1_b02_wake_transfer_preserves_timeline_and_rearms_only_new_owner() {
         for early in [true, false] {
@@ -468,7 +484,7 @@ mod tests {
             let transfer = directory
                 .reserve_transfer(std::slice::from_ref(&id), &from, &to)
                 .unwrap();
-            transfer.prepare().await.unwrap();
+            at_current_time(transfer.prepare()).await.unwrap();
             transfer
                 .commit_at(&child, child.versioned_records().0, || true)
                 .unwrap();
@@ -476,13 +492,13 @@ mod tests {
             assert!(parent.received_service(&id));
             assert!(!parent.stall_wake_consumed(&id));
             let event = actor.task_event_rx.try_recv().unwrap();
-            actor.handle_task_event(event.clone()).await;
+            at_current_time(actor.handle_task_event(event.clone())).await;
             if early {
                 assert!(actor.running.is_none());
                 advance(29).await;
                 assert!(parent.stall(&id).is_none());
                 alert_after(&parent, 1).await;
-                actor.maybe_trigger_synthetic_wake().await;
+                at_current_time(actor.maybe_trigger_synthetic_wake()).await;
             }
             let (e, p, pending) = parent.stall(&id).unwrap();
             assert_eq!(e.owner_session_id, to.session_id);
@@ -492,7 +508,7 @@ mod tests {
             assert!(pending, "admission does not deliver the alert");
             assert!(parent.stall_wake_consumed(&id));
             assert_eq!(parent.stall_reminded(&id), !early);
-            actor.handle_task_event(event).await;
+            at_current_time(actor.handle_task_event(event)).await;
             assert_eq!(wakes(&mut events), vec![vec![id.clone()]]);
             assert_eq!(gate.claims.lock().unwrap().len(), 1);
             assert!(parent.confirm_stall(&e));
@@ -516,7 +532,7 @@ mod tests {
             let (mut actor, tasks, gate, mut events, _) = fixture(&dir, &failures).await;
             let id = register(&tasks);
             alert_after(&tasks, 120).await;
-            actor.maybe_trigger_synthetic_wake().await;
+            at_current_time(actor.maybe_trigger_synthetic_wake()).await;
             assert_eq!(gate.claims.lock().unwrap().len(), 1);
             if failures[0] == WouldBlock {
                 assert!(actor.wake_ready());
@@ -525,7 +541,7 @@ mod tests {
             if recovered {
                 tasks.append_log_chunk(&id, b"output");
             }
-            actor.maybe_trigger_synthetic_wake().await;
+            at_current_time(actor.maybe_trigger_synthetic_wake()).await;
             assert!(!actor.wake_ready());
             let admitted = expected > failures.len();
             assert_eq!(actor.running.is_some(), admitted);
@@ -533,7 +549,7 @@ mod tests {
             if !admitted && !recovered {
                 assert!(tasks.stall(&id).unwrap().2);
                 alert_after(&tasks, 120).await;
-                actor.maybe_trigger_synthetic_wake().await;
+                at_current_time(actor.maybe_trigger_synthetic_wake()).await;
                 assert_eq!(tasks.stall(&id).unwrap().0.stall_count, 2);
             }
             let ids = gate.claims.lock().unwrap().clone();

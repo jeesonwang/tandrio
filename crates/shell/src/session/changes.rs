@@ -4184,20 +4184,37 @@ mod tests {
     async fn session_changes_headless_continues_same_ledger() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (reply, events) = tokio::sync::oneshot::channel();
         let handle = open_new(
             &cwd,
             vec![
                 write_script("note.txt", "one\ntwo\n", "c1"),
                 bash_background_script("sleep 30", "c2"),
-                text_script("wrote"),
+                ScriptedResponse::DeferredEvents {
+                    started: started.clone(),
+                    events,
+                },
             ],
         )
         .await;
         let mut events = handle.subscribe().expect("events");
-        assert!(matches!(
-            prompt(&handle, "p1", "write").await,
-            TurnOutcome::Completed { .. }
-        ));
+        let retain = async {
+            started.notified().await;
+            let tasks = handle.running_tasks();
+            let [task] = tasks.as_slice() else {
+                panic!("{tasks:?}")
+            };
+            let body = serde_json::json!({"answer": "wrote", "retain_task_ids": [task.id]});
+            reply
+                .send(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(body.to_string(), vec![]),
+                }])
+                .unwrap();
+        };
+        let (outcome, ()) = tokio::join!(prompt(&handle, "p1", "write"), retain);
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
         let running = handle.running_tasks();
         assert!(
             running.iter().any(|task| task.command == "sleep 30"),
