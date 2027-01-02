@@ -635,8 +635,7 @@ impl OutputActivity {
     }
 
     pub(crate) fn update_sample(&mut self, sample: Option<crate::CommandOutput>) {
-        let Some(sample) = sample.filter(|s| !s.truncated && s.view == crate::OutputView::Snapshot)
-        else {
+        let Some(sample) = sample.filter(crate::CommandOutput::has_reliable_progress) else {
             if self.known || self.version == 0 {
                 self.version = self.version.saturating_add(1);
             }
@@ -3326,6 +3325,7 @@ impl TaskRegistry {
             }
             // Recheck the execution-time sample and provenance under the
             // same lock as intent, output and ownership changes.
+            let accepted = *task.stop_intent.lock().expect("stop intent");
             if let Some((request, view)) = request {
                 if inner.shutting_down
                     || inner.command_pauses != 0
@@ -3335,7 +3335,12 @@ impl TaskRegistry {
                 {
                     return Err(task.activity.snapshot());
                 }
-                if current_status == TaskStatus::Unconfirmed {
+                if accepted == Some(StopOrigin::Model) && !inner.stop_requests.can_join(request, id)
+                {
+                    return Err(task.activity.snapshot());
+                }
+                if current_status == TaskStatus::Unconfirmed && accepted != Some(StopOrigin::Model)
+                {
                     return Ok(KillOutcome::Unconfirmed);
                 }
                 // A known exit can require another release attempt. That path
@@ -3345,11 +3350,15 @@ impl TaskRegistry {
                         current_status,
                         TaskStatus::CleanupPending { .. } | TaskStatus::CleanupUnconfirmed { .. }
                     );
-                if !release_only
+                if accepted != Some(StopOrigin::Model)
+                    && !release_only
                     && (inner.owned_stoppable(id).is_none()
                         || !inner.stop_requests.valid_progress(request, id, task))
                 {
                     return Err(task.activity.snapshot());
+                }
+                if accepted.is_none() && !release_only {
+                    inner.stop_requests.accepted(request, id);
                 }
             } else if origin == StopOrigin::Model {
                 return Err(task.activity.snapshot());
@@ -3372,11 +3381,17 @@ impl TaskRegistry {
             } else {
                 None
             };
-            if cleanup_retry.is_none() {
-                let mut intent = task.stop_intent.lock().expect("stop intent");
-                if intent.is_none() {
-                    *intent = Some(origin);
-                }
+            // A timed-out waiter leaves its handle registered. An authorized
+            // join resumes confirmation only, even if the waiter is gone.
+            let resume = current_status == TaskStatus::Unconfirmed
+                && (accepted.is_some()
+                    || *task.provisional_exit.lock().unwrap() == Some(TerminationReason::TimedOut));
+            if resume {
+                self.resume_external_stop(id, task, Instant::now() + SHUTDOWN_BUDGET);
+            }
+            let initiate = !resume && cleanup_retry.is_none() && accepted.is_none();
+            if initiate {
+                *task.stop_intent.lock().expect("stop intent") = Some(origin);
             }
             let has_live_waiter = task
                 .waiter
@@ -3384,17 +3399,16 @@ impl TaskRegistry {
                 .expect("task waiter")
                 .as_ref()
                 .is_some_and(|w| !w.is_finished());
-            let is_cleanup_retry = cleanup_retry.is_some();
             (
                 task.terminal_rx.clone(),
                 task.stop_notify.clone(),
-                if !is_cleanup_retry && !has_live_waiter {
+                if initiate && !has_live_waiter {
                     task.handle.clone()
                 } else {
                     None
                 },
                 cleanup_retry,
-                !is_cleanup_retry && (has_live_waiter || task.handle.is_none()),
+                initiate && (has_live_waiter || task.handle.is_none()),
             )
         };
 
@@ -3414,7 +3428,10 @@ impl TaskRegistry {
                     self.commit_terminal(id, reason, false, false, None);
                     KillOutcome::Killed
                 }
-                Err(()) => KillOutcome::Unconfirmed,
+                Err(()) => {
+                    self.mark_external_unconfirmed(id);
+                    KillOutcome::Unconfirmed
+                }
             });
         }
 
@@ -3437,6 +3454,54 @@ impl TaskRegistry {
                 None => KillOutcome::Unconfirmed,
             },
         )
+    }
+
+    // Called under the registry lock. The replacement waiter owns the only
+    // completion read until it publishes the exit or exhausts its budget.
+    fn resume_external_stop(&self, id: &str, task: &BackgroundTask, deadline: Instant) {
+        let Some(handle) = task.handle.clone() else {
+            return;
+        };
+        let mut waiter = task.waiter.lock().expect("task waiter");
+        if Instant::now() >= deadline || waiter.as_ref().is_some_and(|w| !w.is_finished()) {
+            return;
+        }
+        let timed_out = *task.provisional_exit.lock().unwrap() == Some(TerminationReason::TimedOut);
+        let registry = self.clone();
+        let id = id.to_owned();
+        let status = task.status.clone();
+        let output = task.output.clone();
+        let notify = task.notify.clone();
+        *waiter = Some(tokio::spawn(async move {
+            if Instant::now() >= deadline {
+                return;
+            }
+            if *status.lock().unwrap() == TaskStatus::Unconfirmed {
+                let Ok(Ok(completion)) =
+                    tokio::time::timeout_at(deadline, handle.wait_completion()).await
+                else {
+                    return;
+                };
+                let exit = completion.exit;
+                // The original waiter could not drain the final output. A later
+                // successful release cannot retroactively certify that drain.
+                let pending = TaskStatus::CleanupUnconfirmed {
+                    code: exit.code,
+                    signal: exit.signal,
+                    timed_out: exit.timed_out || (timed_out && exit.cancelled),
+                    cancelled: exit.cancelled,
+                    output_failed: true,
+                };
+                let (reason, _) = cleanup_termination(pending, registry.stop_reason(&id));
+                registry.transition_to_draining(&id, reason);
+                registry.mark_external_cleanup_unconfirmed(&id, pending);
+            }
+            let _ = tokio::time::timeout_at(
+                deadline,
+                registry.retry_external_cleanup(&id, &handle, &status, &output, &notify),
+            )
+            .await;
+        }));
     }
 
     async fn retry_external_cleanup(
@@ -3491,7 +3556,10 @@ impl TaskRegistry {
             unconfirmed,
             armed: true,
         };
-        if handle.release().await.is_ok() {
+        if matches!(
+            tokio::time::timeout(SHUTDOWN_BUDGET, handle.release()).await,
+            Ok(Ok(()))
+        ) {
             {
                 let mut output = output_arc.lock().expect("task output");
                 if !output.is_empty() && !output.ends_with('\n') {
@@ -3708,6 +3776,7 @@ impl TaskRegistry {
 
     pub async fn shutdown_all_bounded(&self, budget: Duration) -> ShutdownCleanupReport {
         let deadline = tokio::time::Instant::now() + budget;
+        let mut unconfirmed = Vec::new();
         let (mut pending, standalone_external, native_reaps, known_tasks) = {
             let mut inner = self.inner.lock().expect("task registry");
             inner.revision = inner.revision.wrapping_add(1);
@@ -3717,13 +3786,27 @@ impl TaskRegistry {
             for (id, task) in &inner.tasks {
                 let phase = *task.phase.lock().expect("task phase");
                 if phase == TaskPhase::Terminal {
+                    // A reaped leader does not certify descendant cleanup.
+                    // Report the unresolved group without signalling a saved PID.
+                    if task.cleanup_unconfirmed.load(Ordering::Acquire) {
+                        unconfirmed.push(id.clone());
+                    }
                     continue;
                 }
                 let mut intent = task.stop_intent.lock().expect("stop intent");
+                let status = *task.status.lock().expect("task status");
+                if (intent.is_some() || phase == TaskPhase::Draining)
+                    && matches!(
+                        status,
+                        TaskStatus::Unconfirmed | TaskStatus::CleanupUnconfirmed { .. }
+                    )
+                {
+                    self.resume_external_stop(id, task, deadline);
+                }
                 if intent.is_some()
                     || phase == TaskPhase::Draining
                     || matches!(
-                        *task.status.lock().unwrap(),
+                        status,
                         TaskStatus::CleanupPending { .. } | TaskStatus::CleanupUnconfirmed { .. }
                     )
                 {
@@ -3773,6 +3856,8 @@ impl TaskRegistry {
                         false,
                         None,
                     );
+                } else {
+                    registry.mark_external_unconfirmed(&id);
                 }
                 (id, rx)
             }));
@@ -3813,7 +3898,6 @@ impl TaskRegistry {
             }
             let _ = wait_for_terminal(rx, remaining).await;
         }
-        let mut unconfirmed = Vec::new();
         // Retry only unresolved host resources at shutdown. The foreground
         // supervisor already owns cancellation, so never send another signal.
         let failures = self
@@ -4027,6 +4111,7 @@ fn prune_completed_locked(inner: &mut RegistryInner) {
             let active_waiters = task.active_waiters.load(Ordering::Acquire);
             let seq = task.completed_seq.load(Ordering::Acquire);
             if phase == TaskPhase::Terminal
+                && !task.cleanup_unconfirmed.load(Ordering::Acquire)
                 && !needs_delivery
                 && active_waiters == 0
                 && seq > 0
@@ -4073,6 +4158,68 @@ fn prune_completed_locked(inner: &mut RegistryInner) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_clock_snapshot_projected_progress_and_loss() {
+        use crate::{ByteSpan, CommandOutput, OutputView};
+
+        let mut activity = OutputActivity::new();
+        let mut sample = CommandOutput::empty(OutputView::Snapshot);
+        sample.budget = 4;
+        sample.truncated = true;
+        sample.stderr = b"xx".to_vec();
+        sample.stderr_tail = b"xx".to_vec();
+        sample.stderr_total = 5;
+        sample.stderr_head_span = Some(ByteSpan { start: 0, end: 2 });
+        sample.stderr_gap = Some(ByteSpan { start: 2, end: 3 });
+        sample.stderr_tail_span = Some(ByteSpan { start: 3, end: 5 });
+        activity.update_sample(Some(sample.clone()));
+        let first = activity.version;
+        tokio::time::advance(QUIET_INTERVAL).await;
+        activity.update_sample(Some(sample.clone()));
+        assert_eq!(activity.version, first);
+        assert!(activity.raise_if_due(Instant::now()).is_some());
+
+        // Identical retained bytes, but one more byte in the original stream.
+        sample.stderr_total = 6;
+        sample.stderr_gap = Some(ByteSpan { start: 2, end: 4 });
+        sample.stderr_tail_span = Some(ByteSpan { start: 4, end: 6 });
+        activity.update_sample(Some(sample.clone()));
+        assert!(activity.known && !activity.alert);
+        assert_eq!(activity.bytes, 6);
+        assert!(activity.version > first);
+        let round = activity.round;
+        let grown = activity.version;
+        tokio::time::advance(QUIET_INTERVAL).await;
+        assert!(activity.raise_if_due(Instant::now()).is_some());
+
+        // A replaced tail invalidates a stop even if the total is unchanged.
+        sample.stderr_tail[1] = b'y';
+        activity.update_sample(Some(sample.clone()));
+        assert!(activity.version > grown && !activity.alert);
+        assert_eq!(activity.round, round);
+        tokio::time::advance(QUIET_INTERVAL).await;
+        assert!(activity.raise_if_due(Instant::now()).is_some());
+        let stale = activity.version;
+        activity.wake_consumed = true;
+        let mut lost = sample.clone();
+        lost.stderr_tail_span = None;
+        activity.update_sample(Some(lost));
+        assert!(!activity.known && !activity.alert);
+        assert!(activity.version > stale);
+        assert_eq!(activity.next_stall_at(), None);
+        tokio::time::advance(QUIET_INTERVAL).await;
+        activity.update_sample(Some(sample));
+        assert!(activity.known && activity.wake_consumed);
+        assert_eq!(activity.round, round);
+        assert!(activity.version > stale);
+        assert_eq!(
+            activity.next_stall_at(),
+            Some(Instant::now() + QUIET_INTERVAL)
+        );
+        tokio::time::advance(QUIET_INTERVAL).await;
+        assert!(activity.raise_if_due(Instant::now()).is_some());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn bg_p0_clock_snapshot_recovery() {
         let mut activity = OutputActivity::new();

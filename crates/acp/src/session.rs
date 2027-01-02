@@ -276,18 +276,18 @@ enum FallbackHistory {
     Complete(chat::NativeAppendReceipt),
 }
 
-// Preserve the distinction between the caller's soft wait expiring and an
-// error returned by the existing close worker. Other errors keep their
-// existing classification until their own completion semantics are known.
+// Both a soft wait expiry and an incomplete tree receipt leave the resource
+// unconfirmed. Keep ordinary worker failures distinct across all waiters.
+#[derive(Clone)]
 enum CloseWaitError {
-    Deadline(ProtocolError),
+    Unconfirmed(ProtocolError),
     Other(ProtocolError),
 }
 
 impl CloseWaitError {
     fn into_protocol(self) -> ProtocolError {
         match self {
-            Self::Deadline(error) | Self::Other(error) => error,
+            Self::Unconfirmed(error) | Self::Other(error) => error,
         }
     }
 }
@@ -296,7 +296,7 @@ impl CloseWaitError {
 struct CloseState {
     generation: u64,
     running: bool,
-    result: Option<(u64, AcpResult<crate::CleanupReport>)>,
+    result: Option<(u64, Result<crate::CleanupReport, CloseWaitError>)>,
 }
 
 struct SessionInner {
@@ -868,16 +868,9 @@ impl SessionCell {
             .lock()
             .expect("turn cancel")
             .cancel_silent();
-        self.inner
-            .handle
-            .shutdown_subagents()
+        self.confirm_tree_shutdown()
             .await
-            .map_err(|error| ProtocolError::internal(error.to_string()))?;
-        self.inner
-            .handle
-            .shutdown()
-            .await
-            .map_err(ProtocolError::internal)?;
+            .map_err(CloseWaitError::into_protocol)?;
         self.stop_event_pump().await;
         self.settle_terminated_children().await
     }
@@ -974,12 +967,12 @@ impl SessionCell {
                         .await
                     {
                         Ok(Ok(result)) => result,
-                        Ok(Err(_)) => Err(ProtocolError::internal(
+                        Ok(Err(_)) => Err(CloseWaitError::Other(ProtocolError::internal(
                             "session cleanup task failed; retry close",
-                        )),
-                        Err(_) => Err(ProtocolError::internal(
+                        ))),
+                        Err(_) => Err(CloseWaitError::Other(ProtocolError::internal(
                             "session shutdown not confirmed; retry close",
-                        )),
+                        ))),
                     };
                 let mut state = cell.inner.close_state.lock().expect("close state");
                 if state.generation == generation {
@@ -999,7 +992,7 @@ impl SessionCell {
                     let state = self.inner.close_state.lock().expect("close state");
                     if let Some((completed, result)) = &state.result {
                         if *completed == generation {
-                            return result.clone().map_err(CloseWaitError::Other);
+                            return result.clone();
                         }
                     }
                     if state.generation != generation {
@@ -1018,23 +1011,59 @@ impl SessionCell {
             .cleanup_soft
             .min(self.inner.links.limits.cleanup_hard);
         tokio::time::timeout(deadline, wait).await.map_err(|_| {
-            CloseWaitError::Deadline(ProtocolError::internal(
+            CloseWaitError::Unconfirmed(ProtocolError::internal(
                 "session shutdown not confirmed; retry close",
             ))
         })?
     }
 
-    async fn close_until_stopped(&self) -> AcpResult<crate::CleanupReport> {
+    async fn confirm_tree_shutdown(&self) -> Result<(), CloseWaitError> {
+        // Keep the descendants-first fence. The subsequent full-tree pass can
+        // still report incomplete root tasks or newly admitted descendants.
         self.inner
             .handle
             .shutdown_subagents()
             .await
-            .map_err(|error| ProtocolError::internal(error.to_string()))?;
-        self.inner
+            .map_err(|error| CloseWaitError::Other(ProtocolError::internal(error.to_string())))?;
+        let report = self
+            .inner
             .handle
-            .shutdown()
+            .shutdown_tree_with_report()
             .await
-            .map_err(ProtocolError::internal)?;
+            .map_err(|error| CloseWaitError::Other(ProtocolError::internal(error)))?;
+        if report.is_clean() {
+            return Ok(());
+        }
+        // Resource cleanup only carries the message. Preserve the shell's
+        // failure detail there even when the ACP caller also gets the report.
+        let message = match report.errors.as_slice() {
+            [] => "session tree shutdown unconfirmed; retry close".to_owned(),
+            [(_, error)] if report.unconfirmed_agent_paths.len() <= 1 => error.clone(),
+            errors => errors
+                .iter()
+                .map(|(path, error)| format!("{path}: {error}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        };
+        let error = ProtocolError::internal(message).with_data(serde_json::json!({
+            "cleanupUnconfirmedTaskIds": report.cleanup_unconfirmed_task_ids,
+            "unconfirmedAgentPaths": report.unconfirmed_agent_paths,
+            "timedOut": report.timed_out,
+            "errors": report.errors,
+        }));
+        if report.errors.is_empty() {
+            Err(CloseWaitError::Unconfirmed(error))
+        } else {
+            Err(CloseWaitError::Other(error))
+        }
+    }
+
+    async fn close_until_stopped(&self) -> Result<crate::CleanupReport, CloseWaitError> {
+        self.confirm_tree_shutdown().await?;
+        self.finish_close().await.map_err(CloseWaitError::Other)
+    }
+
+    async fn finish_close(&self) -> AcpResult<crate::CleanupReport> {
         // The pump retains the actual receiver and write tickets while a
         // physical write is unconfirmed. Bound this wait without aborting the
         // pump or releasing its owners; a later close may observe its receipt.
@@ -6167,7 +6196,9 @@ impl OwnedResource for SessionCell {
             .await
             .map(|_| ())
             .map_err(|error| match error {
-                CloseWaitError::Deadline(error) => ResourceCleanupError::unconfirmed(error.message),
+                CloseWaitError::Unconfirmed(error) => {
+                    ResourceCleanupError::unconfirmed(error.message)
+                }
                 CloseWaitError::Other(error) => {
                     ResourceCleanupError::new(ResourceId::raw_zero(), error.message)
                 }

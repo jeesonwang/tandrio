@@ -2128,10 +2128,6 @@ async fn process_conversation_turn(
                 )
                 .await;
             if finishing && result.is_ok() {
-                if background.reminder.is_some() {
-                    // Latch only after a veto. This context belongs to the current turn.
-                    ctx.max_turns = effective_block_limit(ctx.finish_policy, ctx.max_turns);
-                }
                 loop_turn_count += 1;
                 if background.turn.vetoed.is_some() {
                     last_paused_text = None;
@@ -2156,6 +2152,11 @@ async fn process_conversation_turn(
             }
             Ok(_) => {}
             Err(outcome) => return outcome,
+        }
+        // Both ordinary finish checks and buffered root replies reach this
+        // point before resampling. Latch the turn-wide limit only on a veto.
+        if background.reminder.is_some() {
+            ctx.max_turns = effective_block_limit(ctx.finish_policy, ctx.max_turns);
         }
         if (!checking || ordinary_batch)
             && identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold()
@@ -5198,6 +5199,62 @@ mod tests {
 
     fn scope(backend: ApiBackend, provider_id: &str, model: &str) -> ProviderScope {
         ProviderScope::new(backend, provider_id, model)
+    }
+
+    #[tokio::test]
+    async fn bg_p1_root_retention_invalid_replies_hit_turn_limit() {
+        for (configured, expected) in [(None, 100), (Some(3), 3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut ctx, _chat) = crate::session::tool_calls::tests::turn_ctx(
+                dir.path().into(),
+                Arc::new(AtomicPermission::allow_all()),
+                Default::default(),
+            )
+            .await;
+            ctx.executor_session_id = "root".into();
+            let tasks = ctx.bridge.tasks.clone();
+            tasks.set_owner_session_id("root");
+            let id =
+                tasks.insert_test_task("service", Default::default(), tools::TaskStatus::Running);
+            let (sampler, probe) =
+                scripted_handle((0..=expected).map(|_| completed_text("invalid")).collect());
+            let (events, rx) = crate::session::session_event_channel();
+            ctx.events = events;
+            ctx.sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
+            ctx.sampler = sampler;
+            ctx.finish_policy = tools::FinishPolicy::InteractiveRoot;
+            ctx.background_task_auto_wake = false;
+            ctx.max_turns = configured;
+            let handle = crate::session::spawn(
+                agent::PromptProfile::default(),
+                ctx,
+                rx,
+                Default::default(),
+                None,
+                false,
+            );
+            let turn = handle.submit_prompt("check".into()).unwrap();
+            let outcome = timeout(Duration::from_secs(30), turn.completion)
+                .await
+                .unwrap()
+                .unwrap();
+            tasks
+                .commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None)
+                .unwrap();
+            handle.shutdown().await.unwrap();
+            assert!(
+                matches!(&outcome, TurnOutcome::Error { message } if message.contains("step limit")),
+                "{outcome:?}"
+            );
+            let requests = probe.captured_requests();
+            assert_eq!(requests.len(), expected);
+            assert!(requests
+                .iter()
+                .all(|request| request.items.iter().any(|item| {
+                    matches!(item, ConversationItem::SystemReminder(row)
+                    if row.content.contains("retain_task_ids") && row.content.contains(&id))
+                })));
+        }
     }
 
     #[tokio::test]

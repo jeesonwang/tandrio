@@ -158,7 +158,7 @@ class MatrixTests(unittest.TestCase):
             with self.subTest(path=path), patch.object(ci_matrix, "changed_paths", return_value=paths):
                 self.assert_jobs(self.run_matrix("push", {"before": "abc", "after": "def"}), expected)
 
-    def test_app_only_dependency_and_source_change(self):
+    def test_app_dependency_and_source_change_also_covers_lock_consumer(self):
         app = next(pkg for pkg in self.metadata["packages"] if pkg["name"] == "tandrio")
         app["dependencies"].append({"name": "icu_properties"})
         lock = ('version=4\n[[package]]\nname="icu_properties"\nversion="2"\n'
@@ -174,10 +174,16 @@ class MatrixTests(unittest.TestCase):
             "Cargo.lock": lock + 'dependencies=["icu_properties"]\n',
             "crates/tandrio/src/tui/app.rs": "fn render() {}",
         })
-        self.assert_jobs(self.run_matrix("push", {"before": base, "after": head}), ["app"])
-        self.assert_jobs(self.pr(base, head), ["app"], ["smoke"])
+        self.assert_jobs(self.run_matrix("push", {"before": base, "after": head}), ["acp", "app"])
+        self.assert_jobs(self.pr(base, head), ["acp", "app"], ["smoke"])
         self.assert_jobs(self.run_matrix("push", {"before": base, "after": head}, "tag"),
                          list(ci_matrix.SHARDS))
+
+    def test_app_only_lock_change_includes_acp_schema_contract(self):
+        lock = 'version=4\n[[package]]\nname="tandrio"\nversion="1"\n'
+        base = self.commit({"Cargo.lock": lock})
+        head = self.commit({"Cargo.lock": lock.replace('version="1"', 'version="2"')})
+        self.assert_jobs(self.pr(base, head), ["acp", "app"], ["smoke"])
 
     def test_lock_only_transitive_change_and_source_union(self):
         lock = ('version=4\n[[package]]\nname="acp"\nversion="1"\ndependencies=["parent"]\n'

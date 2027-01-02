@@ -85,7 +85,9 @@ The current owner can close a healthy service or stop a confirmed hang using onl
 
 The host checks the original request against live progress. An old alert cannot be reused after new output. Without an alert, the host checks progress from the first receipt of the call. New output, uncertain monitoring or an ownership change can prevent a stop. After handoff the new owner must issue a fresh request. Verify terminal status and cleanup. Users can still stop one task from `/tasks`.
 
-If the child encounters an error or reaches a hard limit, Tandrio tries to transfer each eligible running task from that turn to its direct parent. It cleans up the ones it cannot transfer. The failed turn stays failed. Explicitly cancelling the child instead cleans up tasks it still owns, including those it took over. Tasks already transferred to another owner keep running.
+When a child ends with an error or a final permission denial, Tandrio tries to transfer eligible running tasks to the direct parent and cleans up the remaining owned work. A denial followed by guidance continues in the same child. A turn limit affects only tasks launched or taken over by that turn. Work inherited while idle or owned by another turn remains with its owner.
+
+A trusted cancellation takes effect when the host accepts it. It closes admission and cleans up tasks the child still owns, including inherited tasks. A transfer committed before acceptance stays with the new owner. If parent capacity is full, the child retains responsibility. Wait for finite jobs or close services that are no longer needed before retrying.
 
 ## Delegation and capacity
 

@@ -18,6 +18,7 @@ SHARDS = {
 FULL = list(SHARDS)
 # include_str! inputs that Cargo's package dependency graph cannot describe.
 EXTRA_CONSUMERS = {
+    "Cargo.lock": {"acp"},
     "crates/tandrio/tests/fixtures/fork-2e2d3051.json": {"shell"},
 }
 PLATFORM_PATH = re.compile(
@@ -205,6 +206,7 @@ def select_shards(paths, metadata, base, head, is_pr):
     for path in paths:
         if path.startswith("docs/") or path in ("README.md", "README.zh-CN.md", "AGENTS.md"):
             continue
+        affected.update(EXTRA_CONSUMERS.get(path, ()))
         if path == "Cargo.lock":
             locked, external = lock_changes(read_toml(base, path), read_toml(head, path), packages)
             platform |= external
@@ -225,7 +227,6 @@ def select_shards(paths, metadata, base, head, is_pr):
         if not owner:
             return FULL, False, "Shared input or unknown path"
         affected.add(owner)
-        affected.update(EXTRA_CONSUMERS.get(path, ()))
         if path.endswith("/Cargo.toml"):
             old, new = read_toml(base, path), read_toml(head, path)
             platform |= any(old.get(key) != new.get(key) for key in ("target", "features"))

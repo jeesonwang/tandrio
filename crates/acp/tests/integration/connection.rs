@@ -212,6 +212,16 @@ async fn exercise(version: ProtocolFlavor) {
         version.version(),
         "{init}"
     );
+    let info = if version == ProtocolFlavor::V1 {
+        "agentInfo"
+    } else {
+        "info"
+    };
+    assert_eq!(
+        init["result"][info]["version"],
+        env!("CARGO_PKG_VERSION"),
+        "{init}"
+    );
     let observed = gateway.observed_capabilities();
     if version == ProtocolFlavor::V1 {
         assert_eq!(observed["fs"]["readTextFile"], true, "{observed}");

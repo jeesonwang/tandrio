@@ -967,6 +967,36 @@ async fn item3_natural_exit_terminates_pgid_descendant_sleep_600() {
 }
 
 #[tokio::test]
+async fn bg_p1_shutdown_preserves_unconfirmed_terminal_and_refuses_delete() {
+    for delete in [false, true] {
+        let s = spawn_session(vec![]).await;
+        let tasks = s.handle.tasks().unwrap();
+        let id = tasks.insert_test_task("retired leader", Default::default(), TaskStatus::Running);
+        tasks
+            .commit_terminal(&id, TerminationReason::Exited(7), true, false, None)
+            .unwrap();
+        let clean = tasks.insert_test_task("clean", Default::default(), TaskStatus::Running);
+        tasks
+            .commit_terminal(&clean, TerminationReason::Exited(0), false, false, None)
+            .unwrap();
+        if delete {
+            let err = s.handle.delete().await.unwrap_err();
+            assert!(err.contains(&id), "{err}");
+            assert!(s.cwd.join("session.jsonl").is_file());
+        } else {
+            let report = s.handle.shutdown_with_report().await.unwrap();
+            assert_eq!(report.cleanup_unconfirmed_task_ids, [id.clone()]);
+            assert!(!report.timed_out);
+        }
+        assert!(tasks.stop_reason(&id).is_none());
+        let item = tasks.record_snapshot(&id).unwrap();
+        assert_eq!(item.termination, Some(TerminationReason::Exited(7)));
+        assert!(item.confirmed_termination().is_none());
+        s.handle.shutdown_history().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn item3_setsid_cleanup_unconfirmed_detected_without_hang() {
     let s = spawn_session(vec![completed_text("ok")]).await;
     let tasks = s.handle.tasks().unwrap();
@@ -5162,7 +5192,13 @@ async fn bg_p0_unconfirmed_exit() {
             .await
             .unwrap()
             .unwrap();
-        s.close().await;
+        if cleanup {
+            let shutdown = s.handle.shutdown_with_report().await.unwrap();
+            assert_eq!(shutdown.cleanup_unconfirmed_task_ids, [id.clone()]);
+            s.handle.shutdown_history().await.unwrap();
+        } else {
+            s.close().await;
+        }
         assert_eq!(s._probe.captured_requests().len(), 1);
         assert_eq!(report.unresolved[0].task_id, id);
         assert!(tasks.record_snapshot(&id).unwrap().delivery.is_none());
@@ -5262,7 +5298,12 @@ async fn bg_p0_unconfirmed_wait_error() {
         let actual = tasks.record_snapshot(&id).unwrap();
         let requests = s._probe.captured_requests();
         if let Some(other) = pending {
-            s.close_with_test_task(&other).await;
+            tasks
+                .commit_terminal(&other, TerminationReason::Exited(7), false, false, None)
+                .unwrap();
+            let shutdown = s.handle.shutdown_with_report().await.unwrap();
+            assert_eq!(shutdown.cleanup_unconfirmed_task_ids, [id.clone()]);
+            s.handle.shutdown_history().await.unwrap();
             assert_eq!(requests.len(), 1);
             assert!(actual.confirmed_termination().is_none() && actual.delivery.is_none());
             let report = report.unwrap();

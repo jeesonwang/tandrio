@@ -257,6 +257,7 @@ async fn fixture_for_sampler_capacity(
 struct LongSessionSource {
     sender: shell::SessionEventSender,
     admission: Arc<shell::EventProcessingAdmission>,
+    shutdown_reports: mpsc::UnboundedSender<tools::ShutdownCleanupReport>,
 }
 
 struct LongSessionIdFactory {
@@ -286,9 +287,11 @@ impl crate::SessionFactory for LongSessionIdFactory {
         let shell::EventDeliveryPolicy::ReliablePrepared(_, admission) = &delivery else {
             panic!("custom factory requires real gateway admission");
         };
+        let (shutdown_reports, mut pending_reports) = mpsc::unbounded_channel();
         *self.source.lock().unwrap() = Some(LongSessionSource {
             admission: admission.clone(),
             sender: sender.with_policy(delivery),
+            shutdown_reports,
         });
         let (commands, mut command_receiver) = mpsc::unbounded_channel();
         let backing_handle = runtime.handle;
@@ -302,6 +305,11 @@ impl crate::SessionFactory for LongSessionIdFactory {
                         return;
                     }
                     SessionCommand::ConfirmShutdownWithReport { respond_to } => {
+                        // An incomplete receipt leaves the actor available for a retry.
+                        if let Ok(report) = pending_reports.try_recv() {
+                            let _ = respond_to.send(Ok(report));
+                            continue;
+                        }
                         let result = backing_handle.shutdown_with_report().await;
                         let history = backing_handle.shutdown_history().await;
                         let _ = respond_to.send(result.and_then(|report| history.map(|()| report)));
@@ -339,6 +347,84 @@ impl crate::SessionFactory for LongSessionIdFactory {
     ) -> AcpResult<Vec<shell::RouteSnapshot>> {
         Ok(Vec::new())
     }
+}
+
+#[tokio::test]
+async fn root_shutdown_incomplete_reports_keep_close_retryable() {
+    let source = Arc::new(Mutex::new(None));
+    let (_home, gateway, cell, driver, _client) = fixture_for_sampler_capacity_and_id(
+        2,
+        sampler::scripted_handle(vec![]).0,
+        256 * 1024,
+        Some(("root-receipt".into(), source.clone())),
+    )
+    .await;
+    let _guard = AbortTaskOnDrop(Some(driver.abort_handle()));
+    let source = source.lock().unwrap().take().unwrap();
+    let id = cell.native_id();
+    let incomplete = tools::ShutdownCleanupReport {
+        cleanup_unconfirmed_task_ids: vec!["b-42".into()],
+        timed_out: false,
+    };
+    let timeout = tools::ShutdownCleanupReport {
+        timed_out: true,
+        ..Default::default()
+    };
+    source.shutdown_reports.send(incomplete.clone()).unwrap();
+    let error = gateway.lifecycle().close(&id).await.unwrap_err();
+    assert_eq!(error.code, ProtocolError::INTERNAL_ERROR);
+    let data = error.data.unwrap();
+    assert_eq!(
+        data["cleanupUnconfirmedTaskIds"],
+        serde_json::json!(["b-42"])
+    );
+    assert_eq!(data["timedOut"], false);
+    assert!(gateway.lifecycle().session(&id).is_some());
+
+    source.shutdown_reports.send(timeout.clone()).unwrap();
+    let error = cell.seal_transport_ended().await.unwrap_err();
+    assert_eq!(error.data.unwrap()["timedOut"], true);
+
+    for report in [incomplete, timeout] {
+        source.shutdown_reports.send(report).unwrap();
+        let mut resource = cell.clone();
+        assert!(resource.cleanup().await.unwrap_err().unconfirmed);
+        assert!(!cell.handle().is_root_shutdown_confirmed());
+        assert!(!cell.consumer_shutdown_requested());
+        assert!(gateway.lifecycle().session(&id).is_some());
+    }
+
+    gateway.lifecycle().close(&id).await.unwrap();
+    assert!(cell.handle().is_root_shutdown_confirmed());
+    assert!(cell.consumer_shutdown_requested());
+    assert!(gateway.lifecycle().session(&id).is_none());
+    assert_eq!(cell.close().await.unwrap().confirmed, 1);
+}
+
+#[tokio::test]
+async fn root_shutdown_failure_keeps_delete_intent_until_clean_retry() {
+    let (_home, gateway, cell, driver, _client) = fixture().await;
+    let _guard = AbortTaskOnDrop(Some(driver.abort_handle()));
+    let id = cell.native_id();
+    let path = cell.handle().session_path();
+    let release = Arc::new(Notify::new());
+    release.notify_one();
+    cell.handle()
+        .set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+            started: Arc::new(Notify::new()),
+            release,
+            fail_with: Some("root cleanup failed".into()),
+        }));
+    let error = gateway.lifecycle().delete(&id).await.unwrap_err();
+    assert_eq!(error.data.unwrap()["errors"][0][1], "root cleanup failed");
+    assert!(path.exists() && chat::session_deletion_pending(&path));
+    assert!(gateway.lifecycle().session(&id).is_some());
+    assert!(!cell.consumer_shutdown_requested());
+
+    cell.handle().set_shutdown_test_hold(None);
+    gateway.lifecycle().delete(&id).await.unwrap();
+    assert!(!path.exists() && !chat::session_deletion_pending(&path));
+    assert!(gateway.lifecycle().session(&id).is_none());
 }
 
 async fn fixture_for_sampler_capacity_and_id(
@@ -2871,7 +2957,9 @@ async fn root_v2_terminal_long_escaped_session_id_remains_prepaid() {
     )
     .await;
     assert_eq!(cell.native_id(), session_id);
-    let LongSessionSource { sender, admission } = source_slot.lock().unwrap().take().unwrap();
+    let LongSessionSource {
+        sender, admission, ..
+    } = source_slot.lock().unwrap().take().unwrap();
     let budget = cell.inner.links.content_budget.clone();
     cell.inner
         .usage_v2

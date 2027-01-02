@@ -57,7 +57,9 @@ pub(super) fn effective_block_limit(
     configured: Option<u32>,
 ) -> Option<u32> {
     match policy {
-        tools::FinishPolicy::HeadlessBlock => configured.or(Some(DEFAULT_CHILD_MAX_TURNS)),
+        tools::FinishPolicy::HeadlessBlock | tools::FinishPolicy::InteractiveRoot => {
+            configured.or(Some(DEFAULT_CHILD_MAX_TURNS))
+        }
         _ => configured,
     }
 }
@@ -218,13 +220,14 @@ impl TaskCheckSnapshot {
     }
 
     pub(super) fn retention_offer(&self, registry: &tools::TaskRegistry) -> Vec<String> {
-        self.actions
-            .iter()
-            .filter(|(id, action)| {
-                **action == TaskAction::Wait(TaskPhase::Running) && registry.retainable(id)
-            })
-            .map(|(id, _)| id.clone())
-            .collect()
+        // The actor can accept only a complete offer. Rebuild it on the
+        // next request after delivery, draining or other obligations settle.
+        if self.actions.iter().any(|(id, action)| {
+            *action != TaskAction::Wait(TaskPhase::Running) || !registry.retainable(id)
+        }) {
+            return Vec::new();
+        }
+        self.actions.keys().cloned().collect()
     }
 
     pub(super) fn offer_text(&self, ids: &[String]) -> String {
@@ -802,7 +805,38 @@ mod tests {
         assert_eq!(effective_block_limit(HeadlessBlock, None), Some(100));
         assert_eq!(effective_block_limit(HeadlessBlock, Some(6)), Some(6));
         assert_eq!(effective_block_limit(ChildBlock, Some(7)), Some(7));
-        assert_eq!(effective_block_limit(InteractiveRoot, None), None);
+        assert_eq!(effective_block_limit(InteractiveRoot, None), Some(100));
+        assert_eq!(effective_block_limit(InteractiveRoot, Some(6)), Some(6));
+        assert_eq!(effective_block_limit(InteractiveRoot, Some(150)), Some(150));
+    }
+
+    #[test]
+    fn bg_p1_root_retention_defers_offer_until_delivery() {
+        let registry = TaskRegistry::new();
+        registry.set_owner_session_id("root");
+        let id =
+            registry.insert_test_task("service", Default::default(), tools::TaskStatus::Running);
+        let service = registry.record_snapshot(&id).unwrap();
+        let job = registry.insert_test_task("job", Default::default(), tools::TaskStatus::Running);
+        let failed = registry
+            .commit_terminal(&job, TerminationReason::Exited(7), false, false, None)
+            .unwrap();
+        let mut coordinator = SessionTaskCoordinator::new();
+        coordinator.on_task_completed(TaskCompleteEvent {
+            id: failed.id.clone(),
+            snapshot: failed.clone(),
+        });
+        let records = [service, failed];
+        let pending = coordinator.check_snapshot(Some("root"), &records);
+        assert_eq!(pending.actions[&job], TaskAction::Deliver);
+        assert!(pending.retention_offer(&registry).is_empty());
+        let (draft, ids) = coordinator.reserve_next_batch(16, 16384).unwrap();
+        let reserved = coordinator.check_snapshot(Some("root"), &records);
+        assert_eq!(reserved.actions[&job], TaskAction::AwaitDelivery);
+        assert!(reserved.retention_offer(&registry).is_empty());
+        coordinator.commit_batch_delivered(&ids, &draft.delivery_id, 1, None, &registry);
+        let delivered = coordinator.check_snapshot(Some("root"), &records);
+        assert_eq!(delivered.retention_offer(&registry), [id]);
     }
 
     fn state(id: &str) -> BackgroundTurnState {

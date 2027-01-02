@@ -10,6 +10,10 @@ For an interactive root with running tasks, the final model reply must be one ob
 
 Use the owner-visible terminal result and `TaskRecordSnapshot.delivery` in place of the former sampling observation book, `DeliveryProof` and `SubmissionAnchor`. Check the termination reason, output drain and cleanup separately. Historical receipts describe past transfers only. Missing retention lists default to empty. Restoring a session does not restore a grant, attach to a PID or replay a command.
 
+Use `shutdown_tree_with_report()` and inspect `is_clean()` before deleting session state. A known exit code can coexist with unconfirmed descendant cleanup. ACP close and delete report incomplete cleanup to the client and keep the session available for retry. The V1 and V2 initialization responses use the ACP package version.
+
+See the [background task lifecycle specification](superpowers/specs/2026-12-30-background-task-lifecycle-design.md) for the ownership, cancellation and delivery rules.
+
 # Upgrading from the pre-rename build
 
 The application is now Tandrio; the command and Cargo package are `tandrio`.

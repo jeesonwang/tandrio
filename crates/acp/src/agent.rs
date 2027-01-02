@@ -59,7 +59,7 @@ fn v1_agent(
                             .agent_capabilities(v1::AgentCapabilities::new().load_session(true).session_capabilities(serde_json::from_value(serde_json::json!({"list":{},"resume":{},"close":{},"delete":{},"fork":{},"additionalDirectories":{}})).expect("session capabilities")).meta(serde_json::from_value::<serde_json::Map<String, Value>>(crate::extensions::advertise_meta(true)).expect("legacy capability")).mcp_capabilities(serde_json::from_value(crate::mcp::agent_mcp_capabilities(crate::ProtocolFlavor::V1)).expect("MCP capabilities")).prompt_capabilities(
                                 serde_json::from_value(serde_json::json!({"image":inner.lifecycle.input_capabilities().images,"audio":false,"embeddedContext":true})).expect("prompt capabilities")
                             ))
-                            .agent_info(v1::Implementation::new("tandrio", "0.1.0"))
+                            .agent_info(v1::Implementation::new("tandrio", env!("CARGO_PKG_VERSION")))
                             .auth_methods(crate::auth_wire::v1_auth_methods(&inner, request.client_capabilities.auth.terminal)),
                     )
                 }
@@ -541,7 +541,7 @@ fn v2_agent(
                     responder.respond(
                         v2::InitializeResponse::new(
                             request.protocol_version,
-                            v2::Implementation::new("tandrio", "0.1.0"),
+                            v2::Implementation::new("tandrio", env!("CARGO_PKG_VERSION")),
                         )
                         .capabilities(
                             v2::AgentCapabilities::new().session(v2::SessionCapabilities::new().delete(v2::SessionDeleteCapabilities::new()).fork(v2::SessionForkCapabilities::new()).mcp(serde_json::from_value::<v2::McpCapabilities>(crate::mcp::agent_mcp_capabilities(crate::ProtocolFlavor::V2)).expect("MCP capabilities")).prompt(

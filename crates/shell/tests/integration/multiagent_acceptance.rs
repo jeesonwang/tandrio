@@ -14902,7 +14902,8 @@ with socket.socket() as s:
     s.bind(('127.0.0.1',0))
     s.listen()
     print('ready',flush=True)
-    Path('address').write_text(str(s.getsockname()[1]))
+    Path('address.tmp').write_text(str(s.getsockname()[1]))
+    Path('address.tmp').replace('address')
     while True:
         c,_=s.accept()
         with c:
@@ -14924,7 +14925,8 @@ with socket.socket() as s:
 from pathlib import Path
 while not Path('address').exists(): time.sleep(.01)
 with socket.create_connection(('127.0.0.1',int(Path('address').read_text())),timeout=3) as s:
-    Path('pid').write_bytes(s.recv(64))
+    Path('pid.tmp').write_bytes(s.makefile('rb').read())
+    Path('pid.tmp').replace('pid')
 {end}
 "#
         ),
@@ -15140,22 +15142,48 @@ with socket.create_connection(('127.0.0.1',int(Path('address').read_text())),tim
 
 #[tokio::test]
 async fn bg_p1_b03_max_turns_hands_off_running_task_and_keeps_failure() {
-    check_b03_child_max_turns(true).await;
+    check_b03_child_exit(true, B03Exit::MaxTurns).await;
 }
 
 #[tokio::test]
 async fn bg_p1_b03_max_turns_cleans_running_task_without_receiver() {
-    check_b03_child_max_turns(false).await;
+    check_b03_child_exit(false, B03Exit::MaxTurns).await;
 }
 
-async fn check_b03_child_max_turns(can_receive: bool) {
+#[tokio::test]
+async fn bg_p1_b03_permission_denied_hands_off_and_keeps_denial() {
+    check_b03_child_exit(true, B03Exit::Denied).await;
+}
+
+#[tokio::test]
+async fn bg_p1_b03_permission_denied_cleans_without_receiver() {
+    check_b03_child_exit(false, B03Exit::Denied).await;
+}
+
+#[derive(Clone, Copy)]
+enum B03Exit {
+    MaxTurns,
+    Denied,
+}
+
+async fn check_b03_child_exit(can_receive: bool, exit: B03Exit) {
+    let denied = matches!(exit, B03Exit::Denied);
+    let permission = denied.then(|| QueuedAskPermission::new(false));
+    let last_call = match exit {
+        B03Exit::MaxTurns => tool_call("inspect", "read_file", json!({"file_path":"child-group"})),
+        B03Exit::Denied => tool_call(
+            "denied",
+            "write_file",
+            json!({"file_path":"denied.txt","content":"forbidden"}),
+        ),
+    };
     let mut roles = RoleCatalog::builtin();
     roles
         .register(AgentRole {
             name: "limited".into(),
             description: "Two-step worker".into(),
             can_background_bash: true,
-            max_turns: Some(2),
+            max_turns: Some(if denied { 4 } else { 2 }),
             fork_turns: Some(ForkTurns::None),
             ..Default::default()
         })
@@ -15176,11 +15204,14 @@ async fn check_b03_child_max_turns(can_receive: bool) {
                 gated_calls(
                     started.clone(),
                     release.clone(),
-                    vec![tool_call("inspect", "read_file", json!({"file_path":"child-group"}))],
+                    vec![last_call],
                 ),
             ]],
         )],
-        Arc::new(AtomicPermission::allow_all()),
+        match &permission {
+            Some(handle) => handle.clone(),
+            None => Arc::new(AtomicPermission::allow_all()),
+        },
         |w, _| w.with_role_catalog(roles).with_background_task_auto_wake(false),
     )
     .await;
@@ -15235,9 +15266,17 @@ async fn check_b03_child_max_turns(can_receive: bool) {
     // SAFETY: signal zero only probes the fixture's process group.
     let probe = || unsafe { libc::kill(-group, 0) };
     assert_eq!(probe(), 0);
+    if let Some(permission) = permission {
+        permission.push_for_path(WORKER, PermissionDecision::Deny, None);
+    }
     release.notify_one();
 
-    let failed = wait_for_status(ctrl.as_ref(), WORKER, AgentStatus::Errored).await;
+    let status = if denied {
+        AgentStatus::Interrupted
+    } else {
+        AgentStatus::Errored
+    };
+    let failed = wait_for_status(ctrl.as_ref(), WORKER, status).await;
     assert_eq!(failed.session_id, worker.session_id);
     assert_eq!(failed.last_turn_id.as_ref(), Some(&turn));
     assert_eq!(
@@ -15249,7 +15288,7 @@ async fn check_b03_child_max_turns(can_receive: bool) {
     let matches_turn = |m: &AgentMessageItem| {
         m.sender_session_id == worker.session_id && m.turn_id.as_ref() == Some(&turn)
     };
-    wait_until_async("max turns result", || async {
+    wait_until_async("abnormal worker result", || async {
         f.read_agent_messages_on_root()
             .await
             .iter()
@@ -15260,15 +15299,23 @@ async fn check_b03_child_max_turns(can_receive: bool) {
     let results: Vec<_> = mail.iter().filter(|m| matches_turn(m)).collect();
     assert_eq!(results.len(), 1);
     let result = results[0];
-    assert_eq!(result.status, Some(protocol::AgentTurnStatus::Errored));
+    if denied {
+        assert_eq!(result.status, Some(protocol::AgentTurnStatus::Interrupted));
+        assert!(result.body.contains("permission denied"), "{}", result.body);
+        assert!(!f.cwd.join("denied.txt").exists());
+    } else {
+        assert_eq!(result.status, Some(protocol::AgentTurnStatus::Errored));
+        if can_receive {
+            assert!(
+                result.body.contains("maximum of 2 steps"),
+                "{}",
+                result.body
+            );
+        }
+    }
     let report = result.background_tasks.as_ref().unwrap();
     assert_eq!(report.owner_agent_path, WORKER);
     if can_receive {
-        assert!(
-            result.body.contains("maximum of 2 steps"),
-            "{}",
-            result.body
-        );
         assert!(report.unresolved.is_empty());
         assert_eq!(report.handoffs.len(), 1);
         let receipt = &report.handoffs[0];
@@ -15286,7 +15333,7 @@ async fn check_b03_child_max_turns(can_receive: bool) {
     } else {
         assert_eq!(
             report.reason,
-            Some(protocol::BackgroundReportReason::MaxTurns)
+            (!denied).then_some(protocol::BackgroundReportReason::MaxTurns)
         );
         assert!(report.handoffs.is_empty());
         assert_eq!(report.unresolved.len(), 1);

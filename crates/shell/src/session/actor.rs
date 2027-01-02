@@ -2217,7 +2217,7 @@ impl SessionActor {
         let fallback = request.hard_stop.is_some()
             || delivery_failure
             || refused
-            || matches!(request.candidate, TurnOutcome::Error { .. });
+            || self.abnormal_worker_exit(&key, &request.candidate);
         let registry = &self.turn_ctx.bridge.tasks;
         if self.turn_ctx.finish_policy == tools::FinishPolicy::ChildBlock {
             let final_text = match &request.candidate {
@@ -5279,6 +5279,27 @@ impl SessionActor {
         }
     }
 
+    // An approval denial with guidance continues the delegation in the same
+    // child. Leave its tasks there and let settlement consume the guidance.
+    // Sampling interruptions and pending questions are not worker failures.
+    fn abnormal_worker_exit(&self, key: &TurnKey, outcome: &TurnOutcome) -> bool {
+        match outcome {
+            TurnOutcome::Error { .. } | TurnOutcome::RejectedInteraction { .. } => true,
+            TurnOutcome::PermissionDenied => {
+                let owner = self.turn_ctx.execution_owner_for_turn(&key.prompt_id);
+                self.turn_ctx
+                    .pending_approval_guidance
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry
+                    .as_ref()
+                    .is_none_or(|(stored, _)| stored != &owner)
+            }
+            _ => false,
+        }
+    }
+
     // Errors may escape before the worker reaches its normal boundary (e.g.
     // sampler errors or a panic). The actor still owns admission at this point.
     async fn handoff_failed_worker(&mut self, key: &TurnKey, outcome: &TurnOutcome) {
@@ -5286,7 +5307,9 @@ impl SessionActor {
         let stop = match outcome {
             TurnOutcome::MaxTurnsReached { .. } => Some(Reason::MaxTurns),
             TurnOutcome::StationarityEnded => Some(Reason::Stationarity),
-            TurnOutcome::Error { .. } => self.running.as_ref().and_then(|run| run.limit_on_exit),
+            _ if self.abnormal_worker_exit(key, outcome) => {
+                self.running.as_ref().and_then(|run| run.limit_on_exit)
+            }
             _ => return,
         };
         let deadline = tokio::time::Instant::now() + tools::SHUTDOWN_BUDGET;
@@ -5351,6 +5374,12 @@ impl SessionActor {
             && run.frozen.is_none()
             && run.pending.is_none()
         {
+            if matches!(outcome, TurnOutcome::PermissionDenied) {
+                // Seal this owner's guidance before selecting the exit path.
+                self.turn_ctx
+                    .pending_approval_guidance
+                    .close_turn(&self.turn_ctx.execution_owner_for_turn(&key.prompt_id));
+            }
             self.handoff_failed_worker(&key, &outcome).await;
         }
         self.drain_task_events();
@@ -5798,7 +5827,7 @@ impl SessionActor {
             TurnOutcome::MaxTurnsReached { .. } | TurnOutcome::StationarityEnded
         );
         let child_error = self.turn_ctx.finish_policy == tools::FinishPolicy::ChildBlock
-            && matches!(frozen.candidate, TurnOutcome::Error { .. });
+            && self.abnormal_worker_exit(&frozen.key, &frozen.candidate);
         if (hard_limit || child_error)
             && !self.exit_after_transition
             && matches!(
@@ -14129,6 +14158,83 @@ mod tests {
             }
             close_bg_actor(actor).await;
         }
+    }
+
+    #[tokio::test]
+    async fn bg_p1_b03_rejected_interaction_hands_off_unless_control_won() {
+        for control in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut actor, key, rx, _events) = bg_actor(&dir).await;
+            let (child, parent, directory, from, to) = setup_actor_transfer(&mut actor, &dir);
+            let id = running_job(&child, &key);
+            stop_bg_worker(&mut actor).await;
+            if control {
+                let run = actor.running.as_mut().unwrap();
+                run.pending = Some(PendingTurnTransition::Cancel {
+                    drop_queue: false,
+                    quiet_drop: false,
+                });
+                run.turn_cancel.cancel();
+            }
+            let outcome = TurnOutcome::RejectedInteraction {
+                code: -32602,
+                message: "invalid answer".into(),
+            };
+            actor
+                .handle_turn_finished(TurnFinished {
+                    key,
+                    outcome: outcome.clone(),
+                    worker_error: None,
+                    checkpoint_error: None,
+                })
+                .await;
+            assert_eq!(rx.await.unwrap(), outcome);
+            assert_eq!(directory.lookup(&id), Some(if control { from } else { to }));
+            let (owner, other) = if control {
+                (&child, &parent)
+            } else {
+                (&parent, &child)
+            };
+            assert!(other.record_snapshot(&id).is_none());
+            assert!(owner.stop_reason(&id).is_none());
+            let snapshot = owner.record_snapshot(&id).unwrap();
+            assert!(snapshot.termination.is_none() && snapshot.delivery.is_none());
+            owner
+                .commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None)
+                .unwrap();
+            close_bg_actor(actor).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_p1_b03_guidance_and_pauses_keep_child_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, key, _rx, _events) = bg_actor(&dir).await;
+        let (child, parent, directory, from, _) = setup_actor_transfer(&mut actor, &dir);
+        let id = running_job(&child, &key);
+        let owner = actor.turn_ctx.execution_owner_for_turn(&key.prompt_id);
+        let guidance = actor.turn_ctx.pending_approval_guidance.clone();
+        assert!(guidance.record(&owner, "continue".into()));
+        guidance.close_turn(&owner);
+        for outcome in [
+            TurnOutcome::PermissionDenied,
+            TurnOutcome::WaitingUser {
+                question_id: "q".into(),
+                message: "next?".into(),
+            },
+            TurnOutcome::Cancelled,
+        ] {
+            assert!(!actor.abnormal_worker_exit(&key, &outcome));
+            actor.handoff_failed_worker(&key, &outcome).await;
+            assert_eq!(directory.lookup(&id), Some(from.clone()));
+            assert!(parent.record_snapshot(&id).is_none());
+            assert!(child.stop_reason(&id).is_none());
+        }
+        assert_eq!(guidance.take(&owner).as_deref(), Some("continue"));
+        child
+            .commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None)
+            .unwrap();
+        close_bg_actor(actor).await;
     }
 
     #[tokio::test]

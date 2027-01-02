@@ -452,6 +452,20 @@ async fn block_until_then_background() {
 }
 
 #[tokio::test]
+async fn bg_p1_extreme_block_wait_cannot_extend_native_timeout() {
+    let out = run_on(
+        "exec sleep 30",
+        serde_json::json!({"timeout": 200, "block_until_ms": i64::MAX}),
+    )
+    .await;
+    assert!(
+        !out.ok && out.prompt_text.contains("timeout after 200ms"),
+        "{out:?}"
+    );
+    assert!(!out.prompt_text.contains("task_id:"));
+}
+
+#[tokio::test]
 async fn timeout_shorter_than_block_until_kills() {
     let out = run_on(
         "sleep 30",

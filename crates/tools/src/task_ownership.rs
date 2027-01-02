@@ -99,6 +99,8 @@ struct StopEntry {
 
 enum StopBasis {
     Unbound,
+    // This request may observe an existing model stop, never initiate one.
+    Join,
     Version(u64),
     Refresh {
         at_receipt: Option<u64>,
@@ -108,6 +110,23 @@ enum StopBasis {
 }
 
 impl StopRequests {
+    pub(super) fn can_join(&self, request: &str, id: &str) -> bool {
+        self.entry(request, id)
+            .is_some_and(|entry| matches!(entry.basis, StopBasis::Join))
+    }
+
+    pub(super) fn accepted(&mut self, request: &str, id: &str) {
+        if let Some(entry) = self
+            .requests
+            .iter_mut()
+            .rev()
+            .find(|(r, _)| r == request)
+            .and_then(|(_, entries)| entries.get_mut(id))
+        {
+            entry.basis = StopBasis::Join;
+        }
+    }
+
     fn entry(&self, request: &str, id: &str) -> Option<&StopEntry> {
         self.requests
             .iter()
@@ -199,6 +218,9 @@ impl TaskRegistry {
                         StopBasis::Version(e.progress_version)
                     }
                     Some(_) => StopBasis::Refused,
+                    None if *task.stop_intent.lock().unwrap() == Some(StopOrigin::Model) => {
+                        StopBasis::Join
+                    }
                     None => StopBasis::Unbound,
                 };
                 Some((
@@ -292,7 +314,15 @@ impl TaskRegistry {
             self.prepare_stop_call(request, id).await;
             // Refresh again immediately before checking progress and recording
             // intent. No registry lock spans a backend call.
-            Self::sample_output(&Arc::downgrade(&self.inner), id).await;
+            let joining = self
+                .inner
+                .lock()
+                .unwrap()
+                .stop_requests
+                .can_join(request, id);
+            if !joining {
+                Self::sample_output(&Arc::downgrade(&self.inner), id).await;
+            }
         }
         self.kill_inner(
             id,
@@ -1439,6 +1469,54 @@ mod tests {
         other_tree.bind(to.clone(), None, &parent);
         assert!(other_tree.receiver(&ids[1], &from).is_none());
         assert!(other_tree.reserve_transfer(&ids[1..2], &from, &to).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p1_stop_timeout_owner_joins_without_rearming() {
+        let (child, parent) = pair();
+        let id = service(&child, 0);
+        let signal = child.stop_notify(&id).unwrap();
+        let stale = sample(&child, "stale");
+        child.bind_stop_call("stale", &id);
+        child.append_log_chunk(&id, b"new output");
+        tokio::time::sleep(QUIET_INTERVAL + Duration::from_secs(1)).await;
+        let view = StallView::from([(id.clone(), child.stall(&id).unwrap().0)]);
+        child.bind_stop_request("accepted", &view);
+        let stop = || child.stop_for_request(&id, Some("accepted"), &view);
+        assert_eq!(stop().await.unwrap(), KillOutcome::Unconfirmed);
+        tokio::time::timeout(Duration::ZERO, signal.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            child.stop_reason(&id),
+            Some(TerminationReason::ModelStopped)
+        );
+        assert!(!request(&child, &stale, &id).await.ok);
+        assert!(child.stop_from_sample(&id, &view).await.is_err());
+        assert!(child
+            .stop_for_request(&id, Some("accepted"), &Default::default())
+            .await
+            .is_err());
+        child.bind_stop_request("old-alert", &view);
+        assert!(child
+            .stop_for_request(&id, Some("old-alert"), &view)
+            .await
+            .is_err());
+        assert!(!request(&child, &sample(&parent, "foreign"), &id).await.ok);
+        let fresh = sample(&child, "fresh");
+        let (replay, joined, ()) = tokio::join!(biased;
+            stop(),
+            request(&child, &fresh, &id),
+            async {
+                assert!(tokio::time::timeout(Duration::from_millis(1), signal.notified()).await.is_err());
+                child.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+            }
+        );
+        assert_eq!(replay.unwrap(), KillOutcome::AlreadyExited);
+        assert!(joined.ok && joined.prompt_text.contains("already_exited"));
+        let record = child.record_snapshot(&id).unwrap();
+        assert_eq!(record.termination, Some(TerminationReason::Exited(7)));
+        assert!(record.delivery.is_none());
     }
 
     #[tokio::test(start_paused = true)]

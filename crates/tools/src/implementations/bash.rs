@@ -1463,6 +1463,9 @@ fn spawn_external_waiter(
     fg_sink: Arc<Mutex<ForegroundOutputSink>>,
 ) -> JoinHandle<()> {
     let stop_notify = tasks.stop_notify(&id);
+    // Returning on a failed confirmation or release must not detach a pump
+    // whose sender may still be held by the unresolved backend.
+    let pump_handle = pump_handle.map(tokio_util::task::AbortOnDropHandle::new);
     tokio::spawn(async move {
         enum WaiterOutcome {
             Completed(Result<CommandCompletion, crate::BackendError>),
@@ -1491,22 +1494,24 @@ fn spawn_external_waiter(
         };
         let deadline = tasks.begin_external_settlement(&id);
         let flush_deadline = || deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
+        let stopping =
+            !matches!(waited, WaiterOutcome::Completed(_)) || tasks.stop_reason(&id).is_some();
         let (completion, stopped, timed_out) = match waited {
-            WaiterOutcome::Completed(res) => (res, false, false),
-            WaiterOutcome::Stopped => {
+            WaiterOutcome::Completed(res) => (res.ok(), false, false),
+            WaiterOutcome::Stopped | WaiterOutcome::TimedOut => {
+                let timed_out = matches!(waited, WaiterOutcome::TimedOut);
+                if timed_out {
+                    tasks.transition_to_draining(&id, TerminationReason::TimedOut);
+                }
                 handle.request_kill();
-                (completion.await, true, false)
-            }
-            WaiterOutcome::TimedOut => {
-                tasks.transition_to_draining(&id, TerminationReason::TimedOut);
-                handle.request_kill();
-                (completion.await, false, true)
+                let result = tokio::time::timeout_at(deadline, completion).await;
+                (result.ok().and_then(Result::ok), !timed_out, timed_out)
             }
         };
         let streamed = fg_sink.lock().unwrap().total_bytes > 0;
         let completion = match completion {
-            Ok(completion) => completion,
-            Err(_) => {
+            Some(completion) => completion,
+            None => {
                 let final_text = {
                     let mut text = output.lock().expect("task output");
                     if !text.is_empty() && !text.ends_with('\n') {
@@ -1575,7 +1580,16 @@ fn spawn_external_waiter(
             text.push_str("command output delivery failed");
         }
         *output.lock().expect("task output") = text.clone();
-        let cleanup_unconfirmed = handle.release().await.is_err();
+        // Natural exits retain the existing late release publisher. A stop
+        // shares one budget across confirmation, output, release and drain.
+        let cleanup_unconfirmed = if stopping {
+            !matches!(
+                tokio::time::timeout_at(deadline, handle.release()).await,
+                Ok(Ok(()))
+            )
+        } else {
+            handle.release().await.is_err()
+        };
         if cleanup_unconfirmed {
             let final_text = {
                 let mut text = output.lock().expect("task output");
@@ -1611,7 +1625,8 @@ fn spawn_external_waiter(
                     signal: completion.exit.signal,
                     timed_out,
                     cancelled: completion.exit.cancelled,
-                    output_failed,
+                    output_failed: output_failed
+                        || pump_handle.as_ref().is_some_and(|pump| !pump.is_finished()),
                 },
             );
             return;
@@ -1651,7 +1666,15 @@ fn spawn_external_waiter(
         });
         drop(out_tx);
         if let Some(pump) = pump_handle {
-            let _ = pump.await;
+            let drained = if stopping {
+                matches!(tokio::time::timeout_at(deadline, pump).await, Ok(Ok(())))
+            } else {
+                pump.await.is_ok()
+            };
+            if !drained {
+                tasks.commit_terminal_with_status(&id, reason, status_override, false, true, None);
+                return;
+            }
         }
         tasks.commit_terminal_with_status(&id, reason, status_override, false, output_failed, None);
     })
@@ -2306,7 +2329,7 @@ impl BashTool {
             }
             if let Some(block_ms) = block_ms {
                 let deadline_at = budget_start + Duration::from_millis(timeout_ms);
-                let block_at = budget_start + Duration::from_millis(block_ms);
+                let block_at = budget_start + Duration::from_millis(block_ms.min(timeout_ms));
                 let mut reservation = Some(reservation);
                 let step = {
                     let completion = spawned.wait_completion();
@@ -3032,7 +3055,8 @@ impl Tool for BashTool {
         tokio::pin!(deadline_sleep);
 
         let exit = if has_wait {
-            let block_at = spawned_at + Duration::from_millis(args.block_until_ms.unwrap());
+            let block_at =
+                spawned_at + Duration::from_millis(args.block_until_ms.unwrap().min(timeout_ms));
             loop {
                 let trigger = tokio::select! {
                     biased;
@@ -4432,6 +4456,7 @@ mod tests {
             (Some(300_001), Some(30_000), 15_000, 15_000, None),
             (Some(300_001), Some(30_000), 30_000, 30_000, None),
             (Some(120_000), Some(300_001), 500_000, 120_000, None),
+            (Some(200), Some(i64::MAX as u64), 500_000, 200, None),
             (Some(u64::MAX), Some(0), 500_000, 300_000, Some(0)),
             (Some(0), Some(0), 500_000, 500_000, Some(0)),
             (None, Some(0), 500_000, 500_000, Some(0)),

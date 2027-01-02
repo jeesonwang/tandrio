@@ -886,6 +886,194 @@ async fn background_wait_error_keeps_unconfirmed_command_owned() {
     assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
+#[derive(Clone, Default)]
+struct StopTimeoutBackend {
+    killed: CancellationToken,
+    exited: CancellationToken,
+    released: CancellationToken,
+    kills: Arc<AtomicUsize>,
+    waits: Arc<AtomicUsize>,
+    releases: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl CommandBackend for StopTimeoutBackend {
+    async fn spawn(
+        &self,
+        _: CommandSpec,
+        _: CancellationToken,
+    ) -> tools::BackendResult<Arc<dyn CommandHandle>> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+#[async_trait::async_trait]
+impl CommandHandle for StopTimeoutBackend {
+    fn output_monitoring(&self) -> tools::OutputMonitoring {
+        tools::OutputMonitoring::Stream
+    }
+    async fn output(&self, _: Option<OutputCursor>) -> tools::BackendResult<CommandOutput> {
+        Ok(CommandOutput::empty(OutputView::Snapshot))
+    }
+    async fn wait(&self) -> tools::BackendResult<tools::CommandExit> {
+        self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.exited.cancelled().await;
+        Ok(tools::CommandExit {
+            code: Some(7),
+            signal: None,
+            timed_out: false,
+            cancelled: false,
+            shell: None,
+        })
+    }
+    fn request_kill(&self) {
+        self.kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.killed.cancel();
+    }
+    async fn kill(&self) -> tools::BackendResult<()> {
+        self.request_kill();
+        Ok(())
+    }
+    async fn release(&self) -> tools::BackendResult<()> {
+        self.releases
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.released.cancelled().await;
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bg_p1_stop_timeout_external_owner_resumes_confirmation_once() {
+    external_stop_timeout(true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn bg_p1_stop_timeout_external_shutdown_resumes_confirmation_within_budget() {
+    external_stop_timeout(true, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn bg_p1_stop_timeout_external_release_shares_deadline() {
+    external_stop_timeout(false, false).await;
+    external_stop_timeout(false, true).await;
+}
+
+async fn external_stop_timeout(pending_exit: bool, shutdown: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = tempfile::tempdir().unwrap();
+    let tasks = Arc::new(TaskRegistry::new());
+    tasks.set_owner_session_id(owner().session_id);
+    let backend = Arc::new(StopTimeoutBackend::default());
+    let tool = bash_tool(
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        tasks.clone(),
+        backend.clone(),
+    );
+    let pump_stopped = CancellationToken::new();
+    let mut context = ctx(dir.path());
+    if pending_exit {
+        let guard = pump_stopped.clone().drop_guard();
+        let pump = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        context = context.with_output_pump_slot(Some(Arc::new(Mutex::new(Some(pump)))));
+    }
+    let result = tool
+        .run(
+            &context,
+            BashArgs {
+                command: "service".into(),
+                timeout: Some(60_000),
+                description: None,
+                block_until_ms: Some(0),
+            },
+        )
+        .await;
+    assert!(result.ok);
+    let id = tasks.known_ids().pop().unwrap();
+    let original = fresh_stop(ctx(dir.path()), &tasks, &id).await;
+    let kill = KillTaskTool {
+        tasks: tasks.clone(),
+    };
+    let args = || KillTaskArgs {
+        task_id: id.clone(),
+    };
+    let start = tokio::time::Instant::now();
+    let (first, ()) = tokio::join!(kill.run(&original, args()), async {
+        tokio::time::timeout(Duration::from_secs(1), backend.killed.cancelled())
+            .await
+            .unwrap();
+        if !pending_exit {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            backend.exited.cancel();
+        }
+    });
+    assert!(!first.ok && first.prompt_text.contains("unconfirmed"));
+    assert_eq!(start.elapsed(), tools::SHUTDOWN_BUDGET);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let record = tasks.record_snapshot(&id).unwrap();
+    assert!(record.cleanup_unconfirmed && record.delivery.is_none());
+    assert!(record.termination.is_none());
+    let status = tasks.snapshot(&id).unwrap().status;
+    if pending_exit {
+        assert_eq!(status, TaskStatus::Unconfirmed);
+        assert!(pump_stopped.is_cancelled());
+        assert_eq!(backend.releases.load(SeqCst), 0);
+    } else {
+        assert!(matches!(
+            status,
+            TaskStatus::CleanupUnconfirmed { code: Some(7), .. }
+        ));
+        assert_eq!(backend.releases.load(SeqCst), 1);
+    }
+    let waits = backend.waits.load(SeqCst);
+    if shutdown && pending_exit {
+        let budget = Duration::from_millis(150);
+        let start = tokio::time::Instant::now();
+        let report = tasks.shutdown_all_bounded(budget).await;
+        assert_eq!(start.elapsed(), budget);
+        assert!(report.timed_out);
+        assert_eq!(report.cleanup_unconfirmed_task_ids, [id.clone()]);
+        assert_eq!(backend.waits.load(SeqCst), waits + 1);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    backend.released.cancel();
+    if shutdown {
+        backend.exited.cancel();
+        let report = tasks.shutdown_all_bounded(Duration::from_millis(200)).await;
+        assert!(!report.timed_out && report.cleanup_unconfirmed_task_ids.is_empty());
+    } else if pending_exit {
+        let fresh = fresh_stop(ctx(dir.path()), &tasks, &id).await;
+        let (original_result, fresh_result, ()) = tokio::join!(biased;
+            kill.run(&original, args()),
+            kill.run(&fresh, args()),
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                assert_eq!(backend.waits.load(SeqCst), waits + 1);
+                backend.exited.cancel();
+            }
+        );
+        for result in [original_result, fresh_result] {
+            assert!(result.ok && result.prompt_text.contains("already_exited"));
+        }
+    } else {
+        assert_eq!(tasks.kill(&id).await, KillOutcome::AlreadyExited);
+    }
+    assert_eq!(backend.kills.load(SeqCst), 1);
+    assert_eq!(
+        backend.releases.load(SeqCst),
+        if pending_exit { 1 } else { 2 }
+    );
+    let record = tasks.record_snapshot(&id).unwrap();
+    assert_eq!(
+        record.termination,
+        Some(tools::TerminationReason::Exited(7))
+    );
+    assert_eq!(record.output_drain_incomplete, pending_exit);
+    assert!(!record.cleanup_unconfirmed && record.delivery.is_none());
+}
+
 struct CleanupRetryBackend {
     allowed: Arc<std::sync::atomic::AtomicBool>,
     kills: Arc<AtomicUsize>,
