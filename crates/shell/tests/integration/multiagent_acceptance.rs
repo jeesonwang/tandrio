@@ -15789,17 +15789,46 @@ async fn bg_p1_review_receiver_observes_exit_seven() {
         result.background_tasks.unwrap().handoffs[0].task.task_id,
         id
     );
-    std::fs::write(dir.path().join("service.release"), "").unwrap();
-    wait_until("parent receives exit 7", || {
-        parent.record_snapshot(&id).unwrap().termination
-            == Some(tools::TerminationReason::Exited(7))
-    })
-    .await;
     assert!(old.record_snapshot(&id).is_none());
+    assert!(parent.received_service(&id));
     assert!(parent.record_snapshot(&id).unwrap().delivery.is_none());
-    let outcome = prompt_outcome(&f.root_handle, "verify", "check service").await;
-    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
-    let proof = parent.record_snapshot(&id).unwrap().delivery.unwrap();
+    let mut events = f.root_handle.subscribe().unwrap();
+    std::fs::write(dir.path().join("service.release"), "").unwrap();
+    // A transferred task wakes its idle owner even with ordinary wakes off.
+    // Terminal publication and delivery may finish in the same actor poll.
+    timeout(Duration::from_secs(10), async {
+        let mut wake = None;
+        loop {
+            match events.recv().await.expect("root events") {
+                SessionEvent::BackgroundWakeStarted { turn_id, task_ids } => {
+                    assert_eq!(task_ids, [id.clone()]);
+                    assert!(wake.replace(turn_id).is_none());
+                    assert!(parent.record_snapshot(&id).unwrap().delivery.is_some());
+                }
+                SessionEvent::TurnEnded {
+                    prompt_id, outcome, ..
+                } if wake.as_ref() == Some(&prompt_id) => {
+                    assert_eq!(
+                        outcome,
+                        TurnOutcome::Completed {
+                            final_text: "reviewed".into()
+                        }
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("receiver should wake to review the exit");
+    let row = parent.record_snapshot(&id).unwrap();
+    assert_eq!(
+        row.confirmed_termination(),
+        Some(&tools::TerminationReason::Exited(7))
+    );
+    let proof = row.delivery.unwrap();
+    assert!(matches!(proof.kind, tools::DeliverySource::Notice { .. }));
     assert_eq!(proof.task_id, id);
     assert_eq!(proof.owner_session_id, parent.owner_session_id());
     let requests = f.root_probe.captured_requests();
