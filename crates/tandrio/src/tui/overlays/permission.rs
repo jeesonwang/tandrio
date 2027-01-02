@@ -68,6 +68,9 @@ fn emit_choice_event(view: &mut TuiView, choice: PermissionChoice) -> Option<Inp
 }
 
 pub(crate) fn scroll_preview_or_body(view: &mut TuiView, step: i32) {
+    if view.painted_approval_body_len().is_none() {
+        return;
+    }
     if let Some(state) = view.permission.as_ref().filter(|s| s.edit_preview) {
         if state.root_edit_visible.is_some() {
             view.invalidate_permission_input();
@@ -81,12 +84,7 @@ pub(crate) fn scroll_preview_or_body(view: &mut TuiView, step: i32) {
 fn handle_guidance_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent> {
     if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
         let direction = if key.code == KeyCode::PageUp { -1 } else { 1 };
-        if view.permission.as_ref()?.edit_preview {
-            let step = view.transcript_page_step();
-            scroll_preview_or_body(view, direction * step);
-        } else {
-            page_approval(view, direction);
-        }
+        page_approval(view, direction);
         return None;
     }
     if overlay_blocks_modified_char(&key) {
@@ -530,6 +528,9 @@ pub(crate) fn handle_release(
 }
 
 pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
+    let Some(mut body_len) = view.painted_approval_body_len() else {
+        return;
+    };
     view.permission_text_selection = None;
     view.invalidate_permission_input();
     let visible = page(view);
@@ -539,16 +540,11 @@ pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
         }
         return;
     }
-    let Some(mut body_len) = view.painted_approval_body_len() else {
-        return;
-    };
     let Some(state) = view.permission.as_mut() else {
         return;
     };
     if !state.edit_preview
         && !state.expanded
-        // A plain card below the usable size still has its legacy wheel
-        // expansion. It has no command viewport until the next usable frame.
         && (state.plain_ask || !state.uses_approval_layout())
         && state.classifier_reason.is_none()
     {

@@ -423,6 +423,9 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
+                if key.kind != KeyEventKind::Press || self.stale_approval_layout(captured_at) {
+                    return None;
+                }
                 if let Some(state) = self.permission.as_ref() {
                     permission_overlay::set_approval_expanded(self, !state.expanded);
                 }

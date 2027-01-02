@@ -471,6 +471,7 @@ impl TuiView {
             let shown = target
                 .as_ref()
                 .filter(|_| self.height >= 7 && self.width >= 20);
+            plan.body_available = permission_hint.is_none();
             if permission_hint.is_some() {
                 plan.title = self.approval_heading(layout, permission_hint);
                 plan.page_label.clear();

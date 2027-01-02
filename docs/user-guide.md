@@ -256,12 +256,14 @@ more command text. Keep paging to see any remaining warnings and scope.
 For edits, paging reaches the end of the card before the next key scrolls
 the conversation. Use `Ctrl+F` for optional details, including the full
 automatic check. Page keys stay in the expanded card until you collapse
-it, which returns you to your previous position.
+it, which returns you to your previous position. The same paging rules apply
+while you type guidance. Press `Ctrl+F` once per toggle.
 
 If the card says `Resize`, enlarge the terminal to show the request.
 `Incomplete arguments` means the MCP request lacks displayable argument
 values. You can still deny either request with `n` or `Esc`, but you
-cannot allow it while that warning is shown.
+cannot allow it while that warning is shown. Page keys and the mouse wheel
+over the card leave your reading position unchanged during either warning.
 
 While editing guidance, use `Backspace`, `Delete`, `←`, `→`, `Home` and
 `End` to edit the text. Press `Enter` to submit non-empty guidance and

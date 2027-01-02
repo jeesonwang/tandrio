@@ -5266,3 +5266,22 @@ mod rail7b2_tests {
         ));
     }
 }
+
+#[test]
+fn pr19_incomplete_arguments_do_not_page_or_auto_expand() {
+    let mut v = TuiView::headless_for_test(40, 12);
+    show_echo_preview(&mut v, &format!("{{\"{}", "k".repeat(4096)), true);
+    v.draw().unwrap();
+    assert!(card_has(&v, "Incomplete arguments"));
+    let body = v.geometry.card_layout.as_ref().unwrap().body;
+    v.handle_crossterm(key_code(KeyCode::PageDown));
+    v.handle_crossterm(mouse_scroll(MouseEventKind::ScrollDown, body.x, body.y));
+    let s = v.permission.as_ref().unwrap();
+    assert!(!s.expanded);
+    assert_eq!(s.body_scroll, 0);
+    assert_eq!(v.handle_crossterm(key('y')), None);
+    assert_eq!(
+        v.handle_crossterm(key('n')),
+        Some(InputEvent::Line("n".into()))
+    );
+}

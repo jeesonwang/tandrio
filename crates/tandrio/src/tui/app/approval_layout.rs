@@ -24,6 +24,7 @@ pub(super) struct ApprovalLayout {
     pub(super) omissions: Vec<Vec<Range<usize>>>,
     measured: PermissionMetrics,
     body_len: usize,
+    pub(super) body_available: bool,
     command: Option<CommandViewport>,
 }
 
@@ -410,6 +411,7 @@ impl TuiView {
             reading_anchor,
             measured,
             body_len,
+            body_available: false,
             command,
         })
     }
@@ -436,7 +438,8 @@ impl TuiView {
     }
 
     pub(crate) fn painted_approval_body_len(&self) -> Option<usize> {
-        Some(self.approval_layout.as_ref()?.body_len)
+        let plan = self.approval_layout.as_ref()?;
+        plan.body_available.then_some(plan.body_len)
     }
 
     pub(crate) fn approval_scroll_target(&self, direction: i32, by_page: bool) -> Option<usize> {

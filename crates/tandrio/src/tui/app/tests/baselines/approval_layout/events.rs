@@ -167,3 +167,101 @@ fn pr19_exiting_guidance_disarms_queued_denials() {
     assert_eq!(v.handle_crossterm_at(key('n'), queued), None);
     assert_permission_action(&mut v, key('n'), PermissionAction::Deny);
 }
+
+#[test]
+fn pr19_guidance_edit_reads_the_card_before_paging_the_transcript() {
+    for expanded in [false, true] {
+        let card = session_edit(&format!("{}end.rs", "path/to/file/".repeat(70)));
+        let mut v = view(80, 24);
+        for i in 0..60 {
+            v.echo_user(&format!("record {i}"));
+        }
+        v.begin_turn();
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        v.set_permission_guidance(card.prompt_id, true);
+        v.draw().unwrap();
+        if expanded {
+            v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        }
+        v.draw().unwrap();
+        assert_eq!(v.permission.as_ref().unwrap().expanded, expanded);
+        v.handle_crossterm(key('x'));
+        let bottom = v.scroll;
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        assert!(v.permission.as_ref().unwrap().body_scroll > 0);
+        assert_eq!(v.scroll, bottom);
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.draw().unwrap();
+        assert_eq!(v.permission.as_ref().unwrap().body_scroll, 0);
+        assert_eq!(v.scroll, bottom);
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.draw().unwrap();
+        if expanded {
+            assert_eq!(v.scroll, bottom);
+        } else {
+            assert!(v.scroll < bottom);
+        }
+        let s = v.permission.as_ref().unwrap();
+        assert!(s.guidance_active);
+        assert_eq!(s.guidance_editor.buffer, "x");
+    }
+}
+
+#[test]
+fn pr19_guidance_edit_ignores_page_keys_without_a_painted_card() {
+    let card = session_edit("short.rs");
+    let mut v = view(80, 24);
+    for i in 0..40 {
+        v.echo_user(&format!("record {i}"));
+    }
+    v.begin_turn();
+    v.set_permission_card(Some(&card));
+    v.draw().unwrap();
+    v.set_permission_guidance(card.prompt_id, true);
+    v.draw().unwrap();
+    v.fail_next_frame_size = true;
+    assert!(v.draw().is_err());
+    let before = (v.scroll, v.follow);
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    assert_eq!((v.scroll, v.follow), before);
+}
+
+#[test]
+fn pr19_guidance_ignores_repeat_of_ctrl_f_but_accepts_repeated_text() {
+    let card = long_request();
+    let mut v = show(55, 18, &card);
+    v.set_permission_guidance(card.prompt_id, true);
+    v.draw().unwrap();
+    v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    v.draw().unwrap();
+    let repeat = |modifiers| {
+        Event::Key(crossterm::event::KeyEvent::new_with_kind(
+            KeyCode::Char('f'),
+            modifiers,
+            crossterm::event::KeyEventKind::Repeat,
+        ))
+    };
+    v.handle_crossterm(repeat(KeyModifiers::CONTROL));
+    v.handle_crossterm(repeat(KeyModifiers::NONE));
+    let s = v.permission.as_ref().unwrap();
+    assert!(s.expanded);
+    assert_eq!(s.guidance_editor.buffer, "f");
+}
+
+#[test]
+fn pr19_unavailable_does_not_advance_hidden_text() {
+    for (w, h) in [(20, 6), (19, 14)] {
+        let mut v = show(w, h, &long_request());
+        assert!(card_has(&v, "Resize"));
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.handle_crossterm(mouse_scroll(MouseEventKind::ScrollDown, body.x, body.y));
+        assert_eq!(v.permission.as_ref().unwrap().body_scroll, 0);
+        assert_eq!(v.handle_crossterm(key('y')), None);
+        resize_view(&mut v, 55, 14);
+        assert!(card_has(&v, "R00"));
+        assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+    }
+}
