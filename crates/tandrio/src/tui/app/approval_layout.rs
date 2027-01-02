@@ -20,7 +20,7 @@ pub(super) struct ApprovalLayout {
     details: bool,
     pub(super) budget: HeaderBudget,
     pub(super) command_page: Option<CommandPage>,
-    pub(super) first_anchor: Option<ApprovalAnchor>,
+    pub(super) reading_anchor: Option<ApprovalAnchor>,
     pub(super) omissions: Vec<Vec<Range<usize>>>,
     measured: PermissionMetrics,
     body_len: usize,
@@ -363,12 +363,18 @@ impl TuiView {
             layout.body.height = layout.visible_body.len() as u16;
             page
         });
-        let first_anchor = body.rows[layout.visible_body.clone()]
-            .first()
-            .and_then(|r| {
-                r.source.as_ref().map(|range| ApprovalAnchor {
-                    part: r.part,
-                    byte: range.start,
+        // A wider viewport may show earlier bytes above the reading position.
+        // Keep the original byte while visible. A removed segment (e.g. a diff
+        // now shown in the transcript) must not leave a stale anchor behind.
+        let shown = &body.rows[layout.visible_body.clone()];
+        let reading_anchor = state
+            .body_anchor
+            .filter(|anchor| anchor_row(shown, *anchor).is_some())
+            .or_else(|| {
+                let row = shown.first()?;
+                Some(ApprovalAnchor {
+                    part: row.part,
+                    byte: row.source.as_ref()?.start,
                 })
             });
         let number = page
@@ -401,7 +407,7 @@ impl TuiView {
             details,
             budget,
             command_page: page,
-            first_anchor,
+            reading_anchor,
             measured,
             body_len,
             command,

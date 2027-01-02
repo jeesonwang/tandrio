@@ -238,7 +238,7 @@ impl TuiView {
         };
         if let (Some(state), Some(plan)) = (&mut self.permission, &approval_layout) {
             if !plan.layout.visible_body.is_empty() {
-                state.body_anchor = plan.first_anchor;
+                state.body_anchor = plan.reading_anchor;
                 state.body_scroll = plan.layout.visible_body.start;
             }
         }

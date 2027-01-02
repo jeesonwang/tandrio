@@ -535,8 +535,7 @@ pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
     let visible = page(view);
     if let Some(next) = view.approval_scroll_target(delta, false) {
         if let Some(state) = view.permission.as_mut() {
-            state.body_scroll = next;
-            state.body_anchor = None;
+            state.scroll_body_to(next);
         }
         return;
     }
@@ -561,12 +560,11 @@ pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
             .map_or(0, |layout| layout.body.width as usize);
         let expanded_len = approval_content(view.theme, state, width, true).rows.len();
         if body_len < expanded_len {
-            state.body_scroll = 0;
+            state.scroll_body_to(0);
             return;
         }
         body_len = expanded_len;
     }
-    state.body_anchor = None;
     state.scroll_by(delta, visible, body_len);
 }
 

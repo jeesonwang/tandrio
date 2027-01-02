@@ -962,8 +962,10 @@ async fn approval8c_repeated_unicode_anchor_and_copy() {
             "{}",
             v.test_backend()
         );
+        // Compare every reflow to the same source position, including a
+        // wider layout where the anchor lands in the middle of a row.
+        let before = visible_approval_ranges(&v, part)[0].start;
         for width in [40, 80, 55] {
-            let before = visible_approval_ranges(&v, part)[0].start;
             super::rail::resize_view(&mut v, width, 14);
             let visible_ranges = visible_approval_ranges(&v, part);
             assert!(

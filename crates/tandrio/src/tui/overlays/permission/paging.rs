@@ -124,8 +124,7 @@ pub(super) fn page_approval(view: &mut TuiView, direction: i32) {
         view.invalidate_permission_input();
         view.permission_text_selection = None;
         if let Some(state) = view.permission.as_mut() {
-            state.body_scroll = next;
-            state.body_anchor = None;
+            state.scroll_body_to(next);
         }
     } else {
         scroll(view, direction * visible as i32);

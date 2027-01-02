@@ -1248,3 +1248,41 @@ fn approval8_leading_whitespace_preserves_scope_and_immediate_approval() {
         assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
     }
 }
+
+#[test]
+fn approval8_resize_roundtrip_preserves_reading_position_until_navigation() {
+    let cmd = "cargo test --locked -p tandrio --lib tui::app::tests::permission -- --test-threads=2 --nocapture";
+    let mut v = show(55, 14, &command_card(cmd, None));
+    v.handle_crossterm(key_code(KeyCode::PageDown));
+    v.draw().unwrap();
+    assert!(card_has(&v, "2/3"));
+    let second = v.permission.as_ref().unwrap().body_anchor.unwrap();
+    assert_eq!(second.byte, cmd.find("tui::").unwrap());
+
+    for (width, height) in [(80, 24), (40, 12), (55, 14)] {
+        resize_view(&mut v, width, height);
+        if width == 80 {
+            assert!(!card_has(&v, "1/3") && card_has(&v, "--nocapture"));
+            assert_eq!(v.permission.as_ref().unwrap().body_scroll, 0);
+        }
+    }
+    assert!(card_has(&v, "2/3"), "{}", v.test_backend());
+    assert_eq!(v.permission.as_ref().unwrap().body_anchor, Some(second));
+    assert!(card_has(&v, "tui::app::tests::permission"));
+
+    v.handle_crossterm(key_code(KeyCode::PageDown));
+    v.draw().unwrap();
+    assert!(card_has(&v, "3/3"));
+    resize_view(&mut v, 80, 24);
+    // A page key that cannot move the one-page body must not lose the anchor.
+    v.handle_crossterm(key_code(KeyCode::PageDown));
+    v.draw().unwrap();
+    resize_view(&mut v, 55, 14);
+    assert!(card_has(&v, "3/3") && card_has(&v, "--nocapture"));
+
+    let mut other = command_card(cmd, None);
+    other.prompt_id = uuid::Uuid::from_u128(99);
+    v.set_permission_card(Some(&other));
+    v.draw().unwrap();
+    assert!(card_has(&v, "1/3"));
+}

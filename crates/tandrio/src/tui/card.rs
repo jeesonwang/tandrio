@@ -420,16 +420,20 @@ impl PermissionCardState {
         }
     }
 
+    pub(crate) fn scroll_body_to(&mut self, next: usize) {
+        if self.body_scroll != next {
+            self.body_scroll = next;
+            self.body_anchor = None;
+        }
+    }
+
     pub(crate) fn scroll_by(&mut self, delta: i32, visible: usize, body_len: usize) {
         let max = body_len.saturating_sub(visible);
-        if delta < 0 {
-            self.body_scroll = self
-                .body_scroll
-                .saturating_sub((delta.unsigned_abs()) as usize);
-        } else {
-            self.body_scroll = self.body_scroll.saturating_add(delta as usize).min(max);
-        }
-        self.body_scroll = self.body_scroll.min(max);
+        self.scroll_body_to(
+            self.body_scroll
+                .saturating_add_signed(delta as isize)
+                .min(max),
+        );
     }
 }
 
