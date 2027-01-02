@@ -340,6 +340,9 @@ pub(crate) fn copy_selection(view: &mut TuiView) -> bool {
                 chars.next();
                 out.push_str(chars.as_str());
             } else {
+                if let Some(prefix) = view.command_zero_width_prefix(row, start) {
+                    out.push_str(prefix);
+                }
                 out.push_str(text);
             }
         },

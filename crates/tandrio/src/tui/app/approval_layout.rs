@@ -349,10 +349,13 @@ impl TuiView {
             };
             if let Some(p) = page.as_ref().filter(|p| p.more) {
                 let row = &mut body.rows[p.visible.end - 1];
-                if !row.text.trim().is_empty() && row.text.width() + 2 <= width {
-                    let end = row.text.len();
-                    row.text.push_str(" …");
-                    row.omit.push(end..row.text.len());
+                if row.text.width() + 2 <= width {
+                    // Keep an empty logical line empty for newline joining.
+                    if !row.text.is_empty() {
+                        let end = row.text.len();
+                        row.text.push_str(" …");
+                        row.omit.push(end..row.text.len());
+                    }
                     row.line.push_span(Span::styled(
                         " …",
                         Style::default().fg(rgb(self.theme.colors().dim)),
@@ -419,6 +422,34 @@ impl TuiView {
     pub(crate) fn painted_approval_lines(&self) -> Option<(Rect, Vec<Option<SelectableLine>>)> {
         let painted = self.approval_layout.as_ref()?;
         Some((painted.layout.outer, painted.selectable.clone()))
+    }
+
+    // Cell selection skips zero-width graphemes, and a leading combining
+    // mark can be grouped with the omitted prompt. Restore only the bytes
+    // between the prompt and the first visible command cell.
+    pub(crate) fn command_zero_width_prefix(&self, row: usize, start: usize) -> Option<&str> {
+        let plan = self.approval_layout.as_ref()?;
+        let body = plan.layout.body;
+        let offset = row.checked_sub(usize::from(body.y - plan.layout.outer.y))?;
+        let index = plan.layout.visible_body.clone().nth(offset)?;
+        let line = plan.body.rows.get(index)?;
+        if line.part != ApprovalPart::Command {
+            return None;
+        }
+        let prompt_end = line
+            .omit
+            .first()
+            .filter(|r| r.start == 0)
+            .map_or(0, |r| r.end);
+        let mut prefix = line.text.get(prompt_end..start)?;
+        if index == 0 && plan.body.command_indent.is_some() {
+            // The marker owns its own cell. Combining characters following
+            // it still belong to the word when the marker was not selected.
+            let mut chars = prefix.chars();
+            chars.next()?;
+            prefix = chars.as_str();
+        }
+        (prefix.width() == 0).then_some(prefix)
     }
 
     pub(crate) fn painted_command_indent(&self) -> Option<(usize, &str)> {

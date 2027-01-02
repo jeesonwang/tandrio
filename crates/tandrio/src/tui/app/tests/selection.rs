@@ -1171,3 +1171,84 @@ async fn approval8_expanded_command_copies_leading_line_breaks() {
         assert_eq!(clipboard.texts(), [cmd]);
     }
 }
+
+#[tokio::test]
+async fn pr19_copy_keeps_zero_width_command_prefix() {
+    for cmd in [
+        "\u{200b}printf ok",
+        "\u{301}printf ok",
+        "echo first\n\u{200b}printf ok",
+        "echo first\n\u{301}printf ok",
+    ] {
+        let mut v = TuiView::headless_for_test(55, 24);
+        let card = super::baselines::approval_layout::command_card(cmd, None);
+        let clipboard = MemoryClipboard::new();
+        v.set_clipboard(clipboard.clone());
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        let y = body.y + cmd.matches('\n').count() as u16;
+        v.handle_crossterm(mouse_down(body.x, body.y));
+        v.handle_crossterm(mouse_drag(body.right() - 1, y));
+        v.handle_crossterm(mouse_up(body.right() - 1, y));
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        assert_eq!(clipboard.texts(), [cmd]);
+        v.tick(Instant::now() + Duration::from_secs(10));
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        let y = body.y + cmd.matches('\n').count() as u16;
+        let x = body.x + 2 + "printf ".width() as u16;
+        select_permission_body(&mut v, x, x + 1, y);
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        wait_clipboard(&mut v, &clipboard, 2).await;
+        assert_eq!(
+            clipboard.texts(),
+            [cmd, "ok"],
+            "{cmd:?} {}",
+            v.test_backend()
+        );
+    }
+}
+
+#[tokio::test]
+async fn pr19_copy_after_compact_indent() {
+    for (cmd, expected) in [
+        ("\n\u{200b}printf ok", "\u{200b}printf"),
+        ("\n\u{301}printf ok", "\u{301}printf"),
+    ] {
+        let mut v = TuiView::headless_for_test(55, 24);
+        let card = super::baselines::approval_layout::command_card(cmd, None);
+        let clipboard = MemoryClipboard::new();
+        v.set_clipboard(clipboard.clone());
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        assert!(buffer_row_in(&v, body, body.y).contains("printf"));
+        select_permission_body(&mut v, body.x + 3, body.x + 8, body.y);
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        assert_eq!(clipboard.texts(), [expected], "{cmd:?}");
+    }
+}
+
+#[tokio::test]
+async fn pr19_copy_over_blank_tail_keeps_newline_without_ellipsis() {
+    let mut v = TuiView::headless_for_test(55, 18);
+    let card = super::baselines::approval_layout::command_card(
+        "echo 0\necho 1\n\necho 3",
+        Some("first\nsecond\nthird\nfourth\nfifth"),
+    );
+    let clipboard = MemoryClipboard::new();
+    v.set_clipboard(clipboard.clone());
+    v.begin_turn();
+    v.set_permission_card(Some(&card));
+    v.draw().unwrap();
+    let body = v.geometry.card_layout.as_ref().unwrap().body;
+    assert_eq!(buffer_row_in(&v, body, body.y + 2).trim(), "…");
+    v.handle_crossterm(mouse_down(body.x, body.y));
+    v.handle_crossterm(mouse_drag(body.right() - 1, body.y + 3));
+    v.handle_crossterm(mouse_up(body.right() - 1, body.y + 3));
+    v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    wait_clipboard(&mut v, &clipboard, 1).await;
+    assert_eq!(clipboard.texts(), ["echo 0\necho 1\n\nScope: first"]);
+}

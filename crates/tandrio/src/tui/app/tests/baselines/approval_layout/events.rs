@@ -265,3 +265,50 @@ fn pr19_unavailable_does_not_advance_hidden_text() {
         assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
     }
 }
+
+#[test]
+fn pr19_page_keys_follow_displayed_page_after_wheel() {
+    let cmd = "echo 0\necho 1\necho 2\necho 3\necho 4\necho 5\necho 6";
+    for (wheel_rows, from, key, to) in [
+        (4, "3/3", KeyCode::PageUp, 3),
+        (1, "1/3", KeyCode::PageDown, 3),
+        (5, "3/3", KeyCode::PageUp, 3),
+    ] {
+        let mut v = show(55, 18, &command_card(cmd, Some("a\nb\nc\nd\ne")));
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        for _ in 0..wheel_rows {
+            v.handle_crossterm(mouse_scroll(MouseEventKind::ScrollDown, body.x, body.y));
+            v.draw().unwrap();
+        }
+        assert!(card_has(&v, from), "{}", v.test_backend());
+        v.handle_crossterm(key_code(key));
+        v.draw().unwrap();
+        assert!(card_has(&v, "2/3"), "{}", v.test_backend());
+        assert_eq!(v.permission.as_ref().unwrap().body_scroll, to);
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        assert!(card_has(&v, "3/3") && card_has(&v, "echo 6"));
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        assert!(card_has(&v, "Scope: a") && !card_has(&v, "3/3"));
+    }
+}
+
+#[test]
+fn pr19_blank_nonfinal_command_row_has_a_continuation() {
+    for middle in ["", "   "] {
+        let mut v = show(
+            55,
+            14,
+            &command_card(&format!("echo first\n{middle}\necho last"), None),
+        );
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        assert!(card_has(&v, "2/3"));
+        assert_eq!(buffer_row_in(&v, body, body.y).trim(), "…");
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        assert!(card_has(&v, "echo last") && !card_has(&v, "last …"));
+    }
+}

@@ -45,11 +45,16 @@ impl CommandViewport {
                 .saturating_add(self.viewport)
                 .min(len.saturating_sub(self.viewport).max(self.lines));
         }
+        // A wheel-scrolled viewport may straddle pages, including a short
+        // last page. Use exactly the page number shown in the heading.
+        let Some(page) = command_page(self.lines, self.height, first) else {
+            return first;
+        };
         if direction < 0 {
-            return first.saturating_sub(self.height);
+            return page.index.saturating_sub(2) * self.height;
         }
-        if first + self.height < self.lines {
-            return first + self.height;
+        if page.more {
+            return page.index * self.height;
         }
         if len - self.lines > self.viewport - (self.lines - first) {
             self.lines

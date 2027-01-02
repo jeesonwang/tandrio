@@ -252,7 +252,10 @@ with Ctrl+F to inspect the full command.
 
 Use `PageDown` and `PageUp` to read a long command. The title shows the
 current page and total when space permits, and a trailing `…` indicates
-more command text. Keep paging to see any remaining warnings and scope.
+more command text, even on a blank line. The wheel moves one line at a time.
+Page keys then move relative to the displayed page number. Keep paging to
+see any remaining warnings and scope. Copying the first visible character
+of a command line also preserves any leading zero-width characters.
 For edits, paging reaches the end of the card before the next key scrolls
 the conversation. Use `Ctrl+F` for optional details, including the full
 automatic check. Page keys stay in the expanded card until you collapse
