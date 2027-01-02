@@ -1355,6 +1355,16 @@ fn background_task_tools_distinguish_bash_tasks_from_subagents() {
         .iter()
         .find(|spec| spec.name == "kill_task")
         .unwrap();
+    let bash = definitions.iter().find(|spec| spec.name == "bash").unwrap();
+    let props = bash.parameters["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 4);
+    for key in ["command", "description", "block_until_ms", "timeout"] {
+        assert!(props.contains_key(key));
+    }
+    let timeout = props["timeout"]["description"].as_str().unwrap();
+    assert!(timeout.contains("300000 ms") && timeout.contains("host limit"));
+    assert_eq!(kill.parameters["properties"].as_object().unwrap().len(), 1);
+    assert!(kill.parameters["properties"]["task_id"].is_object());
     assert!(output.description.contains("background bash tasks"));
     assert!(output
         .description
@@ -3359,7 +3369,8 @@ async fn delayed_background_preserves_full_output_log() {
     let id = task_id(&result.prompt_text);
     assert!(result
         .prompt_text
-        .contains(&format!("task_id: {id}\nauto_wake: true\ndetached: false")));
+        .contains(&format!("task_id: {id}\nauto_wake: true\n")));
+    assert!(!result.prompt_text.contains("detached:"));
     assert!(!result.prompt_text.contains("300000") && result.prompt_text.contains("timeout:0"));
     assert!(registry.active_calls().is_empty());
 
@@ -3663,10 +3674,10 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                 assert_eq!(recovered.owner_session_id, started.owner_session_id);
                 assert_eq!(running.origin, TaskOrigin::Background);
                 assert!(!running.detached);
-                assert!(result.prompt_text.contains(&format!(
-                    "task_id: {id}\nauto_wake: true\ndetached: {}",
-                    running.detached
-                )));
+                assert!(result
+                    .prompt_text
+                    .contains(&format!("task_id: {id}\nauto_wake: true\n")));
+                assert!(!result.prompt_text.contains("detached:"));
                 assert!(result.prompt_text.contains("suspected_stall"));
                 assert!(!result.prompt_text.contains("300000"));
                 assert!(result.prompt_text.contains("timeout:0 for a snapshot"));

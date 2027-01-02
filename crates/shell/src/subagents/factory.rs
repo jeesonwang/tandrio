@@ -2180,9 +2180,9 @@ mod tests {
                 .await;
             assert_eq!(result.ok, known_bridge, "{}", result.prompt_text);
             if known_bridge {
-                assert!(result
-                    .prompt_text
-                    .contains("auto_wake: false\ndetached: false"));
+                assert!(result.prompt_text.contains("auto_wake: false\n"));
+                assert!(result.prompt_text.contains("task_id: "));
+                assert!(!result.prompt_text.contains("detached:"));
             } else {
                 assert!(bridge.tasks.record_snapshots().is_empty());
             }

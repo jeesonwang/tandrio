@@ -73,7 +73,7 @@ pub struct BashArgs {
     #[serde(default, deserialize_with = "deserialize_timeout_ms")]
     #[schemars(
         with = "crate::schema::IntegerSchema",
-        description = "Total timeout in ms. Omit or pass 0 for the host limit."
+        description = "Total timeout in ms. Positive values are capped at 300000 ms and the host limit. Omit or pass 0 for the host limit (default 10 hours)."
     )]
     pub timeout: Option<u64>,
     #[schemars(description = "Explain in one sentence why this command is needed.")]
@@ -929,10 +929,7 @@ fn background_prompt(
         ""
     };
     let id_line = format!("task_id: {id}\n");
-    let launch = format!(
-        "{id_line}auto_wake: {}\ndetached: false\n",
-        policy.auto_wake
-    );
+    let launch = format!("{id_line}auto_wake: {}\n", policy.auto_wake);
     let suffix = format!(
         "{launch}{alert}{empty_tail}{} {guidance}\n\
          {example} Tool success does not imply a successful command exit.\n",
@@ -4545,7 +4542,10 @@ mod tests {
             );
             assert!(result.prompt_text.contains("terminal status and exit code"));
             assert!(result.prompt_text.contains("only task_id"));
-            assert!(result.prompt_text.contains("detached: false"));
+            assert!(result
+                .prompt_text
+                .contains(&format!("task_id: {id}\nauto_wake: false\n")));
+            assert!(!result.prompt_text.contains("detached:"));
             assert!(!result.prompt_text.contains("host-authorized"));
             assert_eq!(
                 result.prompt_text.contains("Never submit early"),
@@ -4674,9 +4674,7 @@ mod tests {
             let span = &proof.alert;
             let before = &result.prompt_text[..span.offset];
             let after = &result.prompt_text[span.offset + span.line.len()..];
-            assert!(before.ends_with(&format!(
-                "task_id: {id}\nauto_wake: false\ndetached: false\n"
-            )));
+            assert!(before.ends_with(&format!("task_id: {id}\nauto_wake: false\n")));
             assert!(span
                 .line
                 .starts_with("wait_reason: suspected_stall\nidle_ms: "));

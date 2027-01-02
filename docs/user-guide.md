@@ -311,6 +311,8 @@ A positive Bash `timeout` covers the whole command, including foreground time an
 
 If the total deadline arrives before or at the same time as a move to the background, Tandrio stops the command without returning a running task ID. Moving a task to the background, querying it, handing it off or retaining it keeps the original deadline.
 
+A background launch receipt shows `task_id` and `auto_wake`. Older transcripts can also show `detached: false`. Use the task ID to follow the command. Check `wait_reason`, `background_ms`, `output_bytes`, `stall_count` and `stalled` when assessing progress.
+
 Bash uses the confirmed process start when the backend provides one. For a remote command with no trustworthy start time, the foreground wait and total runtime budgets begin when the host dispatches the request. Silence is measured only from the first observed output or receipt of the command handle, whichever comes first. Each new output restarts the silence timer.
 
 ### Verify a test run
@@ -336,6 +338,8 @@ Alerts recur every 120 seconds of continuous silence. Even repeated output reset
 For snapshot-only ACP terminals, Tandrio checks progress every 30 seconds and samples again before a conditional stop. An unavailable, incomplete or timed-out snapshot yields `progress_unknown`. Treat that as insufficient evidence of a hang.
 
 Inspect output, logs or source before diagnosing a hang. A silent build can be healthy. The current owner can stop a confirmed hang even before the first alert or close a healthy service with `kill_task({"task_id":"b-42"})`. No extra snapshot is required. Tandrio rejects stale requests when progress resumes, monitoring becomes unreliable or ownership changes. Reassess the current state before making a new request. Users can stop individual tasks in `/tasks`. Verify the actual exit status and cleanup after a stop.
+
+If `kill_task` reports an unconfirmed result, wait with a positive `get_task_output` timeout. If the stop request was accepted, the current owner can retry `kill_task` with the same bare task ID to check the original stop without sending another signal. Cleanup can also remain unconfirmed after a natural exit. Check the exit reason and cleanup before reporting the outcome.
 
 A wait can expire or be cancelled just before Tandrio reads an exit status. If the result shows `wait_reason: deadline` or `wait_reason: cancelled`, use a fresh snapshot to confirm the exit before reporting success.
 

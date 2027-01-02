@@ -1010,6 +1010,16 @@ async fn external_stop_timeout(pending_exit: bool, shutdown: bool) {
         }
     });
     assert!(!first.ok && first.prompt_text.contains("unconfirmed"));
+    for hint in [
+        "Stop request accepted",
+        "same bare task_id",
+        "without sending another stop signal",
+        "get_task_output",
+        "positive timeout",
+        "terminal status and cleanup",
+    ] {
+        assert!(first.prompt_text.contains(hint), "{}", first.prompt_text);
+    }
     assert_eq!(start.elapsed(), tools::SHUTDOWN_BUDGET);
     tokio::time::sleep(Duration::from_millis(1)).await;
     let record = tasks.record_snapshot(&id).unwrap();
@@ -1237,6 +1247,8 @@ async fn background_cleanup_retry_does_not_signal_a_confirmed_exit() {
         )
         .await;
     assert!(!first.ok, "failed cleanup must remain unconfirmed");
+    assert!(!first.prompt_text.contains("Stop request accepted"));
+    assert!(first.prompt_text.contains("get_task_output"));
     assert_eq!(
         kills.load(Ordering::SeqCst),
         0,

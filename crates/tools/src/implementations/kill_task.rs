@@ -105,16 +105,22 @@ impl Tool for KillTaskTool {
                 ToolDisplayStatus::AlreadyExited,
                 String::new(),
             ),
-            KillOutcome::Unconfirmed => with_kill_display(
-                ToolRunResult::new(
-                    false,
-                    "task termination or cleanup is unconfirmed",
-                    format!("kill_task {id}"),
-                ),
-                id,
-                ToolDisplayStatus::Failed { exit_code: None },
-                "task termination or cleanup is unconfirmed".into(),
-            ),
+            KillOutcome::Unconfirmed => {
+                let guidance = if registry.stop_reason(id)
+                    == Some(crate::TerminationReason::ModelStopped)
+                {
+                    "Stop request accepted. The current owner can retry kill_task with the same bare task_id to recheck without sending another stop signal."
+                } else {
+                    "The current owner should check the task state before deciding whether to retry cleanup."
+                };
+                let message = format!("Task termination or cleanup is unconfirmed. {guidance} Use get_task_output with a positive timeout to wait. A query timeout does not stop the task. Do not report success until terminal status and cleanup are confirmed.");
+                with_kill_display(
+                    ToolRunResult::new(false, message.clone(), format!("kill_task {id}")),
+                    id,
+                    ToolDisplayStatus::Failed { exit_code: None },
+                    message,
+                )
+            }
             KillOutcome::NotFound => {
                 let message = registry.not_found_message(id, true);
                 with_kill_display(

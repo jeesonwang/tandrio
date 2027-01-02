@@ -3672,7 +3672,9 @@ async fn bg_contract_prompt_surface_results() {
             })
             .unwrap();
         assert!(
-            result.contains(&format!("auto_wake: {auto_wake}\ndetached: false")),
+            result.contains("task_id: ")
+                && result.contains(&format!("auto_wake: {auto_wake}\n"))
+                && !result.contains("detached:"),
             "{result}"
         );
         assert!(result.contains("exit"));

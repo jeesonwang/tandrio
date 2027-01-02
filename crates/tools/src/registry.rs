@@ -295,12 +295,17 @@ const BASH_DECLARATIONS: &[BashDeclarations] = &[
             "06a54eccf7e476bdb80ec66121e9c5cc328e0a1f7ffc4a27a1c72a1db832fa60",
             "5e6c3cab72014abf8c85865bc6e59099536fbdd3b29cd654401bb0cd041d9ba0",
             "5719a66fdd3eda0de7f6f9d822c7739ca5f329ff8eabfd88eb07723cf8b04829",
-        ],
-        current: &[
+            // Before the timeout cap was documented in the parameter schema.
             "b6bea029260ea7e2ede3fe94292d88853d883015a79d299c82811e4057e7e939",
             "dbdd2ad02830dc7485015d4cfe87cbfb4e0a5891ec3a2940bf2372b6ee69af91",
             "4f35b8d5c2ed4a49bb3fa1708cac512baffd22de2eee81268e8c7d4dd0cba66f",
             "81a339ffca4bb9594b58d34ea69efa4b8f63409cd4c6fdd313ab1e8cf87811fc",
+        ],
+        current: &[
+            "c0e6913470b67fd2f090ea13c2a51b548e6745498e5cea8e962a6cffde2d2fe9",
+            "def5acefc8ecabe81e8017095fb8da607b798b3b1001ea0480eca92e0974aa9f",
+            "1fab03d492472c03180271ef7bf71fa0a6b1cd30dd61b65478253bafb42f489f",
+            "16639310e9416e128c2b0d9b81013f3e7fbb12db43580b87652d4040c4868461",
         ],
     },
     // POSIX /bin/sh
@@ -339,12 +344,17 @@ const BASH_DECLARATIONS: &[BashDeclarations] = &[
             "86e3dbc35e212cabd4b54dc39686b9d90869f59eb1a1067ed355a6b4b40eb5ca",
             "525c53867c623bb7757c86672112ca341ac9af7aa6d8791e0bb0a5b038b5732e",
             "6c9151e509bba6252e6ec26deada30cc299fc1ed2f86a7dabb821c53b43e7f80",
-        ],
-        current: &[
+            // Before the timeout cap was documented in the parameter schema.
             "fb6957c35ae5f2a3141933efbbc7c17304ab96af11649ed26e3ec3b188dc1e43",
             "b7799f9eab16ad8f873dbdd3e861976ed275e8d4fbbc74bd9e92771a2a355d0f",
             "bae73057cf747e3018bfb8e8cfeb282f25d443094d9c8522da2c3fb3cf844a3b",
             "3016ff23019ccbe3b3ce5cd2abdb775ffd55d05ede100ce2c2ec0c45eb2b9a93",
+        ],
+        current: &[
+            "a77340ed53a30d4328a7b104dea7af6601ccd8c7b45e459960aadb9c1d3ee85f",
+            "96396ae8810b425a9395df7b6ef3afdc23539d48c3ce10872429aaf9a338772f",
+            "5711e3337908ecbe67ee1e559f7a2af79cffef665f547e35091fb0479efe8860",
+            "19866e81a248159c3e78eec6356c2ba0ec83e6c8802bcd3fede30412f9f3dd76",
         ],
     },
     // Unspecified host shell
@@ -383,12 +393,17 @@ const BASH_DECLARATIONS: &[BashDeclarations] = &[
             "e5fd33d78f9060347096ea7c026b4ff87d9b7a6a269a9734153581143690349f",
             "fe89f4f85df3ecf02a7b204f8b2fbc5d49d847e43b304fa718f1081d8bfc1f9f",
             "55db24dc9bb8f79f60e06d9b7dd322354204778d6beb35781da206c58271377b",
-        ],
-        current: &[
+            // Before the timeout cap was documented in the parameter schema.
             "abb639ed0c6e6687372fc90631f71d02c16cb53921f86fe300a0ece4f5c9bca5",
             "f96506e33e1cd8bbc43cfb550684dc7db381286be3c1cbac8f48f0e6d9621b4b",
             "f40ef0dfde4e3555c2b8335892b455f218708399c673b1ab257b4f320d955840",
             "6ea6c00fe643c5849f6b70023b609aaef566a3a75cb18ba0c3faa3d03a56044f",
+        ],
+        current: &[
+            "2c69a70dfe9ae31b0938543f9b8b139221f70ea3cbbca4edb3650005724d2fd8",
+            "4ae305ae0ea5fa51b5dd2979918808d1bbd9db76d7f13cf766ca8a51646aefd0",
+            "9ce06c2730669da9c0453c46b32e49d049c15a48924ae324fae804eb5bc2f8c8",
+            "3af3b9797c6e935d23bb637ea67c6278fbae207ba7788348ae764dd8caac5b6d",
         ],
     },
 ];
@@ -996,6 +1011,19 @@ mod tests {
                 });
                 let spec = bridge.snapshot().get("bash").unwrap().tool.definition();
                 let current = bash_digest(&spec);
+                let mut previous = spec.clone();
+                previous.parameters["properties"]["timeout"]["description"] =
+                    "Total timeout in ms. Omit or pass 0 for the host limit.".into();
+                assert!(matches_legacy_bash(&previous));
+                assert!(ToolSnapshot::compatible_bash_declarations(
+                    &bash_digest(&previous),
+                    &current
+                ));
+                previous.parameters["properties"]["timeout"]["description"] = "changed".into();
+                assert!(!ToolSnapshot::compatible_bash_declarations(
+                    &bash_digest(&previous),
+                    &current
+                ));
                 assert!(
                     ToolSnapshot::current_bash_declaration(&current),
                     "{current}"

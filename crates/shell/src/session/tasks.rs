@@ -3698,6 +3698,7 @@ fn bg_p0_stall_visibility() {
 fn bg_p0_stall_fragments_withdraw_exact_result_only() {
     use protocol::ConversationItem as Item;
     let alert = "wait_reason: suspected_stall\nidle_ms: 123456789\nstall_count: 123456789\n";
+    // Historical receipts include the retired line. Proofs must still match their exact bytes.
     let prefix = format!("{alert}task_id: job\nauto_wake: true\ndetached: false\n");
     let suffix = "Use get_task_output. Tool success does not imply a successful command exit.\n";
     let meta = tools::ExecutedToolMetadata {

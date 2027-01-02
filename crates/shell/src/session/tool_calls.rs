@@ -10321,7 +10321,7 @@ pub(super) mod tests {
     #[test]
     fn bg_p0_stall_id_remap_requires_trusted_line() {
         let id = "task_id: job\n";
-        let launch = format!("{id}auto_wake: true\ndetached: false\n");
+        let launch = format!("{id}auto_wake: true\n");
         let alert = "wait_reason: suspected_stall\nidle_ms: 120000\nstall_count: 1\n";
         let log = "output_file: /full/log\n";
         let head = id.len();

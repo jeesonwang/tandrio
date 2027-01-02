@@ -841,7 +841,7 @@ raise SystemExit(code)
     def early_owner_stop(self):
         self.rows[2] = result(
             "launch",
-            LOG + "\ntask_id: b-42\nauto_wake: false\ndetached: false\n"
+            LOG + "\ntask_id: b-42\nauto_wake: false\n"
             "On suspected_stall, diagnose before waiting again. For a confirmed hang, "
             "call kill_task with only task_id and verify the final status.\n",
             executed_tool=dict(version=1, origin="builtin", name="bash", bridged=False),
@@ -1103,8 +1103,8 @@ raise SystemExit(code)
     def test_genuine_bash_alert_before_source_read(self):
         self.early_owner_stop()
         self.rows[2]["content"] = self.rows[2]["content"].replace(
-            "detached: false\n",
-            "detached: false\nwait_reason: suspected_stall\nidle_ms: 120005\nstall_count: 1\n",
+            "auto_wake: false\n",
+            "auto_wake: false\nwait_reason: suspected_stall\nidle_ms: 120005\nstall_count: 1\n",
         )
         self.rows[2]["display"]["execution_key"] = ["batch-launch", 0, 0, "opaque"]
         self.rows[1] = call("launch", "bash", dict(command=v.COMMAND, block_until_ms=180000))

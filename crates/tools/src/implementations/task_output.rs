@@ -628,6 +628,16 @@ mod tests {
         let start = Instant::now();
         let result = tool.run(&host, args(Some(15_000))).await;
         assert_eq!(start.elapsed(), Duration::ZERO);
+        for line in [
+            "wait_reason: suspected_stall",
+            "wait_reason: peer_stalled",
+            "background_ms: ",
+            "output_bytes: 0 stall_count: 1 stalled: true",
+            "output_bytes: 8 stall_count: 0 stalled: false",
+            "idle_ms: ",
+        ] {
+            assert!(result.prompt_text.contains(line), "{}", result.prompt_text);
+        }
         assert_eq!(
             result.task_observations[0].reason,
             crate::WaitReason::SuspectedStall

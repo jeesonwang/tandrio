@@ -12,6 +12,8 @@ Use the owner-visible terminal result and `TaskRecordSnapshot.delivery` in place
 
 Use `shutdown_tree_with_report()` and inspect `is_clean()` before deleting session state. A known exit code can coexist with unconfirmed descendant cleanup. ACP close and delete report incomplete cleanup to the client and keep the session available for retry. The V1 and V2 initialization responses use the ACP package version.
 
+Background Bash receipts now omit the constant `detached: false` line. Read `task_id` and `auto_wake` independently of that line. Keep historical text intact for delivery checks. The retired `detach` argument remains invalid.
+
 See the [background task lifecycle specification](superpowers/specs/2026-12-30-background-task-lifecycle-design.md) for the ownership, cancellation and delivery rules.
 
 # Upgrading from the pre-rename build
