@@ -295,6 +295,13 @@ impl PermissionCardState {
             .or_else(|| (in_child && self.source_agent_id.is_none()).then_some("/root"))
         {
             Some(agent) => {
+                let tag;
+                let agent = if agent.width() > width {
+                    tag = requester_tag(agent);
+                    &tag
+                } else {
+                    agent
+                };
                 let reserved = " · ".width() + agent.width();
                 if reserved >= width {
                     return truncate_width(agent, width);
@@ -547,6 +554,15 @@ pub(crate) fn truncate_width(text: &str, max: usize) -> String {
         cols = cols.saturating_add(w);
     }
     out
+}
+
+/// A local visual hint for an overlong requester. Never used for identity,
+/// navigation or authorization. The full requester remains in the body.
+pub(super) fn requester_tag(source: &str) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    source.hash(&mut hash);
+    format!("#{:06x}", hash.finish() & 0xffffff)
 }
 
 pub(crate) fn permission_title(width: u16) -> &'static str {

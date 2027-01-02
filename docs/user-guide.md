@@ -199,11 +199,14 @@ applies only to that subagent. Check the full command or path next to
 `Scope:` before allowing reuse. A root request can omit this line when
 the entire operation is visible and matches the grant exactly. If display
 sanitization changes the command, the card keeps a separate, sanitized
-scope line. Expand
-details to check the grant. `Scope unavailable` means the request did
+scope line. Expand details to check the grant. `Scope unavailable` means the request did
 not supply a label for the grant.
 `N more pending` counts other requests still waiting, excluding the current one.
-On narrow screens the count shortens to `N more` or `+N`.
+On narrow screens the count shortens to `N more` or `+N`. A restriction
+or page number takes priority over a longer count or navigation label.
+When a requester name is too long, a short `#` tag helps distinguish
+similar names. Page through the card to check the full source path.
+Only the full identity determines where an approval applies.
 
 Press `F6` or click its label to go to the conversation that requested
 approval. `F6 View agent` opens the requesting subagent. `F6 View root`

@@ -336,3 +336,130 @@ fn pr19_sanitized_command_requires_explicit_scope_even_with_raw_label() {
         assert!(!card_has(&v, "Scope:"));
     }
 }
+
+#[test]
+fn pr19_header_reserves_the_notice_and_page_before_count_upgrades() {
+    let mut short = command_card("ls", None);
+    let p = short.preview.as_mut().unwrap();
+    p.classifier_reason = None;
+    p.requirement = tools::PermissionRequirement::Once;
+    let mut v = show(31, 10, &short);
+    v.set_pending_approval_count(short.prompt_id, 2);
+    v.draw().unwrap();
+    let header = v.geometry.card_layout.as_ref().unwrap().header;
+    assert_eq!(
+        buffer_row_in(&v, header, header.y).trim(),
+        "Run · This action only +2"
+    );
+    assert!(card_has(&v, "$ ls"));
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.draw().unwrap();
+    assert!(card_has(&v, "Deny and guide"), "{}", v.test_backend());
+    resize_view(&mut v, 30, 10);
+    assert!(card_has(&v, "This action only"));
+    assert!(!card_has(&v, "Run · This action only"));
+    let card = command_card("echo a\necho b\necho c", None);
+    let mut v = show(28, 12, &card);
+    v.set_pending_approval_count(card.prompt_id, 2);
+    v.draw().unwrap();
+    let l = v.geometry.card_layout.as_ref().unwrap();
+    let title = buffer_row_in(&v, l.header, l.header.y);
+    assert!(
+        title.contains("1/") && (title.contains("2 more") || title.contains("+2")),
+        "{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn pr19_long_sources_are_distinct_and_fully_pageable() {
+    for tool in ["read_file", "bash", "edit_file", "mcp"] {
+        let mut first = Vec::new();
+        for branch in ["alpha", "other"] {
+            let who = format!("/root/engineering/really-long-common-prefix/{branch}/one/reviewer");
+            let mut card = if tool == "edit_file" {
+                approval(tool, false)
+            } else {
+                command_card("echo hello", None)
+            };
+            let p = card.preview.as_mut().unwrap();
+            p.source_agent_path = Some(who.clone());
+            if tool == "read_file" {
+                card.name = tool.into();
+                p.display = None;
+            }
+            if tool == "mcp" {
+                card.name = "docs__echo".into();
+                p.display = Some(ToolDisplayData::Mcp(tools::McpDisplay {
+                    version: 1,
+                    server: "docs".into(),
+                    tool: "echo".into(),
+                    arguments_preview: "{\"id\":7}".into(),
+                    arguments_truncated: false,
+                    result_preview: String::new(),
+                    result_truncated: false,
+                    result_unknown: false,
+                }));
+            }
+            let mut v = show(25, if tool == "bash" { 12 } else { 24 }, &card);
+            v.set_pending_approval_count(card.prompt_id, 2);
+            v.draw().unwrap();
+            assert!(
+                card_has(&v, "+2") || card_has(&v, "2 more"),
+                "{}",
+                v.test_backend()
+            );
+            first.push(card_rows(&v));
+            let mut visible = String::new();
+            for _ in 0..24 {
+                let l = v.geometry.card_layout.as_ref().unwrap();
+                for row in &v.approval_layout.as_ref().unwrap().body.rows[l.visible_body.clone()] {
+                    if row.part != permission_overlay::ApprovalPart::Requester {
+                        continue;
+                    }
+                    if let Some(r) = &row.source {
+                        if r.start <= visible.len() && r.end > visible.len() {
+                            visible.push_str(&row.text[visible.len() - r.start..]);
+                        }
+                    }
+                }
+                v.handle_crossterm(key_code(KeyCode::PageDown));
+                v.draw().unwrap();
+                if visible.contains(&who) {
+                    break;
+                }
+            }
+            assert!(visible.contains(&who), "{tool}: {visible}");
+        }
+        assert_ne!(first[0], first[1], "{tool}");
+    }
+}
+
+#[test]
+fn pr19_mcp_requester_follows_all_argument_rows() {
+    let mut card = command_card("echo", None);
+    card.name = "docs__echo".into();
+    let p = card.preview.as_mut().unwrap();
+    p.source_agent_path = Some("/root/engineering/long-path/deep/one/reviewer".into());
+    p.display = Some(ToolDisplayData::Mcp(tools::McpDisplay {
+        version: 1,
+        server: "docs".into(),
+        tool: "echo".into(),
+        arguments_preview: format!("{{\"arg\":\"{}END\"}}", "value ".repeat(40)),
+        arguments_truncated: false,
+        result_preview: String::new(),
+        result_truncated: false,
+        result_unknown: false,
+    }));
+    let mut v = show(40, 24, &card);
+    v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    v.draw().unwrap();
+    let rows = &v.approval_layout.as_ref().unwrap().body.rows;
+    let last = rows.iter().position(|r| r.text.contains("END")).unwrap();
+    let source = rows
+        .iter()
+        .position(|r| r.part == permission_overlay::ApprovalPart::Requester)
+        .unwrap();
+    assert!(source > last, "source={source} last={last}");
+}

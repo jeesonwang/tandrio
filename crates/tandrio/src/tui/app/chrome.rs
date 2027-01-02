@@ -123,11 +123,7 @@ pub(super) fn approval_hints(
         }
     }
     if let Some(short) = nav {
-        let full = match short {
-            "F6 Agent" => "F6 View agent",
-            "F6 Root" => "F6 View root",
-            _ => short,
-        };
+        let full = super::permission_navigation::full_navigation_label(short);
         parts.push(if full.width() <= remaining + short.width() {
             full
         } else {

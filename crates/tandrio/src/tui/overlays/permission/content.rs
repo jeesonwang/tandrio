@@ -201,17 +201,41 @@ impl ApprovalContent {
         Some(format!(" · {}", notice.text))
     }
 
-    pub(crate) fn append_requester(&mut self, who: &str, width: usize, theme: ThemePreference) {
+    pub(crate) fn append_requester(
+        &mut self,
+        who: &str,
+        width: usize,
+        theme: ThemePreference,
+        tag_in_body: bool,
+        insert_at: usize,
+    ) {
         let start = self.rows.len();
+        if tag_in_body {
+            let tag = crate::tui::card::requester_tag(who);
+            let leaf = who.rsplit('/').next().unwrap_or(who);
+            let budget = width.saturating_sub(tag.width() + 2);
+            let label = format!("{tag} {}", truncate_width(leaf, budget));
+            let mut row = ApprovalRow::new(
+                (
+                    Line::styled(
+                        label,
+                        Style::default().fg(rgb(theme.colors().accent_primary)),
+                    ),
+                    SelectionJoiner::Newline,
+                ),
+                ApprovalPart::Requester,
+            );
+            row.omit.push(0..row.text.len());
+            self.rows.push(row);
+        }
         self.append_text(
             ApprovalPart::Requester,
             who,
             width,
             rgb(theme.colors().accent_primary),
         );
-        // Keep the operation first, with its identity before the reason and grant.
         let count = self.rows.len() - start;
-        self.rows[self.action.end..].rotate_right(count);
+        self.rows[insert_at..].rotate_right(count);
         if !self.scope.is_empty() {
             self.scope.start += count;
             self.scope.end += count;

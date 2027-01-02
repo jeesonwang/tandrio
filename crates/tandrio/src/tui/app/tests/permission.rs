@@ -4802,13 +4802,16 @@ mod rail7b2_tests {
     #[test]
     fn approval8b_footer_navigation_owns_only_its_label() {
         let mut rt = test_runtime();
-        let mut v = approval_view(32, 24, None);
-        // A tool that keeps the two-line title still needs the footer fallback.
+        let mut v = approval_view(26, 24, None);
+        // Permission +2 and F6 Agent cannot share a 20-cell header.
         let (mut ask, _rx) = approval_ask(Some("reviewer"));
         ask.name = "read_file".into();
         ask.preview.as_mut().unwrap().display = None;
+        let id = ask.prompt_id;
         queue_permission_ask(&mut rt, &mut v, ask);
+        v.set_pending_approval_count(id, 2);
         paint_approval(&rt, &mut v);
+        assert!(card_has(&v, "Permission · 2 more"), "{}", v.test_backend());
         let y = footer_row(&v);
         let line = buffer_row(&v, y);
         assert_eq!(
@@ -5284,4 +5287,62 @@ fn pr19_incomplete_arguments_do_not_page_or_auto_expand() {
         v.handle_crossterm(key('n')),
         Some(InputEvent::Line("n".into()))
     );
+}
+
+#[test]
+fn pr19_header_retries_navigation_when_footer_is_too_small() {
+    use super::subagents::{approval_ask, approval_view, paint_approval};
+    use crate::session_ui::queue_permission_ask;
+    use crate::session_ui_tests::test_runtime;
+    for agent in [true, false] {
+        for n in [2, 12] {
+            let mut rt = test_runtime();
+            let mut v = approval_view(20, 12, (!agent).then_some("/root/b"));
+            let (ask, mut rx) = approval_ask(agent.then_some("reviewer"));
+            let id = ask.prompt_id;
+            queue_permission_ask(&mut rt, &mut v, ask);
+            v.set_pending_approval_count(id, n);
+            for w in (20..=27).rev() {
+                super::rail::resize_view(&mut v, w, 12);
+                let l = v.geometry.card_layout.as_ref().unwrap();
+                let h = buffer_row_in(&v, l.header, l.header.y);
+                let f = buffer_row(&v, footer_row(&v));
+                let short = if agent { "F6 Agent" } else { "F6 Root" };
+                let fits =
+                    3 + short.len() + 1 + format!(" +{n}").len() <= usize::from(l.header.width);
+                let foot_fits = "Esc deny · ".width() + short.len()
+                    <= usize::from(v.geometry.footer_area.width);
+                assert_eq!(
+                    h.matches("F6 ").count() + f.matches("F6 ").count(),
+                    1,
+                    "{w}: {h} | {f}"
+                );
+                if fits || foot_fits {
+                    assert!(h.contains(&format!("+{n}")) || h.contains("more"), "{h}");
+                } else {
+                    assert!(h.contains(short), "{h}");
+                }
+            }
+            paint_approval(&rt, &mut v);
+            v.handle_crossterm(key_code(KeyCode::F(6)));
+            assert_eq!(v.active_subagent_path(), agent.then_some("/root/reviewer"));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn pr19_legacy_title_shrinks_for_agent_without_pending_count() {
+    use super::subagents::{approval_ask, approval_view, paint_approval};
+    use crate::session_ui::queue_permission_ask;
+    use crate::session_ui_tests::test_runtime;
+    let mut rt = test_runtime();
+    let mut v = approval_view(26, 24, None);
+    let (mut ask, _rx) = approval_ask(Some("reviewer"));
+    ask.name = "read_file".into();
+    ask.preview.as_mut().unwrap().display = None;
+    queue_permission_ask(&mut rt, &mut v, ask);
+    paint_approval(&rt, &mut v);
+    assert!(card_has(&v, "F6 Agent"), "{}", v.test_backend());
+    assert!(!buffer_row(&v, footer_row(&v)).contains("F6"));
 }

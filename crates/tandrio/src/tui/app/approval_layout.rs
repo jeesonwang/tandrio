@@ -1,6 +1,6 @@
 //! Resolve the approval against the final stack width. Only a successful
 //! frame commit publishes these lines to mouse selection.
-use super::permission_navigation::{approval_header_budget, HeaderBudget};
+use super::permission_navigation::{reserve_header, HeaderBudget};
 use super::*;
 use crate::tui::card::{PermissionMetrics, PermissionOptionRenderRow};
 use crate::tui::text_selection::{SelectableLine, SelectionJoiner};
@@ -177,14 +177,21 @@ struct Heading {
 impl TuiView {
     fn approval_subject(&self, state: &PermissionCardState, width: usize) -> Heading {
         let target = self.approval_target();
-        let budget =
-            |s: &str| approval_header_budget(s, width, target.as_ref(), state.pending_count);
+        let budget = |s: &str| reserve_header(s, width, target.as_ref(), state.pending_count);
         if !state.uses_approval_layout() || state.plain_ask || self.height < 7 || self.width < 20 {
-            let subject = crate::tui::card::permission_title((width + 4) as u16).to_owned();
+            let mut subject = crate::tui::card::permission_title((width + 4) as u16);
+            let mut reserved = budget(subject);
+            if reserved.footer_nav || (state.pending_count > 0 && reserved.count.is_empty()) {
+                subject = "Permission";
+                reserved = budget(subject);
+            }
             return Heading {
-                budget: budget(&subject),
-                subject,
-                separate: None,
+                budget: reserved,
+                subject: subject.to_owned(),
+                separate: state
+                    .approval_source()
+                    .filter(|name| name.width() > width)
+                    .map(str::to_owned),
                 header: 2,
                 local: false,
             };
@@ -205,6 +212,16 @@ impl TuiView {
                 subject = full;
             } else {
                 separate = Some(who.to_owned());
+                if who.width() > width {
+                    let tagged = format!("{tool} · {}", crate::tui::card::requester_tag(who));
+                    let trial = budget(&tagged);
+                    if tagged.width() <= width
+                        && !trial.footer_nav
+                        && (state.pending_count == 0 || !trial.count.is_empty())
+                    {
+                        subject = tagged;
+                    }
+                }
             }
         }
         Heading {
@@ -224,7 +241,17 @@ impl TuiView {
         let heading = self.approval_subject(state, width);
         let mut body = approval_content(self.theme, state, width, true);
         if let Some(who) = &heading.separate {
-            body.append_requester(who, width, self.theme);
+            let tag_in_body = heading.header == 1
+                && who.width() > width
+                && heading.subject == crate::tui::tool_label(&state.tool_name);
+            // For MCP the action range points to the first value only.
+            // Keep the complete tool-specific argument block together.
+            let insert_at = if state.uses_approval_layout() {
+                body.action.end
+            } else {
+                body.rows.len()
+            };
+            body.append_requester(who, width, self.theme, tag_in_body, insert_at);
         }
         (heading, body)
     }
@@ -243,7 +270,7 @@ impl TuiView {
         let (
             Heading {
                 subject: mut title,
-                budget,
+                mut budget,
                 header,
                 local,
                 ..
@@ -388,6 +415,9 @@ impl TuiView {
         if let Some(number) = &number {
             remaining -= number.width() + 1;
         }
+        budget.remaining = remaining;
+        budget.upgrade(state.pending_count);
+        remaining = budget.remaining;
         if local && !moved {
             if let Some(extra) = [" · Permission required", " · Permission"]
                 .into_iter()

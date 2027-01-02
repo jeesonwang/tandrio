@@ -45,54 +45,83 @@ pub(super) struct HeaderBudget {
     pub(super) remaining: usize,
 }
 
-pub(super) fn approval_header_budget(
+pub(super) fn full_navigation_label(short: &str) -> &str {
+    match short {
+        "F6 Agent" => "F6 View agent",
+        "F6 Root" => "F6 View root",
+        _ => short,
+    }
+}
+
+impl HeaderBudget {
+    // Only spend the space left by the operation, notice and page number.
+    pub(super) fn upgrade(&mut self, pending: usize) {
+        if !self.count.is_empty() {
+            let available = self.remaining + self.count.width();
+            for text in [
+                format!(" · {pending} more pending"),
+                format!(" · {pending} more"),
+            ] {
+                if text.width() <= available {
+                    self.remaining = available - text.width();
+                    self.count = text;
+                    break;
+                }
+            }
+        }
+        if let Some(short) = self.label.filter(|_| !self.footer_nav) {
+            let long = full_navigation_label(short);
+            let extra = long.width() - short.width();
+            if extra <= self.remaining {
+                self.remaining -= extra;
+                self.label = Some(long);
+            }
+        }
+    }
+}
+
+pub(super) fn reserve_header(
     subject: &str,
     width: usize,
     target: Option<&ApprovalTarget>,
     pending: usize,
 ) -> HeaderBudget {
-    let labels = target.map(|target| match target {
-        ApprovalTarget::Root => ("F6 Root", "F6 View root"),
-        ApprovalTarget::Agent { .. } => ("F6 Agent", "F6 View agent"),
+    let label = target.map(|target| match target {
+        ApprovalTarget::Root => "F6 Root",
+        ApprovalTarget::Agent { .. } => "F6 Agent",
     });
     let mut remaining = width.saturating_sub(subject.width());
-    let minimum = if pending > 0 {
+    let mut count = if pending > 0 {
         format!(" +{pending}")
     } else {
         String::new()
     };
-    let nav = labels.map_or(0, |(short, _)| short.width() + 1);
-    let footer_nav = labels.is_some() && nav + minimum.width() > remaining;
+    let nav = label.map_or(0, |short| short.width() + 1);
+    let footer_nav = label.is_some() && nav + count.width() > remaining;
     if !footer_nav {
         remaining = remaining.saturating_sub(nav);
     }
-    let mut count = String::new();
-    if pending > 0 {
-        count = [
-            format!(" · {pending} more pending"),
-            format!(" · {pending} more"),
-            minimum,
-        ]
-        .into_iter()
-        .find(|s| s.width() <= remaining)
-        .unwrap_or_default();
-        remaining -= count.width();
+    if count.width() > remaining {
+        count.clear();
     }
-    let label = labels.map(|(short, long)| {
-        let extra = long.width() - short.width();
-        if !footer_nav && remaining >= extra {
-            remaining -= extra;
-            long
-        } else {
-            short
-        }
-    });
+    remaining -= count.width();
     HeaderBudget {
         count,
         label,
         footer_nav,
         remaining,
     }
+}
+
+pub(super) fn approval_header_budget(
+    subject: &str,
+    width: usize,
+    target: Option<&ApprovalTarget>,
+    pending: usize,
+) -> HeaderBudget {
+    let mut budget = reserve_header(subject, width, target, pending);
+    budget.upgrade(pending);
+    budget
 }
 
 pub(super) struct ApprovalChrome {
