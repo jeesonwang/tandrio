@@ -3157,6 +3157,7 @@ fn mcp_incomplete_preview_without_a_value_only_allows_denial() {
             }
             v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
         }
+        v.draw().unwrap();
         assert_eq!(
             v.handle_crossterm(key_code(KeyCode::Esc)),
             Some(InputEvent::Line("n".into()))

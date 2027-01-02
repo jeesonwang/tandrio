@@ -69,14 +69,23 @@ impl TuiView {
         }
     }
 
-    pub(super) fn invalidate_unpainted_approval(&mut self) {
+    // Guidance transitions keep the active prompt bound to the editor so
+    // queued typing is safe, but its previous page and mouse map are stale.
+    pub(crate) fn invalidate_approval_layout(&mut self) {
         self.invalidate_permission_input();
         self.approval_layout = None;
         self.permission_text_selection = None;
-        self.permission_frame_drawn = false;
-        if self.permission.is_some() {
+        if let Some(state) = &mut self.permission {
+            state.hovered = None;
+            self.note_approval_reflow();
+            self.geometry.card_layout = None;
             self.dirty = true;
         }
+    }
+
+    pub(super) fn invalidate_unpainted_approval(&mut self) {
+        self.invalidate_approval_layout();
+        self.permission_frame_drawn = false;
     }
 
     pub(super) fn invalidate_unpainted_frame(&mut self) {

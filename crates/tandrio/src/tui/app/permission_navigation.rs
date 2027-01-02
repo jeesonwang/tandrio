@@ -30,6 +30,8 @@ enum ViewTransition {
 pub(super) struct ApprovalNavigation {
     entry: Option<(ApprovalEntry, Instant)>,
     switched: ViewTransition,
+    // Layout changes invalidate page and pointer input but keep the same editor.
+    layout: ViewTransition,
     // Keep ownership of the release even when an intervening event disarms the press.
     captured: bool,
     armed: bool,
@@ -248,8 +250,10 @@ impl TuiView {
         }
         // Even a committed frame without card space ends the transition. The
         // layout guard still blocks approval, but fresh denial must work.
-        if matches!(nav.switched, ViewTransition::AwaitingPaint(_)) {
-            nav.switched = ViewTransition::Presented(Instant::now());
+        for transition in [&mut nav.switched, &mut nav.layout] {
+            if matches!(transition, ViewTransition::AwaitingPaint(_)) {
+                *transition = ViewTransition::Presented(Instant::now());
+            }
         }
     }
 
@@ -286,14 +290,30 @@ impl TuiView {
         matches!(self.approval_navigation.switched, ViewTransition::AwaitingPaint(at) if captured_at >= at)
     }
 
+    pub(super) fn note_approval_reflow(&mut self) {
+        self.approval_navigation.layout = ViewTransition::AwaitingPaint(Instant::now());
+    }
+
+    pub(crate) fn stale_approval_layout(&self, captured_at: Instant) -> bool {
+        self.approval_navigation.layout.stale(captured_at)
+    }
+
     pub(super) fn stale_approval_input(&self, captured_at: Instant) -> bool {
-        match self.approval_navigation.switched {
+        self.approval_navigation.switched.stale(captured_at)
+    }
+}
+
+impl ViewTransition {
+    fn stale(&self, captured_at: Instant) -> bool {
+        match *self {
             ViewTransition::Unchanged => false,
             ViewTransition::AwaitingPaint(_) => true,
             ViewTransition::Presented(at) => captured_at < at,
         }
     }
+}
 
+impl TuiView {
     pub(crate) fn activate_approval_navigation(&mut self, captured_at: Instant) -> bool {
         let Some((entry, at)) = &self.approval_navigation.entry else {
             return false;

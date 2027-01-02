@@ -71,6 +71,11 @@ impl TuiView {
         mouse: MouseEvent,
         captured_at: Instant,
     ) -> Option<InputEvent> {
+        if self.permission.is_some()
+            && (self.approval_layout.is_none() || self.stale_approval_layout(captured_at))
+        {
+            return None;
+        }
         if self.approval_mouse(mouse, captured_at) {
             return None;
         }

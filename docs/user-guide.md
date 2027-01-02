@@ -212,7 +212,9 @@ are resolved, use the sidebar or `/subagents` to navigate elsewhere.
 On narrow screens the labels shorten to `F6 Agent` and `F6 Root`. When
 neither the header nor the footer has room for the label, you can still
 press `F6` to reach the requester, including from a historical conversation.
-Only visible labels are clickable.
+Only visible labels are clickable. When the terminal resizes, details change
+or you enter or leave guidance, wait for the refreshed card before paging,
+scrolling or clicking. The old layout no longer accepts those actions.
 
 Switching conversations keeps the request open and preserves your place
 in the card as far as the new layout allows. Keystrokes and clicks from

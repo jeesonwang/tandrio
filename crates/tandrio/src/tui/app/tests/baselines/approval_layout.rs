@@ -1,5 +1,7 @@
 use super::*;
 
+mod events;
+
 fn show(w: u16, h: u16, card: &PermissionCardSnapshot) -> TuiView {
     let mut v = view(w, h);
     v.begin_turn();
@@ -393,7 +395,7 @@ fn approval8a_text_tracks_only_presented_frames() {
     let mut v = show(80, 24, &approval("bash", true));
     let first = permission_overlay::selectable_lines(&v).unwrap();
     v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
-    assert_eq!(permission_overlay::selectable_lines(&v).unwrap(), first);
+    assert!(permission_overlay::selectable_lines(&v).is_none());
     v.draw().unwrap();
     assert_ne!(permission_overlay::selectable_lines(&v).unwrap(), first);
     v.invalidate_unpainted_frame();

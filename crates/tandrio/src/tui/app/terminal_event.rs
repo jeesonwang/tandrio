@@ -551,7 +551,7 @@ impl TuiView {
                 self.invalidate_rail_frame();
                 self.geometry.queue_selection = None;
                 self.note_confirmation_frame(false, false);
-                self.invalidate_permission_input();
+                self.invalidate_unpainted_approval();
                 self.width = w;
                 self.height = h;
                 self.text_selection = None;

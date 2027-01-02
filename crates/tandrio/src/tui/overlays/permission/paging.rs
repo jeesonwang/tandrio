@@ -98,8 +98,7 @@ pub(crate) fn set_approval_expanded(view: &mut TuiView, expanded: bool) {
     }
     state.expanded = expanded;
     state.body_scroll = 0;
-    view.invalidate_permission_input();
-    view.permission_text_selection = None;
+    view.invalidate_approval_layout();
 }
 
 pub(super) fn page_approval(view: &mut TuiView, direction: i32) {

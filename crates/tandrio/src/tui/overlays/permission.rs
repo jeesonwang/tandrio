@@ -46,12 +46,10 @@ pub(crate) struct PermissionTextSelectionState {
 }
 
 pub(crate) fn set_guidance_active(view: &mut TuiView, active: bool) {
-    view.invalidate_permission_input();
+    view.invalidate_approval_layout();
     if let Some(state) = view.permission.as_mut() {
         state.guidance_active = active;
-        state.hovered = None;
     }
-    view.permission_text_selection = None;
 }
 
 fn emit_choice_event(view: &mut TuiView, choice: PermissionChoice) -> Option<InputEvent> {
@@ -185,11 +183,13 @@ pub(crate) fn handle_key(
     if key.code == KeyCode::Tab && key.modifiers.is_empty() {
         view.clear_permission_shortcut_hint();
     }
-    if view
-        .permission
-        .as_ref()
-        .is_some_and(|state| state.guidance_active)
-    {
+    let card = view.permission.as_ref()?;
+    let editor_key =
+        card.guidance_active && !matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
+    if !editor_key && view.stale_approval_layout(captured_at) {
+        return None;
+    }
+    if card.guidance_active {
         return handle_guidance_key(view, key);
     }
     if key.code == KeyCode::F(6)
