@@ -697,6 +697,8 @@ async fn headless_verification(missing: bool, premature: &str) {
 
 #[tokio::test]
 async fn headless_root_task_events_carry_correlation_and_root_cleanup_failure_exits_1() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (reply, verification) = tokio::sync::oneshot::channel();
     let (handle, _workspace) = spawn_headless(
         vec![
             completed_with_calls(
@@ -707,6 +709,10 @@ async fn headless_root_task_events_carry_correlation_and_root_cleanup_failure_ex
                     r#"{"command":"printf 'bg-corr-ok\n'","block_until_ms":0}"#,
                 )],
             ),
+            ScriptedResponse::DeferredEvents {
+                started: started.clone(),
+                events: verification,
+            },
             completed_text("root clean text"),
         ],
         Arc::new(HeadlessPermission::new(true)),
@@ -724,15 +730,37 @@ async fn headless_root_task_events_carry_correlation_and_root_cleanup_failure_ex
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut events = Vec::new();
-    let code = run_headless_with_event_observer(
+    let tasks = handle.tasks().unwrap();
+    let verify = async {
+        started.notified().await;
+        let records = tasks.record_snapshots();
+        let [task] = records.as_slice() else {
+            panic!("{records:?}")
+        };
+        assert_eq!(task.tool_call_id.as_deref(), Some("c-bg-1"));
+        let args = serde_json::json!({"task_id":task.id,"timeout":5000});
+        reply
+            .send(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call("verify-bg", "get_task_output", &args.to_string())],
+                ),
+            }])
+            .unwrap();
+    };
+    let run = run_headless_with_event_observer(
         handle,
         "run bg".into(),
         &mut stdout,
         &mut stderr,
         CancellationToken::new(),
         |ev| events.push(ev.clone()),
-    )
-    .await;
+    );
+    let (code, ()) = timeout(Duration::from_secs(10), async { tokio::join!(run, verify) })
+        .await
+        .expect("headless terminal delivery and teardown");
+    assert!(tasks.record_snapshots()[0].delivery.is_some());
 
     let out = String::from_utf8_lossy(&stdout);
     let err = String::from_utf8_lossy(&stderr);
