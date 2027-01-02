@@ -4,6 +4,7 @@ use futures::{FutureExt, StreamExt};
 use mcp::McpMessageTransport;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
+use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
@@ -439,22 +440,19 @@ async fn wire_rig(version: acp::ProtocolFlavor) -> (AcpTestRig, Arc<WireFactory>
     }
     (rig, factory)
 }
-async fn answer_wire(rig: &mut AcpTestRig) -> Vec<Value> {
-    let frames = rig.collect().await;
-    let frames: Vec<_> = frames
-        .into_iter()
+async fn answer_wire(rig: &mut AcpTestRig, start: usize) {
+    let requests: Vec<_> = rig.trace().frames[start..]
+        .iter()
         .flat_map(|frame| {
-            if let Some(a) = frame.as_array() {
-                a.clone()
-            } else {
-                vec![frame]
-            }
+            frame
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(frame))
         })
+        .filter(|frame| frame["method"] == "mcp/message" && frame.get("id").is_some())
+        .cloned()
         .collect();
-    for frame in &frames {
-        if frame["method"] != "mcp/message" || frame.get("id").is_none() {
-            continue;
-        }
+    for frame in requests {
         let params = &frame["params"];
         let result = match params["method"].as_str().unwrap() {
             "initialize" => {
@@ -480,17 +478,70 @@ async fn answer_wire(rig: &mut AcpTestRig) -> Vec<Value> {
         };
         rig.reply(frame["id"].as_str().unwrap(), result).await;
     }
-    frames
 }
+
+async fn settle_wire(rig: &mut AcpTestRig) {
+    let start = rig.trace().frames.len();
+    rig.collect().await;
+    answer_wire(rig, start).await;
+}
+
+// A local completion need not produce another frame. Only race the receive
+// against the task so a completion cannot cancel a partially written reply.
+async fn drive_wire_task<T>(rig: &mut AcpTestRig, mut task: tokio::task::JoinHandle<T>) -> T {
+    // Keep the request budget of 30 × 200 ms plus the 3 s join timeout.
+    let deadline = Instant::now() + Duration::from_secs(9);
+    loop {
+        let start = rig.trace().frames.len();
+        tokio::select! {
+            result = &mut task => return result.expect("MCP wire task"),
+            received = rig.receive_before(deadline) => {
+                if !received {
+                    task.abort();
+                    panic!("MCP wire task timed out");
+                }
+            }
+        }
+        answer_wire(rig, start).await;
+    }
+}
+
+async fn wire_response(rig: &mut AcpTestRig, id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(response) = rig.peer_mut().take_id(id) {
+            return response;
+        }
+        let start = rig.trace().frames.len();
+        assert!(
+            rig.receive_before(deadline).await,
+            "missing wire response {id}"
+        );
+        answer_wire(rig, start).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wire_task_can_finish_without_an_incoming_frame() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    let start = Instant::now();
+    let task = tokio::spawn(async {
+        tokio::task::yield_now().await;
+        42
+    });
+    assert_eq!(drive_wire_task(&mut rig, task).await, 42);
+    assert!(start.elapsed() < Duration::from_millis(50));
+    assert!(!rig.receive_before(start).await);
+    let deadline = Instant::now() + Duration::from_millis(20);
+    assert!(!rig.receive_before(deadline).await);
+    assert!(Instant::now() >= deadline);
+    assert!(rig.trace().frames.is_empty());
+    rig.close_client().await;
+}
+
 async fn wire_open(rig: &mut AcpTestRig) -> String {
     let id=rig.begin_call("session/new",json!({"cwd":rig.cwd(),"mcpServers":[{"type":"acp","name":"shared","serverId":"provider-1"}]})).await;
-    for _ in 0..30 {
-        answer_wire(rig).await;
-        if rig.trace().frames.iter().any(|f| f["id"] == id) {
-            break;
-        }
-    }
-    let response = rig.wait_id(&id).await;
+    let response = wire_response(rig, &id).await;
     response["result"]["sessionId"]
         .as_str()
         .expect("wire fixture session open")
@@ -508,16 +559,7 @@ async fn wire_request(
             .request(&method, params, CancellationToken::new())
             .await
     });
-    for _ in 0..30 {
-        answer_wire(rig).await;
-        if task.is_finished() {
-            break;
-        }
-    }
-    tokio::time::timeout(std::time::Duration::from_secs(3), task)
-        .await
-        .unwrap()
-        .unwrap()
+    drive_wire_task(rig, task).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v1_local_mcp_reconnect_reports_sdk_cancellation() {
@@ -537,7 +579,8 @@ async fn v1_local_mcp_reconnect_reports_sdk_cancellation() {
         std::panic::AssertUnwindSafe(async {
             timeout(Duration::from_secs(3), async {
                 loop {
-                    answer_wire(&mut rig).await;
+                    // The snapshot can become ready without another frame.
+                    settle_wire(&mut rig).await;
                     if handle.mcp_snapshot().is_some_and(|snapshot| {
                         snapshot.statuses.get("shared") == Some(&mcp::McpServerStatus::Ready)
                     }) {
@@ -553,7 +596,7 @@ async fn v1_local_mcp_reconnect_reports_sdk_cancellation() {
         })).await;
             timeout(Duration::from_secs(3), async {
                 loop {
-                    rig.collect().await;
+                    rig.receive_frames().await;
                     if rig.trace().frames[first..].iter().any(|frame| {
                         frame["method"] == "mcp/message"
                             && frame["params"]["method"] == "initialize"
@@ -574,6 +617,7 @@ async fn v1_local_mcp_reconnect_reports_sdk_cancellation() {
                 response["result"]["stopReason"] == "cancelled",
                 "MCP reconnect cancellation result"
             );
+            rig.collect().await; // Watch for a late assistant message after cancellation.
             assert!(
                 !rig.trace().frames[first..].iter().any(|frame| {
                     matches!(
@@ -637,13 +681,7 @@ async fn typed_v1_and_v2_mcp_tunnels_run_tools_resources_updates_and_close() {
         let handle = factory.handles.lock().unwrap()[0].clone();
         let reconnect = handle.submit_mcp_reconnect("shared".into());
         let reconnect = tokio::spawn(reconnect.completion);
-        for _ in 0..30 {
-            answer_wire(&mut rig).await;
-            if reconnect.is_finished() {
-                break;
-            }
-        }
-        reconnect.await.unwrap().unwrap().unwrap();
+        drive_wire_task(&mut rig, reconnect).await.unwrap().unwrap();
         let snapshot = handle.mcp_snapshot().expect("injected production runtime");
         assert_eq!(snapshot.statuses["shared"], mcp::McpServerStatus::Ready);
         assert_eq!(snapshot.registrations.len(), 1); // provider echo tool
@@ -669,13 +707,7 @@ async fn typed_v1_and_v2_mcp_tunnels_run_tools_resources_updates_and_close() {
                     .await
             }
         });
-        for _ in 0..30 {
-            answer_wire(&mut rig).await;
-            if call.is_finished() {
-                break;
-            }
-        }
-        assert!(call.await.unwrap().is_err());
+        assert!(drive_wire_task(&mut rig, call).await.is_err());
         let call = tokio::spawn({
             let client = client.clone();
             async move {
@@ -684,13 +716,7 @@ async fn typed_v1_and_v2_mcp_tunnels_run_tools_resources_updates_and_close() {
                     .await
             }
         });
-        for _ in 0..30 {
-            answer_wire(&mut rig).await;
-            if call.is_finished() {
-                break;
-            }
-        }
-        assert!(call.await.unwrap().is_ok());
+        assert!(drive_wire_task(&mut rig, call).await.is_ok());
         // Cancellation forwards the same active inner request identity. A late
         // outer response cannot restore it or cancel the second consumer.
         let cancel = CancellationToken::new();
@@ -699,42 +725,35 @@ async fn typed_v1_and_v2_mcp_tunnels_run_tools_resources_updates_and_close() {
             let cancel = cancel.clone();
             async move { client.call("wait", json!({}), cancel).await }
         });
-        let mut request = None;
-        for _ in 0..20 {
-            let frames = rig.collect().await;
-            request = frames.into_iter().find(|frame| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let request = loop {
+            let start = rig.trace().frames.len();
+            assert!(rig.receive_before(deadline).await, "wire wait request");
+            if let Some(request) = rig.trace().frames[start..].iter().find(|frame| {
                 frame["method"] == "mcp/message"
                     && frame["params"]["method"] == "tools/call"
                     && frame["params"]["params"]["name"] == "wait"
-            });
-            if request.is_some() {
-                break;
+            }) {
+                break request.clone();
             }
-        }
-        let request = request.expect("wire wait request");
+        };
         cancel.cancel();
         assert!(matches!(
             waiting.await.unwrap(),
             Err(mcp::McpError::Cancelled)
         ));
-        for _ in 0..10 {
-            rig.collect().await;
-            if rig.trace().frames.iter().any(|frame| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let cancelled = loop {
+            if let Some(frame) = rig.trace().frames.iter().find(|frame| {
                 frame["method"] == "mcp/message"
                     && frame["params"]["method"] == "notifications/cancelled"
                     && frame["params"]["requestId"] == request["params"]["requestId"]
             }) {
-                break;
+                break frame;
             }
-        }
-        assert!(rig
-            .trace()
-            .frames
-            .iter()
-            .any(|frame| frame["method"] == "mcp/message"
-                && frame["params"]["method"] == "notifications/cancelled"
-                && frame["params"]["requestId"] == request["params"]["requestId"]
-                && frame.get("id").is_none()));
+            assert!(rig.receive_before(deadline).await, "wire cancellation");
+        };
+        assert!(cancelled.get("id").is_none());
         rig.reply(request["id"].as_str().unwrap(), json!({"result":"late"}))
             .await;
         let read = wire_request(
@@ -775,13 +794,8 @@ async fn typed_v1_and_v2_mcp_tunnels_run_tools_resources_updates_and_close() {
             let lifecycle = rig.gateway().lifecycle();
             async move { lifecycle.close(&first).await }
         });
-        for _ in 0..30 {
-            answer_wire(&mut rig).await;
-            if close.is_finished() {
-                break;
-            }
-        }
-        let report = close.await.unwrap().unwrap();
+        let report = drive_wire_task(&mut rig, close).await.unwrap();
+        settle_wire(&mut rig).await;
         assert!(report.failed.is_empty());
         assert!(report.unconfirmed.is_empty());
         assert_eq!(
@@ -806,32 +820,24 @@ async fn typed_v1_and_v2_mcp_tunnels_run_tools_resources_updates_and_close() {
         )
         .await
         .unwrap();
-        let count = rig
-            .trace()
-            .frames
-            .iter()
-            .filter(|f| {
-                f["method"] == "mcp/message" && f["params"]["method"] == "resources/unsubscribe"
-            })
-            .count();
+        let before_close = rig.trace().frames.len();
         let close_id = rig
             .begin_call("session/close", json!({"sessionId":second}))
             .await;
-        for _ in 0..30 {
-            answer_wire(&mut rig).await;
-            let now = rig
-                .trace()
-                .frames
+        assert!(wire_response(&mut rig, &close_id)
+            .await
+            .get("result")
+            .is_some());
+        settle_wire(&mut rig).await;
+        assert_eq!(
+            rig.trace().frames[before_close..]
                 .iter()
                 .filter(|f| {
                     f["method"] == "mcp/message" && f["params"]["method"] == "resources/unsubscribe"
                 })
-                .count();
-            if now > count {
-                break;
-            }
-        }
-        assert!(rig.wait_id(&close_id).await.get("result").is_some());
+                .count(),
+            1
+        );
         assert_eq!(
             second_transport
                 .request("null", None, CancellationToken::new())
@@ -1145,25 +1151,13 @@ async fn review_typed_wire_runtime_reconnect_and_shared_subscription_survive_con
             let runtime = runtime.clone();
             async move { runtime.initialize(CancellationToken::new()).await }
         });
-        for _ in 0..30 {
-            answer_wire(&mut rig).await;
-            if init.is_finished() {
-                break;
-            }
-        }
-        init.await.unwrap().unwrap();
+        drive_wire_task(&mut rig, init).await.unwrap();
         let old = runtime.connected_client("shared").unwrap();
         let reconnect = tokio::spawn({
             let runtime = runtime.clone();
             async move { runtime.reconnect("shared", CancellationToken::new()).await }
         });
-        for _ in 0..30 {
-            answer_wire(&mut rig).await;
-            if reconnect.is_finished() {
-                break;
-            }
-        }
-        reconnect.await.unwrap().unwrap();
+        drive_wire_task(&mut rig, reconnect).await.unwrap();
         let fresh = runtime.connected_client("shared").unwrap();
         assert!(!Arc::ptr_eq(&old, &fresh));
         assert_eq!(
@@ -1223,13 +1217,8 @@ async fn review_typed_wire_runtime_reconnect_and_shared_subscription_survive_con
             let lifecycle = rig.gateway().lifecycle();
             async move { lifecycle.close(&first).await }
         });
-        for _ in 0..30 {
-            answer_wire(&mut rig).await;
-            if close.is_finished() {
-                break;
-            }
-        }
-        let report = close.await.unwrap().unwrap();
+        let report = drive_wire_task(&mut rig, close).await.unwrap();
+        settle_wire(&mut rig).await;
         assert!(report.failed.is_empty() && report.unconfirmed.is_empty());
         assert!(!rig
             .trace()
@@ -1253,13 +1242,8 @@ async fn review_typed_wire_runtime_reconnect_and_shared_subscription_survive_con
             let lifecycle = rig.gateway().lifecycle();
             async move { lifecycle.close(&second).await }
         });
-        for _ in 0..30 {
-            answer_wire(&mut rig).await;
-            if close.is_finished() {
-                break;
-            }
-        }
-        let report = close.await.unwrap().unwrap();
+        let report = drive_wire_task(&mut rig, close).await.unwrap();
+        settle_wire(&mut rig).await;
         assert!(report.failed.is_empty() && report.unconfirmed.is_empty());
         assert_eq!(
             rig.trace()

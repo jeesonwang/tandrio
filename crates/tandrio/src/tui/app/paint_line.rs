@@ -27,11 +27,20 @@ pub(super) fn paint_entry_line(
     let running_wave = matches!(line_style, LineStyle::ToolHeader(ToolStatus::Running))
         && header.is_some_and(|header| selected || header.status_diamond);
     let pulse_diamond = header.is_some_and(|header| header.pulse_diamond);
+    let mut focus_indices = Vec::new();
     let mut spans: Vec<Span> = line
         .spans
         .into_iter()
-        .map(|span| {
+        .enumerate()
+        .map(|(index, span)| {
+            if matches!(
+                span.style.bg,
+                Some(TerminalColor::DiffInsertFocusBg | TerminalColor::DiffDeleteFocusBg)
+            ) {
+                focus_indices.push(index);
+            }
             let text = if span.style.role == SpanRole::ToolIndicator
+                && span.text != "!"
                 && !header.is_some_and(|header| header.group)
             {
                 "◆".to_string()
@@ -84,8 +93,20 @@ pub(super) fn paint_entry_line(
             painted.push_span(Span::styled(action, Style::default().fg(rgb(colors.dim))));
         }
     }
+    let body_len = painted.spans.len();
     painted.spans = apply_tool_frame(painted.spans, frame, &colors);
-    painted.spans = apply_line_background(painted.spans, background, frame, width, &colors);
+    let prefix_len = painted.spans.len() - body_len;
+    for index in &mut focus_indices {
+        *index += prefix_len;
+    }
+    painted.spans = apply_line_background(
+        painted.spans,
+        background,
+        frame,
+        width,
+        &colors,
+        &focus_indices,
+    );
     pad_line_to_width(painted, width)
 }
 
@@ -173,6 +194,7 @@ fn apply_line_background(
     frame: ToolFrame,
     width: usize,
     colors: &Palette,
+    focus_indices: &[usize],
 ) -> Vec<Span<'static>> {
     let Some(background) = background else {
         return spans;
@@ -182,8 +204,9 @@ fn apply_line_background(
         ToolLineBg::DiffDelete => colors.diff_delete_bg,
     });
     let skip_rail = !matches!(frame, ToolFrame::None);
+    let mut focus = focus_indices.iter().copied().peekable();
     for (index, span) in spans.iter_mut().enumerate() {
-        if skip_rail && index == 0 {
+        if (skip_rail && index == 0) || focus.next_if_eq(&index).is_some() {
             continue;
         }
         span.style = span.style.bg(color);

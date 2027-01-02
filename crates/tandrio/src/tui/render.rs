@@ -128,6 +128,8 @@ pub(crate) struct PaintedLine {
     pub anchor: AnchorPoint,
     pub anchor_entry_id: Option<super::EntryId>,
     pub selectable: Option<SelectableLine>,
+    /// Ordered, disjoint byte ranges in selectable.text used only for display.
+    pub copy_omit: Vec<Range<usize>>,
     pub frame: ToolFrame,
     pub background: Option<ToolLineBg>,
     pub target: Option<InteractionTarget>,
@@ -320,8 +322,61 @@ struct StatusPiece {
     color: (u8, u8, u8),
 }
 
-/// Footer segments that fit in `width`, dropping branch, effort, provider prefix,
-/// cwd, then the bare id down to four columns, then tokens.
+fn footer_project_name(cwd: &str) -> Option<&str> {
+    let path = Path::new(cwd);
+    if path.has_root() && path.parent().is_none() {
+        return Some(cwd);
+    }
+    path.file_name()?.to_str()
+}
+
+fn has_visible_project_text(name: &str, shortened: bool) -> bool {
+    // A shortened name includes one generated ellipsis. Require a visible
+    // grapheme in addition to it, without stripping padding from real names.
+    let mut visible = name.graphemes(true).filter(|g| display_cols(g.trim()) > 0);
+    if shortened {
+        visible.nth(1).is_some()
+    } else {
+        visible.next().is_some()
+    }
+}
+
+fn fit_project_status(
+    model: &str,
+    tokens: &str,
+    project: &str,
+    width: usize,
+) -> Option<[String; 3]> {
+    let model_cols = display_cols(model);
+    let project_cols = display_cols(project);
+    if !has_visible_project_text(project, false) {
+        return None;
+    }
+    // Each nonempty segment before the project needs one separator.
+    let gaps = [model, tokens].iter().filter(|s| !s.is_empty()).count();
+    let separators = gaps * display_cols(" · ");
+    if model_cols + display_cols(tokens) + project_cols + separators <= width {
+        return Some([model.to_string(), tokens.to_string(), project.to_string()]);
+    }
+
+    let compact = tokens.replace(" / ", "/");
+    let budget = width.saturating_sub(display_cols(&compact) + separators);
+    let model_min = model_cols.min(12);
+    if budget < model_min + project_cols.min(4) {
+        return None;
+    }
+    let name = truncate_middle(project, budget - model_min);
+    if name != project && !has_visible_project_text(&name, true) {
+        return None;
+    }
+    let model = truncate_ellipsis(model, budget - display_cols(&name));
+    Some([model, compact, name])
+}
+
+/// Drop branch, effort and provider prefix before shortening the path to its
+/// last component. If it cannot share the row with a recognizable model,
+/// drop the directory, restore token spacing and shrink the model to four
+/// columns before shortening tokens.
 pub(crate) fn compose_status_line(
     theme: ThemePreference,
     input: &StatusLineInput<'_>,
@@ -391,15 +446,13 @@ pub(crate) fn compose_status_line(
     }
 
     if !input.cwd.is_empty() {
-        for budget in (0..display_cols(input.cwd)).rev() {
-            let next = truncate_middle(input.cwd, budget);
-            if next.is_empty() {
-                continue;
-            }
-            pieces[3].text = next;
-            if status_fits(&pieces, width) {
-                return status_line(theme, &pieces);
-            }
+        if let Some([model, usage, name]) = footer_project_name(input.cwd)
+            .and_then(|project| fit_project_status(bare, &tokens, project, width))
+        {
+            pieces[0].text = model;
+            pieces[2].text = usage;
+            pieces[3].text = name;
+            return status_line(theme, &pieces);
         }
         pieces[3].text.clear();
         if status_fits(&pieces, width) {
@@ -1724,6 +1777,7 @@ fn painted_line(spans: Vec<PaintedSpan>, style: LineStyle) -> PaintedLine {
         anchor,
         anchor_entry_id: None,
         selectable: None,
+        copy_omit: Vec::new(),
         frame: ToolFrame::None,
         background: None,
         target: None,
@@ -1933,6 +1987,32 @@ fn edit_header_display<'a>(
     }
 }
 
+fn completed_update(name: &str, edit: &EditDisplay, status: ToolStatus) -> bool {
+    matches!(name, "edit_file" | "write_file")
+        && status == ToolStatus::Ok
+        && edit.kind == EditKind::Update
+        && !edit.hunks.is_empty()
+        && edit.preview.is_none()
+        && !edit.prior_existence_unknown
+}
+
+fn collapsed_edit_path(path: &str, budget: usize) -> String {
+    let mut cols = display_cols(path);
+    if cols <= budget {
+        return path.to_owned();
+    }
+    let mut tail = path;
+    while let Some((parent, rest)) = tail.split_once('/') {
+        cols = cols.saturating_sub(display_cols(parent) + 1);
+        tail = rest;
+        // With no parent left, show the basename without an orphaned ellipsis.
+        if cols + 2 <= budget && tail.contains('/') {
+            return format!("…/{tail}");
+        }
+    }
+    truncate_middle(tail, budget)
+}
+
 fn painted_edit_header(
     name: &str,
     edit: &EditDisplay,
@@ -1941,29 +2021,48 @@ fn painted_edit_header(
     width: usize,
     cwd: Option<&Path>,
 ) -> Vec<PaintedLine> {
-    let path = file_header_path(&edit.path, collapsed, cwd);
     let suffix = status_suffix_span(status);
-    // Diffstat belongs on the collapsed one-liner. An expanded diff already
-    // shows the change, and a create preview has no counts to report.
-    let counts = collapsed
-        && edit.kind == EditKind::Update
-        && edit.preview.is_none()
-        && status == ToolStatus::Ok;
+    let update = completed_update(name, edit, status);
+    let basename_only =
+        collapsed && (!update || (Path::new(&edit.path).is_absolute() && cwd.is_none()));
+    let path = file_header_path(&edit.path, basename_only, cwd);
+    let prefix_cols = display_cols(&format!("◆ {}  ", tool_label(name)));
+    let available = width
+        .saturating_sub(prefix_cols + suffix.as_ref().map_or(0, |span| display_cols(&span.text)));
     let added = format!("+{}", edit.additions);
     let deleted = format!("-{}", edit.deletions);
-    let prefix_cols = display_cols(&format!("◆ {}  ", tool_label(name)));
-    let reserved = prefix_cols
-        + suffix.as_ref().map_or(0, |span| display_cols(&span.text))
-        + if counts {
-            // Two spaces, the slash between +N and -M.
-            3 + added.len() + deleted.len()
+    let stat_cols = added.len() + 1 + deleted.len();
+    let counts = if update {
+        let required = if collapsed {
+            path.rsplit('/').next().unwrap_or(&path)
         } else {
-            0
+            &path
         };
-    let path = if collapsed {
-        truncate_middle(&path, width.saturating_sub(reserved))
+        display_cols(required) + 2 + stat_cols <= available
     } else {
+        // Older collapsed records keep their original inline counts.
+        collapsed
+            && edit.kind == EditKind::Update
+            && edit.preview.is_none()
+            && status == ToolStatus::Ok
+    };
+    let budget = if counts {
+        available.saturating_sub(2 + stat_cols)
+    } else {
+        available
+    };
+    let path = if !collapsed {
         path
+    } else if update {
+        collapsed_edit_path(&path, budget)
+    } else {
+        truncate_middle(&path, budget)
+    };
+    let aligned = update && counts;
+    let padding = if aligned {
+        budget.saturating_sub(display_cols(&path))
+    } else {
+        0
     };
     let leading = vec![
         indicator_span(),
@@ -1974,17 +2073,32 @@ fn painted_edit_header(
     ];
     let mut trailing = Vec::new();
     if counts {
-        trailing.push(md_plain("  "));
+        trailing.push(md_plain(" ".repeat(2 + padding)));
         trailing.push(md_role(added, SpanRole::ToolDiffInsert));
         trailing.push(md_plain("/"));
         trailing.push(md_role(deleted, SpanRole::ToolDiffDelete));
     }
     trailing.extend(suffix);
-    if !collapsed {
+    if !collapsed && !aligned {
         return wrap_header_keeping_trailing(leading, trailing, width, status);
     }
     let spans: Vec<MdSpan> = leading.into_iter().chain(trailing).collect();
-    painted_single_header(spans, status, width)
+    let mut rows = painted_single_header(spans, status, width);
+    if aligned {
+        // Count from the end: selectable text excludes the indicator and paths can be UTF-8.
+        let header = &mut rows[0];
+        if let Some(text) = &header.selectable {
+            let end = text.text.len();
+            if !collapsed {
+                header.copy_omit.push(end - stat_cols - padding - 2..end);
+            } else if padding > 0 {
+                header
+                    .copy_omit
+                    .push(end - stat_cols - padding..end - stat_cols);
+            }
+        }
+    }
+    rows
 }
 
 fn split_trailing_status(mut spans: Vec<MdSpan>) -> (Vec<MdSpan>, Vec<MdSpan>) {
@@ -2054,7 +2168,12 @@ fn painted_tool_status_header(
     } else {
         header.to_string()
     };
-    let mut leading = vec![indicator_span(), md_plain(" "), verb_span(name)];
+    let indicator = if name == "bash" && status == ToolStatus::Failed {
+        md_role("!", SpanRole::ToolIndicator)
+    } else {
+        indicator_span()
+    };
+    let mut leading = vec![indicator, md_plain(" "), verb_span(name)];
     if !body.is_empty() {
         leading.push(md_plain("  "));
         leading.push(md_plain(body));
@@ -2153,6 +2272,14 @@ fn logical_line_is_framed_blank(line: &ToolLogicalLine) -> bool {
 }
 
 pub(crate) fn wrap_logical_line(line: &ToolLogicalLine, width: usize) -> Vec<WrappedRow> {
+    wrap_logical_line_with_whitespace(line, width, false)
+}
+
+fn wrap_logical_line_with_whitespace(
+    line: &ToolLogicalLine,
+    width: usize,
+    preserve_whitespace: bool,
+) -> Vec<WrappedRow> {
     if line.spans.iter().all(|span| span.text.is_empty()) {
         return vec![WrappedRow {
             spans: line.spans.clone(),
@@ -2164,7 +2291,7 @@ pub(crate) fn wrap_logical_line(line: &ToolLogicalLine, width: usize) -> Vec<Wra
         WrapOptions {
             width,
             hanging_indent: line.hanging_indent,
-            preserve_whitespace: false,
+            preserve_whitespace,
         },
     );
     if wrapped.is_empty() {
@@ -2396,6 +2523,22 @@ fn painted_mcp_header(header: &str, status: ToolStatus, width: usize) -> Vec<Pai
     painted_single_header(spans, status, width)
 }
 
+fn bash_hidden_marker(hidden: usize, available: usize) -> Option<String> {
+    if available == 0 {
+        return None;
+    }
+    let unit = if hidden == 1 { "row" } else { "rows" };
+    let short = format!("… {hidden} {unit}");
+    let cols = display_cols(&short);
+    if cols + " hidden".len() <= available {
+        Some(format!("{short} hidden"))
+    } else if cols <= available {
+        Some(short)
+    } else {
+        Some("…".into())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_tool_output(
     name: &str,
@@ -2411,8 +2554,9 @@ fn paint_tool_output(
     let RenderContext { width, cwd } = context;
     let (_, command) = split_tool_header(name, summary, display);
     let body_frame = opts.frame;
-    let output_width = width.saturating_sub(body_frame.cols()).max(1);
-    let body = render_tool_body(RenderToolContext {
+    let available = width.saturating_sub(body_frame.cols());
+    let output_width = available.max(1);
+    let mut body = render_tool_body(RenderToolContext {
         name,
         display,
         output,
@@ -2420,6 +2564,13 @@ fn paint_tool_output(
         output_truncated,
         cwd,
     });
+    let update = match display {
+        Some(ToolDisplayData::Edit(edit)) if completed_update(name, edit, status) => Some(edit),
+        _ => None,
+    };
+    let mut omissions = update
+        .map(|edit| super::tool_renderers::layout_update(edit, &mut body.lines, width))
+        .unwrap_or_default();
     let logical = &body.lines;
     let owns_command = logical.iter().any(logical_line_has_command_prompt);
     let mut lines = Vec::new();
@@ -2435,7 +2586,12 @@ fn paint_tool_output(
     let mut prelude = Vec::new();
     let mut body_rows = Vec::new();
     let mut in_prelude = true;
-    for line in logical {
+    let mut decorated_rows = Vec::new();
+    for (index, line) in logical.iter().enumerate() {
+        if let Some(ranges) = omissions.get_mut(index).filter(|ranges| !ranges.is_empty()) {
+            // Only the first wrapped row carries the logical line's gutter.
+            decorated_rows.push((body_rows.len(), std::mem::take(ranges)));
+        }
         if line.auxiliary {
             body_rows.extend(
                 wrap_logical_line(line, output_width)
@@ -2448,8 +2604,11 @@ fn paint_tool_output(
             prelude.push(line);
         } else {
             in_prelude = false;
+            // Only source rows in a completed diff have a hanging gutter. Keep
+            // overflowing spaces selectable even when no further text follows.
+            let preserve_whitespace = update.is_some() && line.hanging_indent > 0;
             body_rows.extend(
-                wrap_logical_line(line, output_width)
+                wrap_logical_line_with_whitespace(line, output_width, preserve_whitespace)
                     .into_iter()
                     .map(|row| (row, false)),
             );
@@ -2511,23 +2670,44 @@ fn paint_tool_output(
         output_base_offset
     };
     let mut content_index = 0;
-    for (row, auxiliary) in body_rows {
+    let mut decorated_rows = decorated_rows.into_iter().peekable();
+    for (index, (row, auxiliary)) in body_rows.into_iter().enumerate() {
         if auxiliary {
             lines.push(framed_auxiliary_line(row.spans, status, body_frame));
             continue;
         }
         if hidden > 0 && content_index == head_count {
-            lines.push(framed_tool_marker(
-                format!("… +{hidden} lines"),
-                status,
-                Some(marker_offset..marker_offset),
-                body_frame,
-            ));
+            let marker = if name == "bash" {
+                bash_hidden_marker(hidden, available)
+            } else {
+                Some(format!("… +{hidden} lines"))
+            };
+            if let Some(marker) = marker {
+                lines.push(framed_tool_marker(
+                    marker,
+                    status,
+                    Some(marker_offset..marker_offset),
+                    body_frame,
+                ));
+            }
         }
         if hidden == 0 || content_index < head_count || content_index >= tail_start {
-            lines.push(framed_tool_body_line(
-                row.spans, row.joiner, status, true, body_frame,
-            ));
+            let mut painted =
+                framed_tool_body_line(row.spans, row.joiner, status, true, body_frame);
+            if let Some((_, ranges)) = decorated_rows.next_if(|(row, _)| *row == index) {
+                painted.copy_omit = ranges;
+                // An old-only Insert has no valid number in either column.
+                // Its ASCII fallback remains in selectable.text at the same cells.
+                if let Some(number) = painted
+                    .spans
+                    .get_mut(1)
+                    .filter(|span| span.style.role == SpanRole::ToolNumber)
+                {
+                    number.text = " ".repeat(number.text.len());
+                    number.style.role = SpanRole::ToolDiffInsert;
+                }
+            }
+            lines.push(painted);
         }
         content_index += 1;
     }
@@ -3137,6 +3317,45 @@ fn take_suffix_cols(s: &str, cols: usize) -> &str {
 }
 
 #[cfg(test)]
+pub(super) fn retry_edit_display() -> EditDisplay {
+    use tools::{DiffHunk, DiffLine, DiffLineKind::*};
+    let line = |old_line, new_line, kind, text: &str| DiffLine {
+        old_line,
+        new_line,
+        kind,
+        text: text.into(),
+    };
+    EditDisplay {
+        path: "src/http/retry.rs".into(),
+        kind: EditKind::Update,
+        prior_existence_unknown: false,
+        additions: 2,
+        deletions: 1,
+        preview: None,
+        line_count: None,
+        hunks: vec![
+            DiffHunk {
+                header: "@@ -18,3 +18,3 @@".into(),
+                lines: vec![
+                    line(Some(18), Some(18), Context, "fn retry(c: u16) -> bool {"),
+                    line(Some(19), None, Delete, "    c >= 400"),
+                    line(None, Some(19), Insert, "    c >= 500"),
+                    line(Some(20), Some(20), Context, "}"),
+                ],
+            },
+            DiffHunk {
+                header: "@@ -104,2 +104,3 @@".into(),
+                lines: vec![
+                    line(Some(104), Some(104), Context, "fn check_retry() {"),
+                    line(None, Some(105), Insert, "    assert!(!retry(404));"),
+                    line(Some(105), Some(106), Context, "}"),
+                ],
+            },
+        ],
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tui::text_selection::{selected_text, TextPoint, TextSelection};
@@ -3453,7 +3672,10 @@ mod tests {
         }
         let lines = render_entry_painted(&entry, 80);
         assert_eq!(lines.len(), 1);
-        assert_eq!(painted_text(&lines[0]), "◆ Edit  progress.md  +6/-1");
+        assert_eq!(
+            painted_text(&lines[0]),
+            format!("◆ Edit  progress.md{:56}+6/-1", "")
+        );
         for (text, role) in [
             ("+6", SpanRole::ToolDiffInsert),
             ("-1", SpanRole::ToolDiffDelete),
@@ -3487,11 +3709,348 @@ mod tests {
             .flat_map(|l| l.spans.iter().map(|s| s.text.as_str()))
             .collect::<String>();
         assert!(header.contains(path), "{header}");
+        assert!(!header.contains("+1/-0"));
         assert!(lines.iter().all(|l| display_cols(&l.visual_text()) <= 40));
     }
 
     #[test]
-    fn edit_path_is_workspace_relative_when_expanded_and_basename_when_collapsed() {
+    fn records_5a_paths() {
+        let header = |path: &str, width, cwd| {
+            let mut entry = edit_fixture(true, 2);
+            let TranscriptEntry::Tool {
+                display: Some(ToolDisplayData::Edit(data)),
+                ..
+            } = &mut entry
+            else {
+                unreachable!()
+            };
+            data.path = path.into();
+            data.deletions = 1;
+            let rows = render_entry_painted_with_cwd(&entry, width, cwd);
+            assert_eq!(rows.len(), 1);
+            painted_text(&rows[0])
+        };
+        let cwd = Some(Path::new("/workspace"));
+        let src = "/workspace/src/http/retry.rs";
+        assert_eq!(header(src, 36, cwd), "◆ Edit  src/http/retry.rs      +2/-1");
+        assert_eq!(
+            header("/workspace/tests/http/retry.rs", 36, cwd),
+            "◆ Edit  tests/http/retry.rs    +2/-1"
+        );
+        assert_eq!(header(src, 30, cwd), "◆ Edit  …/http/retry.rs  +2/-1");
+        assert_eq!(
+            header(src, 36, None),
+            "◆ Edit  retry.rs               +2/-1"
+        );
+        let special = "/workspace/目录/e\u{301}👩‍💻\t.rs";
+        let full = header(special, 80, cwd);
+        assert_eq!(
+            full,
+            format!("◆ Edit  目录/e\u{301}👩\\u{{200d}}💻\\t.rs{:44}+2/-1", "")
+        );
+        for width in 17..40 {
+            let line = header(special, width, cwd);
+            assert!(
+                display_cols(&line) <= width && !line.chars().any(char::is_control),
+                "{line:?}"
+            );
+        }
+        let failed = render_entry_painted_with_cwd(&cancelled_edit_fixture(true), 36, cwd);
+        assert_eq!(painted_text(&failed[0]), "◆ Edit  CHANGELOG.md failed");
+    }
+
+    fn retry_entry(edit: EditDisplay, collapsed: bool, status: ToolStatus) -> TranscriptEntry {
+        let mut entry = edit_fixture(false, 2);
+        let TranscriptEntry::Tool {
+            display,
+            status: state,
+            collapsed: folded,
+            ..
+        } = &mut entry
+        else {
+            unreachable!()
+        };
+        *display = Some(ToolDisplayData::Edit(edit));
+        *state = status;
+        *folded = collapsed;
+        entry
+    }
+
+    #[test]
+    fn records_5b_stats() {
+        let cwd = Some(Path::new("/workspace"));
+        let header = |path: &str, width, collapsed, additions| {
+            let mut edit = retry_edit_display();
+            edit.path = format!("/workspace/{path}");
+            edit.additions = additions;
+            let entry = retry_entry(edit, collapsed, ToolStatus::Ok);
+            let rows = render_entry_painted_with_cwd(&entry, width, cwd);
+            if collapsed {
+                assert_eq!(rows.len(), 1);
+            }
+            rows[0].visual_text()
+        };
+        let src = "src/http/retry.rs";
+        let src36 = header(src, 36, true, 2);
+        let tests36 = header("tests/http/retry.rs", 36, true, 2);
+        let expanded36 = header(src, 36, false, 2);
+        let collapsed23 = header(src, 23, true, 2);
+        let collapsed22 = header(src, 22, true, 2);
+        let expanded31 = header(src, 31, false, 2);
+        let expanded32 = header(src, 32, false, 2);
+        let zero_update = render_entry(&edit_fixture(false, 0), 80)[0].clone();
+        let mut new_file = retry_edit_display();
+        new_file.kind = EditKind::Create;
+        new_file.hunks.clear();
+        new_file.preview = Some("created".into());
+        new_file.additions = 0;
+        new_file.deletions = 0;
+        let create = render_entry(&retry_entry(new_file, true, ToolStatus::Ok), 80)[0].clone();
+        assert_eq!(src36, "◆ Edit  src/http/retry.rs      +2/-1");
+        assert_eq!(tests36, "◆ Edit  tests/http/retry.rs    +2/-1");
+        assert_eq!(expanded36, src36);
+        assert_eq!(collapsed23, "◆ Edit  retry.rs  +2/-1");
+        assert_eq!(collapsed22, "◆ Edit  retry.rs");
+        assert!(!expanded31.contains("+2/-1"));
+        assert_eq!(expanded32, "◆ Edit  src/http/retry.rs  +2/-1");
+        assert!(zero_update.ends_with("+0/-0"));
+        assert!(!create.contains("+0/-0"));
+        assert_eq!(header(src, 25, true, 123), "◆ Edit  retry.rs  +123/-1");
+        assert_eq!(header(src, 24, true, 123), "◆ Edit  …/http/retry.rs");
+
+        let mut legacy = retry_edit_display();
+        legacy.hunks.clear();
+        let old = retry_entry(legacy, false, ToolStatus::Ok);
+        assert_eq!(render_entry(&old, 80)[0], "◆ Edit  src/http/retry.rs");
+    }
+
+    fn retry_rows(edit: &EditDisplay, width: usize, status: ToolStatus) -> Vec<String> {
+        render_entry_painted(&retry_entry(edit.clone(), false, status), width)
+            .iter()
+            .map(PaintedLine::visual_text)
+            .collect()
+    }
+
+    #[test]
+    fn records_5b_gutters() {
+        let mut edit = retry_edit_display();
+        let rows = |width| retry_rows(&edit, width, ToolStatus::Ok);
+        let wide = rows(76);
+        let narrow = rows(36);
+        let (wide_delete, wide_insert, wide_last) = (&wide[3], &wide[4], &wide[9]);
+        let (narrow_delete, narrow_last, gap) = (&narrow[3], &narrow[9], &wide[6]);
+        assert_eq!(wide_delete, "│  19     -     c >= 400");
+        assert_eq!(wide_insert, "│      19 +     c >= 500");
+        assert_eq!(wide_last, "│ 105 106   }");
+        assert_eq!(narrow_delete, "│  19 -     c >= 400");
+        assert_eq!(narrow_last, "│ 106   }");
+        assert_eq!(gap, "│ … 83 unchanged lines");
+        assert_eq!(wide[2], "│  18  18   fn retry(c: u16) -> bool {");
+        assert_eq!(wide[8], "│     105 +     assert!(!retry(404));");
+        assert!(rows(19).iter().any(|s| s.starts_with("│ 19 - ")));
+        assert!(rows(20).iter().any(|s| s.starts_with("│  19 - ")));
+        let dual_at_63_64_65 = [63, 64, 65].map(|w| rows(w)[2].starts_with("│  18  18   "));
+        assert_eq!(dual_at_63_64_65, [false, true, true]);
+
+        edit.hunks[1].lines[2].new_line = Some(100000);
+        let dual_at_65_66_67 = [65, 66, 67]
+            .map(|w| retry_rows(&edit, w, ToolStatus::Ok)[2].starts_with("│     18     18   "));
+        assert_eq!(dual_at_65_66_67, [false, true, true]);
+    }
+
+    #[test]
+    fn records_5b_missing_numbers_markers_and_continuations() {
+        use tools::DiffLineKind::*;
+        let mut edit = retry_edit_display();
+        edit.hunks[0].lines = vec![
+            tools::DiffLine {
+                old_line: Some(99),
+                new_line: Some(100),
+                kind: Context,
+                text: "first".into(),
+            },
+            tools::DiffLine {
+                old_line: None,
+                new_line: None,
+                kind: Hunk,
+                text: "… truncated".into(),
+            },
+            tools::DiffLine {
+                old_line: None,
+                new_line: None,
+                kind: Insert,
+                text: String::new(),
+            },
+            tools::DiffLine {
+                old_line: Some(999),
+                new_line: Some(1000),
+                kind: Context,
+                text: "last".into(),
+            },
+        ];
+        edit.hunks[1].lines[1].text = "中文".repeat(40);
+        let mut entry = retry_entry(edit, false, ToolStatus::Ok);
+        if let TranscriptEntry::Tool { output, .. } = &mut entry {
+            *output = "reason".into();
+        }
+        let rows = render_entry_painted(&entry, 64);
+        assert_eq!(rows[2].visual_text(), "│ reason");
+        assert_eq!(rows[3].visual_text(), "│   99  100   first");
+        assert_eq!(rows[4].visual_text(), "│ … truncated");
+        assert_eq!(rows[5].visual_text(), "│           +  ");
+        assert_eq!(rows[6].visual_text(), "│  999 1000   last");
+        let mut wrapped = rows.iter().filter(|line| line.visual_text().contains('中'));
+        assert!(wrapped
+            .next()
+            .unwrap()
+            .visual_text()
+            .starts_with("│       105 + 中文"));
+        let rest: Vec<_> = wrapped.collect();
+        assert!(!rest.is_empty());
+        for line in rest {
+            assert!(line.copy_omit.is_empty());
+            let row = line.visual_text();
+            assert!(
+                row.strip_prefix("│             ")
+                    .unwrap()
+                    .chars()
+                    .all(|c| matches!(c, '中' | '文')),
+                "{row}"
+            );
+            assert!(display_cols(&row) <= 64);
+        }
+    }
+
+    #[test]
+    fn records_5b_insert_without_new_number_keeps_fallback_only_for_copy_and_single_column() {
+        let mut edit = retry_edit_display();
+        let inserted = &mut edit.hunks[0].lines[2];
+        inserted.old_line = Some(19);
+        inserted.new_line = None;
+        let entry = retry_entry(edit, false, ToolStatus::Ok);
+        for (width, expected) in [
+            (36, "│  19 +     c >= 500"),
+            (64, "│         +     c >= 500"),
+        ] {
+            let rows = render_entry_painted(&entry, width);
+            let row = &rows[4];
+            let copied = crate::tui::text_selection::selected_text_with_omissions(
+                TextSelection {
+                    anchor: TextPoint { line: 0, column: 2 },
+                    head: TextPoint {
+                        line: 0,
+                        column: usize::MAX,
+                    },
+                },
+                |_| row.selectable.clone(),
+                |_| row.copy_omit.clone(),
+            );
+            assert_eq!(copied.as_deref(), Some("19 +     c >= 500"));
+            assert_eq!(row.visual_text(), expected);
+        }
+    }
+
+    #[test]
+    fn records_5b_preserves_preview_and_failure_layout() {
+        let edit = retry_edit_display();
+        for status in [
+            ToolStatus::AwaitingApproval,
+            ToolStatus::Denied,
+            ToolStatus::Failed,
+            ToolStatus::Running,
+        ] {
+            let rows = retry_rows(&edit, 76, status);
+            assert!(!rows[0].contains("+2/-1"));
+            assert_eq!(rows[3], "│ 19 -     c >= 400");
+            assert_eq!(rows[9], "│ 106   }");
+            assert!(
+                !render_entry(&retry_entry(edit.clone(), true, status), 76)[0].contains("+2/-1")
+            );
+        }
+        let preview = crate::tui::tool_renderers::edit_lines(&edit);
+        let text = |line: &ToolLogicalLine| {
+            line.spans
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(text(&preview[1]), "19 -     c >= 400");
+        assert_eq!(text(&preview[7]), "106   }");
+    }
+
+    #[test]
+    fn records_5a_bash_status() {
+        let model = bash_entry("Check retry policy\n$ cargo test retry", "exit: 101", false);
+        let mut entry = model.entries()[0].clone();
+        for collapsed in [false, true] {
+            for (status, expected) in [
+                (ToolStatus::Failed, "! Run  Check retry policy"),
+                (
+                    ToolStatus::AwaitingApproval,
+                    "◆ Run  Check retry policy awaiting approval",
+                ),
+                (ToolStatus::Denied, "◆ Run  Check retry policy denied"),
+            ] {
+                let TranscriptEntry::Tool {
+                    status: state,
+                    collapsed: fold,
+                    ..
+                } = &mut entry
+                else {
+                    unreachable!()
+                };
+                *state = status;
+                *fold = collapsed;
+                let rows = render_entry_painted(&entry, 80);
+                assert_eq!(painted_text(&rows[0]), expected);
+                assert!(!rows[0].selectable.as_ref().unwrap().text.contains('!'));
+                if !collapsed && status == ToolStatus::Failed {
+                    assert!(rows
+                        .iter()
+                        .any(|line| painted_text(line).contains("exit: 101")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn records_5a_marker_width() {
+        for (hidden, available, expected) in [
+            (12, 16, Some("… 12 rows hidden")),
+            (12, 15, Some("… 12 rows")),
+            (1, 7, Some("… 1 row")),
+            (12, 8, Some("…")),
+            (12, 0, None),
+        ] {
+            let output = vec!["x"; 8 + hidden].join("\n");
+            let model = bash_entry("w", &output, false);
+            let rows = render_entry_painted(&model.entries()[0], available + 2);
+            let marker = rows
+                .iter()
+                .map(painted_text)
+                .find(|row| row.starts_with('…'));
+            assert_eq!(marker.as_deref(), expected, "{available} cells");
+        }
+    }
+
+    #[test]
+    fn records_5a_wrapped_hidden_rows() {
+        // Two rail cells leave 18 content cells per row.
+        for (count, marker) in [(8, None), (9, Some("… 1 row hidden"))] {
+            let model = bash_entry("wrap", &"x".repeat(count * 18), false);
+            let rows = render_entry(&model.entries()[0], 20);
+            assert_eq!(rows.iter().filter(|line| line.contains("xxxxx")).count(), 8);
+            assert_eq!(
+                rows.iter()
+                    .find(|line| line.contains('…'))
+                    .map(|s| s.trim_start_matches('│').trim()),
+                marker
+            );
+        }
+    }
+
+    #[test]
+    fn edit_path_is_workspace_relative_when_expanded_and_collapsed() {
         let mut entry = edit_fixture(false, 6);
         if let TranscriptEntry::Tool {
             display: Some(ToolDisplayData::Edit(data)),
@@ -3502,13 +4061,16 @@ mod tests {
         }
 
         let expanded = render_entry_painted_with_cwd(&entry, 100, Some(Path::new("/workspace")));
-        assert_eq!(painted_text(&expanded[0]), "◆ Edit  docs/guide/progress.md");
+        assert_eq!(
+            painted_text(&expanded[0]),
+            format!("◆ Edit  docs/guide/progress.md{:65}+6/-0", "")
+        );
 
         if let TranscriptEntry::Tool { collapsed, .. } = &mut entry {
             *collapsed = true;
         }
         let collapsed = render_entry_painted_with_cwd(&entry, 100, Some(Path::new("/workspace")));
-        assert_eq!(painted_text(&collapsed[0]), "◆ Edit  progress.md  +6/-0");
+        assert_eq!(painted_text(&collapsed[0]), painted_text(&expanded[0]));
     }
 
     #[test]
@@ -3559,7 +4121,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_collapsed_long_filename_stays_one_line_with_counts() {
+    fn edit_collapsed_long_filename_drops_counts_before_truncation() {
         let mut entry = edit_fixture(true, 6);
         if let TranscriptEntry::Tool {
             display: Some(ToolDisplayData::Edit(data)),
@@ -3570,7 +4132,7 @@ mod tests {
         }
         let lines = render_entry(&entry, 26);
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].ends_with(" +6/-0"), "{lines:?}");
+        assert_eq!(lines[0], "◆ Edit  很长的进…ogress.md");
         assert!(display_cols(&lines[0]) <= 26);
     }
 
@@ -3673,7 +4235,7 @@ mod tests {
         );
         let text = status_text(&line);
         assert!(text.contains("12K / 256K"), "context disappeared: {text:?}");
-        assert!(text.contains('…'), "cwd should be truncated: {text:?}");
+        assert_eq!(text, "12K / 256K · tui");
         assert!(!text.contains(cwd), "{text:?}");
         assert!(line.width() <= 32, "{line:?}");
     }
@@ -3883,6 +4445,231 @@ mod tests {
         assert!(line.width() <= 80, "{line:?}");
     }
 
+    fn project_status_input() -> StatusLineInput<'static> {
+        StatusLineInput {
+            model_id: "Qwen3-Coder-30B-A3B-Instruct",
+            provider: "",
+            provider_count: 1,
+            effort: None,
+            used: Some(7_000),
+            window: Some(131_072),
+            threshold: 85,
+            cwd: "/work/projects/tandrio",
+            branch: None,
+        }
+    }
+
+    #[test]
+    fn project_status_width_boundaries() {
+        let input = project_status_input();
+        for (w, expected) in [
+            (0, ""),
+            (28, "Qwen3-Coder-30B… · 7K / 131K"),
+            (29, "Qwen3-Coder… · 7K/131K · t…io"),
+            (35, "Qwen3-Coder-30… · 7K/131K · tandrio"),
+            (36, "Qwen3-Coder-30B… · 7K/131K · tandrio"),
+            (37, "Qwen3-Coder-30B-… · 7K/131K · tandrio"),
+            (47, "Qwen3-Coder-30B-A3B-Instru… · 7K/131K · tandrio"),
+            (48, "Qwen3-Coder-30B-A3B-Instruct · 7K/131K · tandrio"),
+            (49, "Qwen3-Coder-30B-A3B-Instruct · 7K/131K · tandrio"),
+            (50, "Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · tandrio"),
+            (51, "Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · tandrio"),
+            (64, "Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · tandrio"),
+            (
+                65,
+                "Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · /work/projects/tandrio",
+            ),
+        ] {
+            let line = compose_status_line(ThemePreference::Oscura, &input, w);
+            assert_eq!(status_text(&line), expected, "W={w}");
+            assert!(line.width() <= w);
+        }
+    }
+
+    #[test]
+    fn project_status_path_components() {
+        assert_eq!(footer_project_name(""), None);
+        assert_eq!(footer_project_name("a/.."), None);
+        assert_eq!(footer_project_name("~"), Some("~"));
+        assert_eq!(footer_project_name("/"), Some("/"));
+        #[cfg(windows)]
+        {
+            assert_eq!(footer_project_name(r"C:\"), Some(r"C:\"));
+            assert_eq!(footer_project_name(r"C:\work\tandrio\"), Some("tandrio"));
+        }
+        #[cfg(unix)]
+        assert_eq!(footer_project_name(r"/work/a\b"), Some(r"a\b"));
+
+        for cwd in ["", "/work/a/.."] {
+            let input = StatusLineInput {
+                cwd,
+                ..project_status_input()
+            };
+            let line = compose_status_line(ThemePreference::Oscura, &input, 36);
+            assert_eq!(status_text(&line), "Qwen3-Coder-30B-A3B-Ins… · 7K / 131K");
+        }
+    }
+
+    #[test]
+    fn project_status_preserves_padding_only_for_visible_names() {
+        for (cwd, w, expected) in [
+            (
+                "/work/ project  ",
+                35,
+                "Qwen3-Coder… · 7K/131K ·  project  ",
+            ),
+            ("/work/ project  ", 29, "Qwen3-Coder-30B-… · 7K / 131K"),
+            ("/work/   ", 29, "Qwen3-Coder-30B-… · 7K / 131K"),
+        ] {
+            let input = StatusLineInput {
+                cwd,
+                ..project_status_input()
+            };
+            let line = compose_status_line(ThemePreference::Oscura, &input, w);
+            assert_eq!(status_text(&line), expected, "{cwd:?} at W={w}");
+        }
+    }
+
+    #[test]
+    fn project_status_rejects_invisible_names_and_abbreviations() {
+        for cwd in [
+            "/work/\u{200b}项目甲  ",
+            "/work/ 项目甲  \u{200b}",
+            "/work/ \u{200b} ",
+            "/work/\u{301}项目甲  ",
+        ] {
+            let input = StatusLineInput {
+                cwd,
+                ..project_status_input()
+            };
+            let line = compose_status_line(ThemePreference::Oscura, &input, 29);
+            assert_eq!(
+                status_text(&line),
+                "Qwen3-Coder-30B-… · 7K / 131K",
+                "{cwd:?}"
+            );
+        }
+        // A literal ellipsis is a filename, not a marker inserted by truncation.
+        for cwd in ["/work/…", "/work/\u{200b}甲", "/work/👩‍💻"] {
+            let input = StatusLineInput {
+                cwd,
+                ..project_status_input()
+            };
+            let line = compose_status_line(ThemePreference::Oscura, &input, 29);
+            assert_eq!(piece_texts(&line)[2], cwd.strip_prefix("/work/").unwrap());
+        }
+    }
+
+    #[test]
+    fn project_status_paths_and_graphemes() {
+        for (cwd, w, expected) in [
+            ("~/work/tandrio/", 51, "tandrio"),
+            ("/tmp/tandrio", 51, "tandrio"),
+            ("~/工作/项目甲", 36, "项目甲"),
+            ("~/工作/项目甲", 30, "项…甲"),
+            ("/work/e\u{301} long name 👩‍💻", 29, "e\u{301}…👩‍💻"),
+            ("/work/projects/tandrio/crates", 51, "crates"),
+            (
+                "/work/projects/tandrio/crates",
+                120,
+                "/work/projects/tandrio/crates",
+            ),
+            ("~/work/tandrio/", 120, "~/work/tandrio/"),
+        ] {
+            let input = StatusLineInput {
+                cwd,
+                ..project_status_input()
+            };
+            let line = compose_status_line(ThemePreference::Oscura, &input, w);
+            assert_eq!(piece_texts(&line)[2], expected, "{cwd} at W={w}");
+            assert!(line.width() <= w);
+        }
+
+        let long_model = "模型👩‍💻-e\u{301}-".repeat(16);
+        let long_path = format!("/work/{}甲", "long 项目👩‍💻 ".repeat(12));
+        for cwd in [
+            "~/work/tandrio/",
+            "/tmp/tandrio",
+            "~/工作/项目甲",
+            "/work/e\u{301} long name 👩‍💻",
+            "/work/projects/tandrio/crates",
+            &long_path,
+        ] {
+            for model_id in [project_status_input().model_id, &long_model] {
+                let input = StatusLineInput {
+                    model_id,
+                    cwd,
+                    ..project_status_input()
+                };
+                for w in 0..=120 {
+                    let line = compose_status_line(ThemePreference::Oscura, &input, w);
+                    assert!(line.width() <= w, "{cwd} at W={w}: {line:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn project_status_optional_segments() {
+        let render = |input, w| compose_status_line(ThemePreference::Oscura, &input, w);
+        let input = StatusLineInput {
+            model_id: "m",
+            ..project_status_input()
+        };
+        let line = render(input, 24);
+        assert_eq!(status_text(&line), "m · 7K / 131K · tandrio");
+
+        let input = StatusLineInput {
+            model_id: "",
+            ..project_status_input()
+        };
+        let line = render(input, 20);
+        assert_eq!(status_text(&line), "7K / 131K · tandrio");
+
+        let input = StatusLineInput {
+            used: Some(0),
+            ..project_status_input()
+        };
+        let line = render(input, 36);
+        assert_eq!(piece_texts(&line)[1], "0/131K");
+
+        let input = StatusLineInput {
+            window: None,
+            ..project_status_input()
+        };
+        let line = render(input, 36);
+        assert_eq!(piece_texts(&line)[1], "7K");
+
+        let input = StatusLineInput {
+            used: None,
+            ..project_status_input()
+        };
+        let line = render(input, 36);
+        assert_eq!(piece_texts(&line).len(), 2);
+        assert_eq!(piece_texts(&line)[1], "tandrio");
+        assert!(!status_text(&line).contains('/'));
+        assert_eq!(status_text(&line), piece_texts(&line).join(" · "));
+    }
+
+    #[test]
+    fn project_status_colors() {
+        let render = |used| {
+            let input = StatusLineInput {
+                used: Some(used),
+                window: Some(100),
+                ..project_status_input()
+            };
+            compose_status_line(ThemePreference::Oscura, &input, 36)
+        };
+        let warm = render(85);
+        let hot = render(95);
+        assert_eq!(span_fg(&warm, "85/100"), rgb(WRITING));
+        assert_eq!(span_fg(&hot, "95/100"), rgb(ACCENT_ERROR));
+        assert_eq!(span_fg(&hot, "tandrio"), rgb(TOOL_PATH));
+        assert_eq!(span_fg(&hot, " · "), rgb(DIM));
+        assert_eq!(hot.spans[0].style.fg, Some(rgb(ACCENT_PRIMARY)));
+    }
+
     #[test]
     fn status_line_drops_in_spec_order() {
         let full = sample(120);
@@ -3934,16 +4721,10 @@ mod tests {
         let cwd_parts = piece_texts(&cwd_line);
         assert_eq!(cwd_parts[0], "instruct_model");
         assert_eq!(cwd_parts[1], "12K / 256K");
-        assert!(cwd_parts[2].contains('…'), "{cwd_parts:?}");
-        assert_ne!(cwd_parts[2], "~/work/ossp/tandrio");
+        assert_eq!(cwd_parts[2], "tandrio");
         assert!(!status_text(&cwd_line).contains("high"));
         assert!(!status_text(&cwd_line).contains("xisoft"));
         assert!(!status_text(&cwd_line).contains('⎇'));
-        let cwd_budget = cwd_width - display_cols("instruct_model · 12K / 256K · ");
-        assert_eq!(
-            cwd_parts[2],
-            truncate_middle("~/work/ossp/tandrio", cwd_budget)
-        );
 
         let bare_tokens_cols = display_cols("instruct_model · 12K / 256K");
         let model_width = bare_tokens_cols - 1;
@@ -4320,7 +5101,7 @@ mod tests {
         assert!(lines[0].contains("Run") && !lines[0].contains("running"));
         assert!(lines
             .iter()
-            .any(|line| line.trim_start_matches('│').trim() == "… +4 lines"));
+            .any(|line| line.trim_start_matches('│').trim() == "… 4 rows hidden"));
         assert!(lines.iter().any(|line| line.contains("line-0")));
         assert!(lines.iter().any(|line| line.contains("line-3")));
         assert!(!lines.iter().any(|line| line.contains("line-4")));
@@ -6121,7 +6902,7 @@ diff --git a/script.sql b/script.sql
     }
 
     #[test]
-    fn expanded_run_keeps_task_id_and_truncation_notice_after_output() {
+    fn records_5a_hidden_rows() {
         let mut entry = task_entry(
             "bash",
             ToolDisplayData::Execute(tools::ExecuteDisplay {
@@ -6156,14 +6937,23 @@ diff --git a/script.sql b/script.sql
                 .join("\n");
         }
         let clipped = render_entry(&entry, 80);
+        let visible_indices: Vec<usize> = clipped
+            .iter()
+            .filter_map(|row| row.split_once("stdout-")?.1.trim().parse().ok())
+            .collect();
+        assert_eq!(visible_indices, [0, 1, 2, 3, 16, 17, 18, 19]);
+        assert!(
+            clipped.iter().any(|row| row.contains("… 12 rows hidden")),
+            "{clipped:?}"
+        );
         let row = |needle: &str| {
             clipped
                 .iter()
                 .position(|line| line.contains(needle))
                 .unwrap()
         };
-        assert!(row("stdout-0") < row("… +12 lines"), "{clipped:?}");
-        assert!(row("… +12 lines") < row("stdout-19"), "{clipped:?}");
+        assert!(row("stdout-0") < row("… 12 rows hidden"), "{clipped:?}");
+        assert!(row("… 12 rows hidden") < row("stdout-19"), "{clipped:?}");
         assert!(row("stdout-19") < row("b-123"), "{clipped:?}");
         assert!(row("b-123") < row("… output truncated"), "{clipped:?}");
     }

@@ -592,7 +592,7 @@ fn model_and_effort_cards_keep_visible_selection_and_mouse_hits_after_resize() {
                     .collect(),
             },
             11,
-            "/model model-11",
+            InputEvent::PickModel("default/model-11".into()),
         ),
         (
             OverlayKind::Effort,
@@ -603,7 +603,7 @@ fn model_and_effort_cards_keep_visible_selection_and_mouse_hits_after_resize() {
                     .to_vec(),
             },
             3,
-            "/effort auto",
+            InputEvent::Line("/effort auto".into()),
         ),
     ] {
         let mut v = TuiView::headless_for_test(118, 34);
@@ -653,8 +653,8 @@ fn model_and_effort_cards_keep_visible_selection_and_mouse_hits_after_resize() {
             assert!(v.handle_crossterm(mouse_down(hit.x + 1, hit.y)).is_none());
             assert!(v.handle_crossterm(mouse_up(hit.x + 1, hit.y)).is_none());
             assert_eq!(
-                v.handle_crossterm(key_enter()),
-                Some(InputEvent::Line(command.into())),
+                v.handle_crossterm(key_enter()).as_ref(),
+                Some(&command),
                 "{kind:?} mouse hit must follow the visible row at {width}x{height}"
             );
         }

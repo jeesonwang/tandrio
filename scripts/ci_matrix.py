@@ -203,7 +203,7 @@ def select_shards(paths, metadata, base, head, is_pr):
     locked = set()
     sources = []
     for path in paths:
-        if path.startswith("docs/") or path in ("README.md", "README.zh-CN.md"):
+        if path.startswith("docs/") or path in ("README.md", "README.zh-CN.md", "AGENTS.md"):
             continue
         if path == "Cargo.lock":
             locked, external = lock_changes(read_toml(base, path), read_toml(head, path), packages)

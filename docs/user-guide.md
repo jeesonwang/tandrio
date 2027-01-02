@@ -193,6 +193,28 @@ apply once the card has focus. With an empty composer, the card takes focus
 immediately. The available choices depend on the requested action and
 workspace policy.
 
+You can answer the active request from any conversation. The tool line identifies
+the requester. A subagent's session grant applies only to that subagent.
+`N more pending` counts other requests still waiting, excluding the current one.
+On narrow screens the count shortens to `N more` or `+N`.
+
+Press `F6` or click its label to go to the conversation that requested
+approval. `F6 View agent` opens the requesting subagent. `F6 View root`
+takes you to root only when root made the request. Once there, the label
+disappears and pressing `F6` again has no effect. After the pending requests
+are resolved, use the sidebar or `/subagents` to navigate elsewhere.
+
+On narrow screens the labels shorten to `F6 Agent` and `F6 Root`. When
+neither the header nor the footer has room for the label, you can still
+press `F6` to reach the requester, including from a historical conversation.
+Only visible labels are clickable.
+
+Switching conversations keeps the request open and preserves your place
+in the card as far as the new layout allows. Keystrokes and clicks from
+the previous view are ignored. If a shortcut was held during the switch,
+release it, wait one second and try again. A fresh `Ctrl+C` can still
+interrupt the current conversation while the new view is waiting to draw.
+
 | Key | Action |
 | --- | --- |
 | `↑` or `↓` | Select a choice. While reviewing an edit preview, scroll the transcript instead |
@@ -210,12 +232,20 @@ workspace policy.
 | `Esc` | Deny the request, or leave the guidance editor |
 | `Ctrl+C` | Cancel the request |
 
-Allow, session-allow, guidance, numbered, and `Enter` submissions only take
-effect once the card has been drawn with the choice fully visible; if the
-footer asks you to resize or page, review the request first. Deny (`n` or
-`Esc`) always works. While editing guidance, a basic set of text editing keys
-applies (typing, `Backspace`, `Delete`, `←`, `→`, `Home`, `End`). Press
-`Enter` to submit non-empty guidance and `Esc` to leave the guidance editor.
+You can allow a command or edit from the first page. On a small screen,
+the first page may show only a warning or explanation. Use `PageUp` and
+`PageDown` to inspect the full command or edit.
+Paging and switching conversations do not change the available choices.
+Keyboard shortcuts work even when a choice is outside the visible area.
+
+If the card says `Resize`, enlarge the terminal to show the request.
+`Incomplete arguments` means the MCP request lacks displayable argument
+values. You can still deny either request with `n` or `Esc`, but you
+cannot allow it while that warning is shown.
+
+While editing guidance, use `Backspace`, `Delete`, `←`, `→`, `Home` and
+`End` to edit the text. Press `Enter` to submit non-empty guidance and
+`Esc` to leave the guidance editor.
 
 For how Tandrio remembers trusted and restricted directories, see
 [Workspace trust](configuration.md#workspace-trust).
@@ -342,6 +372,16 @@ Headless `-p` runs one turn. If the prompt is rejected before sampling starts, T
 The TUI and ACP display the host’s task report separately from the agent’s reply. Check the owner and task ID before following up. If Tandrio cannot verify the origin of a restored task, it warns you and excludes that task from verification. Inspect it in `/tasks` before relying on its results.
 
 ## Subagent transcript view
+
+The sidebar counts subagents that have not been closed. Use `See all` to
+include historical rows marked `○ closed`. A red `! failed` indicates an
+error, and a gray `■ interrupted` indicates an interrupted turn.
+
+In the sidebar, `N waiting` counts subagents waiting for approval. On the
+approval card, `+N` counts requests after the current one. For example, if
+two subagents have four pending requests between them, the sidebar shows
+`2 waiting` and the card shows `+3`. When nobody is waiting, the heading
+shows how many subagents are running or, if none are running, starting.
 
 Open `/subagents` and select a child to follow its work. In a headless `-p` run, unfinished subagent work detected just before session cleanup produces a warning on stderr and exit code 1. The parent answer may already be on stdout. See [collecting results](subagents.md#send-follow-ups-and-collect-results).
 

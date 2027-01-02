@@ -85,11 +85,17 @@ pub trait SessionView: Send {
             None => self.set_permission_ask(None),
         }
     }
+    /// Remaining live requests after the currently displayed prompt.
+    fn set_pending_approval_count(&mut self, _prompt_id: uuid::Uuid, _count: usize) {}
     fn set_permission_guidance(&mut self, _prompt_id: uuid::Uuid, _active: bool) {}
     fn set_question_card(&mut self, _card: Option<&QuestionCardSnapshot>) {}
     /// Text hosts present synchronously. The terminal waits for a committed frame.
     fn permission_presented(&self) -> bool {
         true
+    }
+    /// Did this continuous key press start in a previous view of the same approval?
+    fn stale_permission_hold(&self, _pressed_at: Instant) -> bool {
+        false
     }
     fn permission_resolved(&mut self, allowed: bool);
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool);

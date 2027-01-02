@@ -79,6 +79,10 @@ pub enum InputEvent {
     /// An ordinary input line. To capture a permission answer, use
     /// [`crate::InteractivePermission::capture_line`] at the input producer.
     Line(String),
+    /// Fully qualified picker identities bypass the textual slash command grammar.
+    PickModel(String),
+    /// None explicitly clears the role. A model named "none" is a valid selection.
+    PickSmallModel(Option<String>),
     /// A line captured for a particular presented permission prompt.
     PermissionLine {
         prompt_id: uuid::Uuid,

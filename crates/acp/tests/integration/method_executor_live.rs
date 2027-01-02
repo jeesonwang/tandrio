@@ -103,6 +103,71 @@ async fn peer_wait_id_observes_queued_incomplete_eof_without_collecting() {
     assert!(!peer.trace().closed, "the queued close was not consumed");
 }
 
+#[tokio::test(start_paused = true)]
+async fn event_wait_dispatches_batches_without_waiting_for_silence() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::{timeout, Duration, Instant};
+
+    let (client, mut agent) = tokio::io::duplex(1024);
+    let (read, write) = tokio::io::split(client);
+    let mut peer = common::peer::Peer::spawn(read, write);
+    peer.capture_sent_frames();
+    peer.begin_call_id("1", "probe", serde_json::json!({}))
+        .await;
+    let frame = serde_json::json!([
+        {"jsonrpc":"2.0","id":1,"result":"numeric"},
+        {"jsonrpc":"2.0","id":"1","result":"string"}
+    ]);
+    let notice = serde_json::json!({"jsonrpc":"2.0","method":"notice"});
+    agent
+        .write_all(format!("{frame}\n{notice}\n").as_bytes())
+        .await
+        .unwrap();
+    let start = Instant::now();
+    assert!(timeout(Duration::from_millis(50), peer.receive_batch())
+        .await
+        .unwrap());
+    assert!(Instant::now() - start < Duration::from_millis(50));
+    assert_eq!(peer.trace().frames, [frame, notice]);
+    assert!(peer.complete_frame_received(0).is_some());
+    assert!(peer.complete_frame_received(1).is_some());
+    assert_eq!(peer.take_id("1").unwrap()["result"], "string");
+    assert!(peer.take_id("1").is_none());
+
+    // A cancelled wait must leave the next message and EOF observable.
+    assert!(timeout(Duration::from_millis(50), peer.receive_batch())
+        .await
+        .is_err());
+    agent.write_all(b"{\"method\":\"late\"}\n").await.unwrap();
+    assert!(peer.receive_batch().await);
+    assert_eq!(peer.trace().frames[2]["method"], "late");
+    peer.try_shutdown().await.unwrap();
+    agent.shutdown().await.unwrap();
+    assert!(!peer.receive_batch().await);
+    assert!(!peer.receive_batch().await);
+    assert!(peer.observed_clean_eof());
+    assert_eq!(peer.sealed_dispatch_counts(), Some(&[1, 1, 1][..]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_collection_still_observes_late_frames_and_restarts_the_idle_window() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::{sleep, Duration, Instant};
+
+    let (client, mut agent) = tokio::io::duplex(1024);
+    let (read, write) = tokio::io::split(client);
+    let mut peer = common::peer::Peer::spawn(read, write);
+    agent.write_all(b"{\"id\":\"first\"}\n").await.unwrap();
+    let start = Instant::now();
+    let (frames, ()) = tokio::join!(peer.collect(), async {
+        sleep(Duration::from_millis(150)).await;
+        agent.write_all(b"{\"id\":\"late\"}\n").await.unwrap();
+    });
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[1]["id"], "late");
+    assert!(start.elapsed() >= Duration::from_millis(350));
+}
+
 #[tokio::test]
 async fn peer_distinguishes_clean_eof_from_a_read_error() {
     use tokio::io::AsyncWriteExt;

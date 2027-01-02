@@ -121,7 +121,13 @@ pub fn cue_palette(theme: ThemePreference) -> CuePalette {
 
 /// Checklist colors for the active theme.
 pub fn todo_palette(theme: ThemePreference) -> TodoPalette {
-    palette(theme).todo()
+    let mut todo = palette(theme).todo();
+    todo.in_progress_bg = match theme {
+        ThemePreference::Oscura | ThemePreference::Terminal => (0x25, 0x21, 0x34),
+        ThemePreference::Paper => (0xE8, 0xE5, 0xF3),
+        ThemePreference::NeonPink | ThemePreference::KittyPink => todo.in_progress_bg,
+    };
+    todo
 }
 
 /// Queue-card colors for the active theme.

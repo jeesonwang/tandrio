@@ -3,7 +3,7 @@
 use crate::common;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use acp::ProtocolFlavor;
 use common::runtime::AcpTestRig;
@@ -13,6 +13,7 @@ use sampler::{
 };
 use serde_json::{json, Value};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 const SENTINEL_USER: &str = "SENTINEL_USER_PROMPT";
 const SENTINEL_AGENTS: &str = "SENTINEL_AGENTS_MD";
@@ -57,19 +58,17 @@ fn kind<'a>(updates: &'a [Value], kind: &str) -> Vec<&'a Value> {
 async fn wait_update(rig: &mut AcpTestRig, kind_name: &str, needle: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
-        let _ = rig.collect().await;
         if let Some(update) = updates(rig).into_iter().find(|update| {
             update["sessionUpdate"] == kind_name && update.to_string().contains(needle)
         }) {
             return update;
         }
-        if Instant::now() > deadline {
+        if !rig.receive_before(deadline).await {
             panic!(
                 "missing {kind_name} {needle} in {}",
                 serde_json::to_string(&updates(rig)).unwrap_or_default()
             );
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -137,17 +136,15 @@ fn idle_count(rig: &AcpTestRig) -> usize {
 async fn wait_new_idle(rig: &mut AcpTestRig, before: usize) {
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
-        let _ = rig.collect().await;
         if idle_count(rig) > before {
             return;
         }
-        if Instant::now() > deadline {
+        if !rig.receive_before(deadline).await {
             panic!(
                 "missing idle after {before}: {}",
                 serde_json::to_string(&updates(rig)).unwrap_or_default()
             );
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -678,6 +675,8 @@ async fn cancelled_compaction_is_a_terminal() {
     )
     .await
     .expect("missing compaction cancellation update");
+    // Keep observing for a contradictory completion after cancellation.
+    rig.collect().await;
     let statuses: Vec<_> = kind(&updates(&rig), "compaction_update")
         .into_iter()
         .map(|update| update["status"].as_str().unwrap_or_default().to_string())

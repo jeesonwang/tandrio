@@ -440,6 +440,23 @@ impl AcpTestRig {
     pub async fn collect(&mut self) -> Vec<Value> {
         self.peer.collect().await
     }
+
+    /// Drive a positive frame wait inside the caller's existing timeout.
+    pub async fn receive_frames(&mut self) {
+        assert!(
+            self.peer.receive_batch().await,
+            "EOF while waiting for ACP frames"
+        );
+    }
+
+    /// Keep a fixed cutoff even if the peer continuously produces unrelated traffic.
+    pub async fn receive_before(&mut self, deadline: tokio::time::Instant) -> bool {
+        tokio::time::Instant::now() < deadline
+            && tokio::time::timeout_at(deadline, self.receive_frames())
+                .await
+                .is_ok()
+    }
+
     pub async fn wait_update(&mut self, kind: &str) -> Value {
         self.peer.wait_update(kind).await
     }

@@ -1,6 +1,5 @@
 use skills::SkillInfo;
 
-use crate::extensions_ui::truncate_ellipsis;
 use crate::input::{
     parse_tui_changes_command, TuiChangesCommand, BUILTIN_SLASH_NAMES, TUI_ONLY_SLASH_NAMES,
 };
@@ -89,6 +88,11 @@ impl SlashEntryView {
     }
 }
 
+pub(super) fn slash_help(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    tools::sanitize_display_text(&normalized).replace('\t', "    ")
+}
+
 pub fn skill_slash_entries(skills: &[SkillInfo]) -> Vec<SkillSlashEntry> {
     let mut rows: Vec<_> = skills
         .iter()
@@ -100,7 +104,7 @@ pub fn skill_slash_entries(skills: &[SkillInfo]) -> Vec<SkillSlashEntry> {
         })
         .map(|s| SkillSlashEntry {
             command: format!("/{}", s.name),
-            help: truncate_ellipsis(&s.description, 60),
+            help: slash_help(&s.description),
             tab: format!("/{} ", s.name),
         })
         .collect();
@@ -1160,6 +1164,13 @@ mod tests {
             .iter()
             .any(|e| e.command == "/mcp" || e.command == "/skill"));
         assert!(slash_commands().iter().any(|e| e.command == "/mcps"));
+    }
+
+    #[test]
+    fn slash_layout_safe_skill() {
+        let raw = format!("{}\r\n\x1b[31m中\x1b[0m\tZ\x07\r尾", "a".repeat(65));
+        let rows = skill_slash_entries(&[sample_skill("zz", true, true, None, &raw)]);
+        assert_eq!(rows[0].help, format!("{}\n中    Z\n尾", "a".repeat(65)));
     }
 
     #[test]

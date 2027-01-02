@@ -1679,12 +1679,11 @@ fn client_quarantined(path: &Path) -> bool {
 async fn wait_method_id(rig: &mut AcpTestRig, method: &str, count: usize) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        rig.collect().await;
         let frames = fs_frames(rig, method);
         if frames.len() >= count {
             return frames[count - 1]["id"].clone();
         }
-        if tokio::time::Instant::now() > deadline {
+        if !rig.receive_before(deadline).await {
             panic!(
                 "did not see {count} {method} frames; trace={}",
                 trace_text(rig)
@@ -1810,23 +1809,27 @@ async fn drive_with<T: Send + 'static>(
     rig: &mut AcpTestRig,
     editor: &Editor,
     mode: Drive,
-    task: JoinHandle<T>,
+    mut task: JoinHandle<T>,
     forced: Option<Value>,
 ) -> T {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
-        rig.collect().await;
         answer(rig, editor, mode, forced.as_ref()).await;
-        if task.is_finished() {
-            rig.collect().await;
-            answer(rig, editor, mode, forced.as_ref()).await;
-            break;
-        }
-        if tokio::time::Instant::now() > deadline {
-            panic!("file rpc was not answered; trace={}", trace_text(rig));
+        tokio::select! {
+            result = &mut task => {
+                // Keep observing for unexpected requests after completion.
+                rig.collect().await;
+                answer(rig, editor, mode, forced.as_ref()).await;
+                return result.expect("file task");
+            }
+            received = rig.receive_before(deadline) => {
+                if !received {
+                    task.abort();
+                    panic!("file rpc was not answered; trace={}", trace_text(rig));
+                }
+            }
         }
     }
-    task.await.expect("file task")
 }
 
 async fn answer(rig: &mut AcpTestRig, editor: &Editor, mode: Drive, forced: Option<&Value>) {
@@ -4069,6 +4072,7 @@ async fn write_only_client_backend_rejects_check_revision_early_and_quarantines_
             .await
     });
     let _write_id = wait_method_id(&mut rig, "fs/write_text_file", 1).await;
+    rig.collect().await; // Detect an unexpected read before disconnecting.
     assert_eq!(fs_count(&rig, "fs/read_text_file"), 0);
 
     rig.close_client().await;

@@ -1623,6 +1623,23 @@ static CANARY_HIT: AtomicBool = AtomicBool::new(false);
 static CANARY_TEXT: Mutex<String> = Mutex::new(String::new());
 static CANARY_LEAK: Mutex<String> = Mutex::new(String::new());
 
+pub(crate) fn canary_subscriber_active() -> bool {
+    tracing::dispatcher::get_default(|dispatch| dispatch.is::<CanarySubscriber>())
+}
+
+pub(crate) async fn assert_worker_trace_captured() {
+    // Positive control after each privacy check, using a non-secret marker.
+    const PROBE: &str = "sdk-worker-trace-probe";
+    *CANARY_TEXT.lock().expect("canary") = PROBE.to_owned();
+    tokio::spawn(async { tracing::trace!(probe = PROBE) })
+        .await
+        .expect("worker trace probe");
+    assert!(
+        CANARY_LEAK.lock().expect("leak").contains(PROBE),
+        "missing worker TRACE capture"
+    );
+}
+
 fn install_canary_subscriber(canary: &str) {
     static INSTALL: Once = Once::new();
     *CANARY_TEXT.lock().expect("canary") = canary.to_string();

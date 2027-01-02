@@ -6,6 +6,8 @@ pub struct TodoPalette {
     pub header_title: (u8, u8, u8),
     pub pending: (u8, u8, u8),
     pub in_progress: (u8, u8, u8),
+    pub in_progress_bg: (u8, u8, u8),
+    pub completed: (u8, u8, u8),
     pub dim: (u8, u8, u8),
 }
 
@@ -107,6 +109,8 @@ impl Palette {
             header_title: self.accent_primary,
             pending: self.fg,
             in_progress: self.todo_in_progress,
+            in_progress_bg: self.select_bg,
+            completed: self.accent_success,
             dim: self.dim,
         }
     }

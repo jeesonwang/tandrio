@@ -342,6 +342,8 @@ struct SessionInner {
     v1_barrier_entries: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
     v2_written_window_entries: AtomicU64,
+    #[cfg(feature = "test-support")]
+    v2_prompt_release_pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     history_displays: Mutex<HistoryDisplays>,
     history_before_assistant: AtomicU64,
     history_turn: Mutex<Option<Arc<PaidBuffer<String>>>>,
@@ -669,6 +671,23 @@ impl SessionCell {
     #[doc(hidden)]
     pub fn v2_written_window_entries_for_test(&self) -> u64 {
         self.inner.v2_written_window_entries.load(Ordering::SeqCst)
+    }
+
+    /// Pause the next prompt's written window before its source tokens are retired.
+    /// Dropping the returned sender also releases the consumer.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn pause_v2_prompt_release_for_test(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, reached) = oneshot::channel();
+        let (resume, released) = oneshot::channel();
+        let mut slot = self
+            .inner
+            .v2_prompt_release_pause
+            .lock()
+            .expect("prompt pause");
+        assert!(slot.is_none());
+        *slot = Some((entered, released));
+        (reached, resume)
     }
 
     pub fn consumer_failure(&self) -> Option<ProtocolError> {
@@ -1377,6 +1396,8 @@ impl SessionCell {
                 v1_barrier_entries: AtomicU64::new(0),
                 #[cfg(any(test, feature = "test-support"))]
                 v2_written_window_entries: AtomicU64::new(0),
+                #[cfg(feature = "test-support")]
+                v2_prompt_release_pause: Mutex::new(None),
                 history_displays: Mutex::new((None, None)),
                 history_before_assistant: AtomicU64::new(0),
                 history_turn: Mutex::new(None),
@@ -2532,6 +2553,8 @@ impl SessionCell {
             let mut child_unconfirmed = None;
             let mut child_held = VecDeque::new();
             let mut native_writes: Option<(Vec<WriteTicket>, Vec<EventWriteToken>, String)> = None;
+            #[cfg(feature = "test-support")]
+            let mut prompt_pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)> = None;
             loop {
                 #[cfg(all(test, feature = "test-local-accepted"))]
                 {
@@ -2578,6 +2601,14 @@ impl SessionCell {
                         match result {
                             Ok(()) => {
                                 tickets.clear();
+                                #[cfg(feature = "test-support")]
+                                if let Some((entered, released)) = prompt_pause.take() {
+                                    let _ = entered.send(());
+                                    tokio::select! {
+                                        _ = released => {}
+                                        _ = inner.pump_stop.cancelled() => {}
+                                    }
+                                }
                                 finish_reads(&mut rx, &mut reads);
                                 continue;
                             }
@@ -2738,6 +2769,14 @@ impl SessionCell {
                                 break 'event false;
                             }
                             if root_turn_start(&packet.event).is_some() {
+                                #[cfg(feature = "test-support")]
+                                if matches!(packet.event, SessionEvent::PromptStarted { .. }) {
+                                    prompt_pause = inner
+                                        .v2_prompt_release_pause
+                                        .lock()
+                                        .expect("prompt pause")
+                                        .take();
+                                }
                                 after_idle = false;
                                 projection_failed = false;
                             }

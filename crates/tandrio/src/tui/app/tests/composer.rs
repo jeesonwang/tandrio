@@ -1523,27 +1523,7 @@ fn mention_no_files_shows_dim_row() {
 
 #[test]
 fn slash_scrollbar_leaves_gutter_instead_of_overwriting_text() {
-    let entries: Vec<SkillSlashEntry> = (0..9)
-        .map(|i| SkillSlashEntry {
-            command: format!("/zzzz{i:02}"),
-            help: "x".into(),
-            tab: format!("/zzzz{i:02}"),
-        })
-        .collect();
-    let mut v = TuiView::headless_for_test(80, 24);
-    v.set_skill_slash_entries(&entries);
-    type_chars(&mut v, "/zzzz");
-    v.draw().unwrap();
-    let body = v.geometry.card_layout.as_ref().expect("slash card").body;
-    assert!(
-        (body.height as usize) < entries.len(),
-        "need n > vis so the thumb has a gutter\n{}",
-        v.test_backend()
-    );
-    let marker_cmd = format!("› {}", entries[0].command);
-    let used = UnicodeWidthStr::width(marker_cmd.as_str());
-    let budget = (body.width as usize).saturating_sub(used.saturating_add(1));
-    let help = format!("{}中", "A".repeat(budget.saturating_sub(2)));
+    let help = format!("{}中", "A".repeat(60));
     let entries: Vec<SkillSlashEntry> = (0..9)
         .map(|i| SkillSlashEntry {
             command: format!("/zzzz{i:02}"),
@@ -1551,7 +1531,9 @@ fn slash_scrollbar_leaves_gutter_instead_of_overwriting_text() {
             tab: format!("/zzzz{i:02}"),
         })
         .collect();
+    let mut v = TuiView::headless_for_test(80, 24);
     v.set_skill_slash_entries(&entries);
+    type_chars(&mut v, "/zzzz");
     v.draw().unwrap();
     let gutter = card_body_gutter_cells(&v);
     assert!(
@@ -1571,6 +1553,7 @@ fn slash_scrollbar_leaves_gutter_instead_of_overwriting_text() {
         v.test_backend()
     );
     let body = v.geometry.card_layout.as_ref().expect("slash card").body;
+    assert!((body.height as usize) < entries.len());
     let buf = v.test_backend().buffer();
     let thumb_row = gutter
         .iter()
@@ -1586,6 +1569,7 @@ fn slash_scrollbar_leaves_gutter_instead_of_overwriting_text() {
     assert_eq!(track_cell.bg, rgb(BACKGROUND));
     let y = find_row(&v, "/zzzz00").expect("slash row");
     let buf = v.test_backend().buffer();
+    assert_eq!(buf[(body.right() - 3, y)].symbol(), "中");
     assert_ne!(
         buf[(body.right() - 2, y)].symbol(),
         "中",
@@ -2278,9 +2262,8 @@ fn slash_menu_prioritizes_session_commands_and_scrolls_on_short_screens() {
     v.handle_crossterm(key('/'));
     v.draw().unwrap();
     let card = v.geometry.card_layout.as_ref().expect("commands");
-    assert!((4..=5).contains(&card.body.height));
-    assert!(card.outer.height <= 7);
-    for command in ["/help", "/new", "/resume", "/model"] {
+    assert_eq!((card.body.height, card.outer.height), (8, 10));
+    for command in ["/help", "/new", "/resume", "/model", "/status"] {
         assert!(buffer_has(&v, command), "{command}\n{}", v.test_backend());
     }
 
@@ -3612,11 +3595,11 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
     assert_eq!(v.todos.len(), 7);
     assert!(v.todo_hidden);
     assert_eq!(v.todo_scroll, scrolled);
-    assert!(buffer_has(&v, "0/7 done"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Todos 0/7"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "task 0"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "task 5"), "{}", v.test_backend());
     let summary_area = v.geometry.todo_list_area;
-    let summary_y = find_row_in(&v, summary_area, "0/7 done").unwrap();
+    let summary_y = find_row_in(&v, summary_area, "Todos 0/7").unwrap();
     v.handle_crossterm(Event::Mouse(MouseEvent {
         kind: MouseEventKind::ScrollUp,
         column: summary_area.x + 2,
@@ -3656,8 +3639,8 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
     v.draw().unwrap();
     assert!(v.todo_hidden);
     assert_eq!(v.geometry.todo_list_area.height, 1);
-    assert!(buffer_has(&v, "0/1 done"), "{}", v.test_backend());
-    assert!(!buffer_has(&v, "0/7 done"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Todos 0/1"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "Todos 0/7"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "arrived hidden"), "{}", v.test_backend());
 
     v.apply_event(&SessionEvent::TodosUpdated {
@@ -3684,7 +3667,7 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
     v.draw().unwrap();
     assert!(v.todo_hidden);
     assert_eq!(v.geometry.todo_list_area.height, 1);
-    assert!(buffer_has(&v, "1/3 done"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Todos 1/3"), "{}", v.test_backend());
     assert!(buffer_has(&v, "▶ ship"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "still waiting"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "already shipped"), "{}", v.test_backend());
@@ -3702,7 +3685,7 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
     v.draw().unwrap();
     assert!(v.todo_hidden);
     assert_eq!(v.geometry.todo_list_area.height, 1);
-    assert!(buffer_has(&v, "0/1 done"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Todos 0/1"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "after clear"), "{}", v.test_backend());
 
     v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
@@ -3718,7 +3701,7 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
     assert_eq!(v.input.buffer(), "draft");
     v.draw().unwrap();
     assert!(!buffer_has(&v, "after clear"));
-    assert!(buffer_has(&v, "0/1 done"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Todos 0/1"), "{}", v.test_backend());
     assert_eq!(v.geometry.todo_list_area.height, 1);
 
     let help = crate::tui::slash::help_overlay_rows("s");

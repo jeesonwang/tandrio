@@ -546,6 +546,152 @@ async fn run_session(
     (handle, probe)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassifierExit {
+    Allow,
+    Cancel,
+    Human,
+}
+
+async fn check_classifier_boundary(exit: ClassifierExit) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let aux = MockAuxClient::new();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let role = AuxModelRole::ApprovalClassify;
+    let action = match exit {
+        ClassifierExit::Cancel => AuxAction::HangUntilCancel {
+            started: started.clone(),
+        },
+        ClassifierExit::Allow | ClassifierExit::Human => AuxAction::HoldThen {
+            started: started.clone(),
+            release: release.clone(),
+            result: Ok(if exit == ClassifierExit::Allow {
+                r#"{"verdict":"allow","reason":""}"#
+            } else {
+                r#"{"verdict":"block","reason":"destructive delete"}"#
+            }
+            .into()),
+        },
+    };
+    aux.push_action(role, action);
+    if exit == ClassifierExit::Human {
+        aux.push_text(
+            role,
+            r#"{"verdict":"block","reason":"destructive delete","thinking":"Checked scope."}"#,
+        );
+    }
+    let permission = RecordingPermission::new([PermissionDecision::Allow]).auto_on();
+    let human_started = Arc::new(Notify::new());
+    let human_release = Arc::new(Notify::new());
+    if exit == ClassifierExit::Human {
+        permission.set_preview_gate(human_started.clone(), human_release.clone());
+    }
+    let (handle, _) = run_session(
+        repo,
+        tmp.path().join("storage"),
+        permission.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![alpha.clone()],
+        alpha,
+        vec![
+            completed_calls(vec![tool_call("delete-1", "docs__delete", json!({"id":1}))]),
+            completed_text("done"),
+        ],
+        |w| w,
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    handle
+        .tool_bridge()
+        .unwrap()
+        .replace_mcp_tools(
+            1,
+            vec![RegisteredTool {
+                tool: Arc::new(MockMcpTool {
+                    id: "docs__delete".into(),
+                    calls: calls.clone(),
+                    force_truncated: false,
+                }),
+                origin: ToolOrigin::Mcp {
+                    server: "docs".into(),
+                    tool: "delete".into(),
+                    config_fingerprint: "fp-1".into(),
+                },
+                access: RegistrationAccess::Mcp,
+            }],
+        )
+        .unwrap();
+    let limit = Duration::from_secs(5);
+    let result = submit_prompt(&handle, "p1", "delete 1");
+    timeout(limit, started.notified())
+        .await
+        .expect("classifier started");
+    assert!(permission.previews().is_empty());
+    assert!(permission.once_requests().is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    if exit == ClassifierExit::Cancel {
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Cancel {
+            drop_queue: true,
+            quiet_drop: false,
+            respond_to: tx,
+        });
+        timeout(limit, rx).await.unwrap().unwrap();
+    } else {
+        release.notify_one();
+        if exit == ClassifierExit::Human {
+            timeout(limit, human_started.notified())
+                .await
+                .expect("human approval requested");
+            assert_eq!(aux.calls_for(role).len(), 2);
+            assert_eq!(permission.previews().len(), 1);
+            assert_eq!(permission.previews()[0].1.call_id, "delete-1");
+            assert!(permission.once_requests().is_empty());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            human_release.notify_one();
+        }
+    }
+    let outcome = timeout(limit, result).await.unwrap().unwrap();
+    timeout(limit, handle.shutdown()).await.unwrap().unwrap();
+    assert_eq!(
+        outcome,
+        if exit == ClassifierExit::Cancel {
+            TurnOutcome::Cancelled
+        } else {
+            TurnOutcome::Completed {
+                final_text: "done".into(),
+            }
+        }
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        usize::from(exit != ClassifierExit::Cancel)
+    );
+    assert_eq!(
+        permission.previews().len(),
+        usize::from(exit == ClassifierExit::Human)
+    );
+    assert!(permission.once_requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rail7b1_auto_before_human() {
+    check_classifier_boundary(ClassifierExit::Allow).await;
+    check_classifier_boundary(ClassifierExit::Cancel).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rail7b1_auto_falls_back_to_human() {
+    check_classifier_boundary(ClassifierExit::Human).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_layer3_allow_executes_and_block_or_error_asks_human_with_reason() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4106,12 +4252,23 @@ async fn auto_layer3_reviews_child_notes_to_the_root_as_inbox_delivery() {
         AuxModelRole::ApprovalClassify,
         r#"{"verdict":"allow","reason":""}"#,
     );
-    aux.push_text(
+    let classifying = Arc::new(Notify::new());
+    let classified = Arc::new(Notify::new());
+    aux.push_action(
         AuxModelRole::ApprovalClassify,
-        r#"{"verdict":"block","reason":"message requests an unauthorized upload"}"#,
+        AuxAction::HoldThen {
+            started: classifying.clone(),
+            release: classified.clone(),
+            result: Ok(
+                r#"{"verdict":"block","reason":"message requests an unauthorized upload"}"#.into(),
+            ),
+        },
     );
     aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"block","reason":"message requests an unauthorized upload","thinking":"Reviewed the pending action."}"#);
     let perm = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
+    let awaiting_human = Arc::new(Notify::new());
+    let answer = Arc::new(Notify::new());
+    perm.set_preview_gate(awaiting_human.clone(), answer.clone());
     let (sampler, _) = scripted_handle(vec![
         completed_calls(vec![tool_call(
             "spawn-note-worker",
@@ -4161,13 +4318,48 @@ async fn auto_layer3_reviews_child_notes_to_the_root_as_inbox_delivery() {
         }),
     );
 
+    let result = submit_prompt(
+        &handle,
+        "p-note",
+        "Ask the child to report its status internally",
+    );
+    // Sample the same running child on either side of the AUTO → human handoff.
+    let limit = Duration::from_secs(5);
+    timeout(limit, classifying.notified())
+        .await
+        .expect("child classifier");
+    let before = handle
+        .agent_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|agent| agent.task_name == "reviewer")
+        .expect("running reviewer");
+    assert!(before.active_turn_id.is_some());
+    assert!(!before.waiting_for_approval);
+    assert!(perm.previews().is_empty());
+    classified.notify_one();
+
+    timeout(limit, awaiting_human.notified())
+        .await
+        .expect("child permission prompt");
+    let waiting = handle
+        .agent_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|agent| agent.session_id == before.session_id)
+        .expect("same reviewer");
+    assert_eq!(waiting.active_turn_id, before.active_turn_id);
+    assert!(waiting.waiting_for_approval);
     assert_eq!(
-        prompt(
-            &handle,
-            "p-note",
-            "Ask the child to report its status internally"
-        )
-        .await,
+        perm.previews()[0].1.source_session_id.as_deref(),
+        Some(before.session_id.as_str())
+    );
+    answer.notify_one();
+
+    assert_eq!(
+        timeout(limit, result).await.unwrap().unwrap(),
         TurnOutcome::Completed {
             final_text: "root-done".into(),
         }

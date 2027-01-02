@@ -124,9 +124,20 @@ pub(crate) trait TerminalEvents {
 
     fn edit_before_approval(&mut self, _event: &crossterm::event::Event, _active: uuid::Uuid) {}
 
+    fn can_interrupt_transition(
+        &self,
+        _id: uuid::Uuid,
+        _event: &crossterm::event::Event,
+        _at: Instant,
+    ) -> bool {
+        false
+    }
+
     fn clear_stale_left_release(&mut self) {}
 
     fn permission_shortcut_blocked(&mut self, _prompt_id: uuid::Uuid) {}
+
+    fn permission_shortcut_held(&mut self, _prompt_id: uuid::Uuid) {}
 }
 
 impl TerminalEvents for NullView {}
@@ -155,6 +166,20 @@ impl TerminalEvents for TuiView {
 
     fn permission_shortcut_blocked(&mut self, prompt_id: uuid::Uuid) {
         self.show_permission_shortcut_hint(prompt_id);
+    }
+
+    fn permission_shortcut_held(&mut self, prompt_id: uuid::Uuid) {
+        self.show_permission_hold_hint(prompt_id);
+    }
+
+    fn can_interrupt_transition(
+        &self,
+        id: uuid::Uuid,
+        event: &crossterm::event::Event,
+        at: Instant,
+    ) -> bool {
+        self.permission.as_ref().and_then(|card| card.prompt_id) == Some(id)
+            && self.fresh_transition_cancel(event, at)
     }
 
     fn clear_stale_left_release(&mut self) {
@@ -1952,6 +1977,34 @@ id = "gpt-5"
         assert_eq!(entries[0].model_id, "gpt-5");
         assert!(entries[0].provider.is_empty());
         assert_eq!(entries[0].name, "GPT-5");
+    }
+
+    #[test]
+    fn model_picker_never_transfers_roles_from_a_removed_provider() {
+        // The remaining provider has both the bare ID and a literal qualified lookalike.
+        let catalog = provider_catalog(vec![
+            bare_model("foo", "foo", None, None),
+            bare_model("b/foo", "b/foo", None, None),
+        ]);
+        let mut removed = catalog.providers[0].clone();
+        removed.route_name = "b".into();
+        let snapshot = crate::route_snapshot_for_model(&catalog, &removed, &removed.models[0]);
+        for role in [
+            SmallModelRoute::Available(snapshot),
+            SmallModelRoute::UnavailableInConnection {
+                provider: "b".into(),
+                model: "foo".into(),
+            },
+        ] {
+            let (current, small, entries) = model_overlay_from(&catalog, "default", "foo", &role);
+            assert_eq!(entries[0].token, current);
+            assert_eq!(small.as_deref(), Some("b/foo"));
+            assert!(entries.iter().all(|row| Some(&row.token) != small.as_ref()));
+        }
+        let (current, _, entries) =
+            model_overlay_from(&catalog, "b", "foo", &SmallModelRoute::Unconfigured);
+        assert_eq!(current, "b/foo");
+        assert!(entries.iter().all(|row| row.token != current));
     }
 
     #[tokio::test]
@@ -4186,7 +4239,7 @@ models = [{ id = "main-model" }, { id = "shared" }]
         // 1. Ambiguous bare token prefers parent provider `b`.
         handle_small_model_command(
             &handle,
-            Some("shared".into()),
+            Some(super::overlay_build::ModelTarget::Command("shared".into())),
             &None,
             &queue,
             &None,
@@ -4233,7 +4286,7 @@ models = [{ id = "main-model" }, { id = "shared" }]
         status.route_name = "other".into();
         handle_small_model_command(
             &handle,
-            Some("shared".into()),
+            Some(super::overlay_build::ModelTarget::Command("shared".into())),
             &None,
             &queue,
             &None,

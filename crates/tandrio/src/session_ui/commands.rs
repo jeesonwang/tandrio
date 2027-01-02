@@ -32,7 +32,7 @@ use super::overlay_build::{
     open_subagents_overlay_or_text, open_tasks_overlay, rewind_picks_from_items,
     session_operation_error, show_context_report, show_help, start_mcp_reconnect,
     start_model_switch, start_resources_reload, start_skills_reload, sync_skills_cache_and_view,
-    try_invoke_skill, unknown_skill_parts,
+    try_invoke_skill, unknown_skill_parts, ModelTarget,
 };
 use super::runtime::{publish_model_footer, SessionRuntime, WorktreeOutput};
 use super::session_ops::{
@@ -1019,6 +1019,59 @@ impl SessionRuntime {
         }
     }
 
+    pub(super) async fn apply_model_selection(
+        &mut self,
+        id: Option<ModelTarget>,
+        view: &mut dyn SessionView,
+    ) {
+        if let Some(pending) = start_model_switch(
+            &self.handle,
+            id,
+            &self.route_receipt,
+            &self.queue,
+            &self.compact_rx,
+            &self.rewind_rx,
+            &self.skills_rx,
+            &self.reload_rx,
+            self.config_path.as_deref(),
+            &mut self.catalog,
+            &mut self.shown_config_warnings,
+            &mut self.route_memory,
+            &mut self.status,
+            &mut self.route_request_sequence,
+            view,
+        )
+        .await
+        {
+            self.route_input_replay_cancelled = false;
+            self.route_receipt = Some(pending);
+        }
+    }
+
+    pub(super) async fn apply_small_model_selection(
+        &mut self,
+        id: Option<ModelTarget>,
+        view: &mut dyn SessionView,
+    ) {
+        handle_small_model_command(
+            &self.handle,
+            id,
+            &self.route_receipt,
+            &self.queue,
+            &self.compact_rx,
+            &self.rewind_rx,
+            &self.skills_rx,
+            &self.reload_rx,
+            self.config_path.as_deref(),
+            &mut self.catalog,
+            &mut self.shown_config_warnings,
+            &mut self.route_memory,
+            &mut self.status,
+            view,
+        )
+        .await;
+    }
+
     pub(crate) async fn handle_line(
         &mut self,
         line: String,
@@ -1608,47 +1661,12 @@ impl SessionRuntime {
                 show_context_report(self.handle.context_snapshot().await, view);
             }
             ParsedInput::Slash(SlashCommand::Model { id }) => {
-                if let Some(pending) = start_model_switch(
-                    &self.handle,
-                    id,
-                    &self.route_receipt,
-                    &self.queue,
-                    &self.compact_rx,
-                    &self.rewind_rx,
-                    &self.skills_rx,
-                    &self.reload_rx,
-                    self.config_path.as_deref(),
-                    &mut self.catalog,
-                    &mut self.shown_config_warnings,
-                    &mut self.route_memory,
-                    &mut self.status,
-                    &mut self.route_request_sequence,
-                    view,
-                )
-                .await
-                {
-                    self.route_input_replay_cancelled = false;
-                    self.route_receipt = Some(pending);
-                }
+                self.apply_model_selection(id.map(ModelTarget::Command), view)
+                    .await;
             }
             ParsedInput::Slash(SlashCommand::SmallModel { id }) => {
-                handle_small_model_command(
-                    &self.handle,
-                    id,
-                    &self.route_receipt,
-                    &self.queue,
-                    &self.compact_rx,
-                    &self.rewind_rx,
-                    &self.skills_rx,
-                    &self.reload_rx,
-                    self.config_path.as_deref(),
-                    &mut self.catalog,
-                    &mut self.shown_config_warnings,
-                    &mut self.route_memory,
-                    &mut self.status,
-                    view,
-                )
-                .await;
+                self.apply_small_model_selection(id.map(ModelTarget::Command), view)
+                    .await;
             }
             ParsedInput::Slash(SlashCommand::Effort { level }) => {
                 if self.route_receipt.is_some() {

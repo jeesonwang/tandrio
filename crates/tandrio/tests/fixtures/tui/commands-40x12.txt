@@ -1,12 +1,12 @@
 01|
-02|
-03|  ╭ Commands ────────────────────────╮
-04|  │› /help Browse commands and keyb…█│
-05|  │  /new Start a new session        │
-06|  │  /resume Resume a previous sess… │
+02|  ╭ Commands ────────────────────────╮
+03|  │› /help         Browse commands  █│
+04|  │                and keyboard      │
+05|  │                shortcuts         │
+06|  │  /new          Start a new       │
 07|  ╰──────────────────────────────────╯
 08|  ╭──────────────────────────────────╮
 09|  │› /help                           │
 10|  ╰──────────────────────── default ─╯
-11|  Qwen3-Coder-30B-A3B-Ins… · 7K / 131K
+11|  Qwen3-Coder-30B… · 7K/131K · tandrio
 12|  ↑/↓ · Tab · Enter · Esc

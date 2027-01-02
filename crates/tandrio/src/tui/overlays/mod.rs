@@ -452,21 +452,9 @@ impl OverlayHost {
                 entries,
             } => {
                 if let Some(state) = self.model.as_mut() {
-                    let prev_token = state
-                        .entries
-                        .get(state.selected)
-                        .map(|entry| entry.token.clone());
                     state.current = current;
                     state.small = small;
-                    state.entries = entries;
-                    if state.entries.is_empty() {
-                        state.selected = 0;
-                        state.detail_scroll = None;
-                    } else {
-                        state.selected = prev_token
-                            .and_then(|tok| state.entries.iter().position(|e| e.token == tok))
-                            .unwrap_or_else(|| state.selected.min(state.entries.len() - 1));
-                    }
+                    state.replace_entries(entries, &self.modal_list);
                 }
                 OverlayAck::Hosted
             }

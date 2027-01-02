@@ -71,6 +71,9 @@ impl TuiView {
         mouse: MouseEvent,
         captured_at: Instant,
     ) -> Option<InputEvent> {
+        if self.approval_mouse(mouse, captured_at) {
+            return None;
+        }
         if !matches!(
             mouse.kind,
             MouseEventKind::Down(MouseButton::Left)
@@ -159,7 +162,7 @@ impl TuiView {
                 }
                 if self.overlays.session_confirm.is_some() || self.overlays.rewind.is_some() {
                     self.modal_pointer_capture = true;
-                    return self.handle_click(mouse.column, mouse.row);
+                    return self.handle_click(pos, captured_at);
                 }
                 if self.modal_is_open() {
                     return self.handle_modal_click(mouse.column, mouse.row, captured_at);
@@ -168,7 +171,7 @@ impl TuiView {
                     // Keep ownership until release, even if the click or Esc
                     // closes the popup before the terminal sends mouse-up.
                     self.modal_pointer_capture = true;
-                    return self.handle_click(mouse.column, mouse.row);
+                    return self.handle_click(pos, captured_at);
                 }
                 if (self.slash_card_open() || self.mention_card_open())
                     && self
@@ -180,7 +183,7 @@ impl TuiView {
                     // File completion can close on mouse-down. Its release
                     // still belongs to the popup, not the covered tool row.
                     self.modal_pointer_capture = true;
-                    return self.handle_click(mouse.column, mouse.row);
+                    return self.handle_click(pos, captured_at);
                 }
                 if self.geometry.queue_list_area.height < 3
                     && self.geometry.queue_list_area.contains(pos)
@@ -216,7 +219,7 @@ impl TuiView {
                     return None;
                 }
                 self.begin_text_selection(mouse.column, mouse.row);
-                self.handle_click(mouse.column, mouse.row)
+                self.handle_click(pos, captured_at)
             }
             MouseEventKind::Drag(MouseButton::Left) if self.input_drag.is_some() => {
                 self.pointer_dragged = true;
@@ -493,12 +496,8 @@ impl TuiView {
     /// Original overlay wheel dispatch, shared by direct and pointer wheel input.
     /// Returning false lets the event reach an activity list or the transcript.
     fn handle_overlay_wheel_at(&mut self, dir: i32, pos: Option<Position>) -> bool {
-        if self.permission.as_ref().is_some_and(|s| s.edit_preview) {
-            self.scroll_edit_diff(dir.saturating_mul(3));
-            return true;
-        }
         if self.permission.is_some() {
-            permission_overlay::scroll(self, dir.saturating_mul(3));
+            permission_overlay::scroll_preview_or_body(self, dir.saturating_mul(3));
             return true;
         }
         if let Some(state) = self.overlays.session_confirm.as_mut() {
@@ -519,7 +518,7 @@ impl TuiView {
             return true;
         }
         if self.slash_card_open() {
-            self.input.move_slash(dir);
+            self.move_slash_by(dir);
             return true;
         }
         if self.mention_card_open() {
@@ -587,8 +586,7 @@ impl TuiView {
         self.scroll_by(dir.saturating_mul(3));
     }
 
-    pub(super) fn handle_click(&mut self, col: u16, row: u16) -> Option<InputEvent> {
-        let pos = Position::new(col, row);
+    fn handle_click(&mut self, pos: Position, captured_at: Instant) -> Option<InputEvent> {
         if self.overlays.queue_painted() {
             if let Some(&(idx, _)) = self
                 .geometry
@@ -689,10 +687,19 @@ impl TuiView {
                         }
                     }
                 } else if self.slash_card_open() {
+                    let entries = self.slash_entries();
+                    let painted = self.painted_slash_selection(&entries)?;
+                    if captured_at < painted.presented_at
+                        || self.current_slash_layout(&entries).as_ref() != Some(&painted.layout)
+                    {
+                        return None;
+                    }
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
+                        let offsets = painted.layout.viewport_for(idx);
                         self.input.select_slash(idx);
+                        self.update_slash_offsets(&entries, offsets);
                         self.dirty = true;
                     }
                 } else if self.mention_card_open() {

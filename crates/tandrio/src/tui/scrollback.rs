@@ -14,7 +14,8 @@ use super::activity_header::ActivityHeader;
 #[cfg(test)]
 use super::text_selection::point_for_column;
 use super::text_selection::{
-    selected_cell_range, selected_text, Edge, SelectableLine, TextHit, TextPoint, TextSelection,
+    selected_segments, selected_text_with_omissions, Edge, SelectableLine, TextHit, TextPoint,
+    TextSelection,
 };
 use super::{
     render_activity_group, render_entry_painted_with_timestamps, EntryId, LineStyle, PaintedLine,
@@ -76,7 +77,10 @@ fn unchanged_prefix(start: usize, old: &[CachedLine], new: &[CachedLine]) -> Tex
         column: 0,
     };
     for (before, after) in old.iter().zip(new) {
-        if before.anchor_entry_id != after.anchor_entry_id {
+        // Folding can change which header cells copy without changing any glyph.
+        if before.anchor_entry_id != after.anchor_entry_id
+            || before.painted.copy_omit != after.painted.copy_omit
+        {
             break;
         }
         let a = &before.painted.selectable;
@@ -202,6 +206,7 @@ impl Default for ScrollbackCache {
                 anchor: AnchorPoint::Header,
                 anchor_entry_id: None,
                 selectable: None,
+                copy_omit: Vec::new(),
                 frame: ToolFrame::None,
                 background: None,
                 target: None,
@@ -635,16 +640,30 @@ impl ScrollbackCache {
     }
 
     pub(crate) fn selected_text(&self, selection: TextSelection) -> Option<String> {
-        selected_text(selection, |line| self.selectable_line(line).cloned())
+        selected_text_with_omissions(
+            selection,
+            |line| self.selectable_line(line).cloned(),
+            |line| {
+                self.line_at(line)
+                    .map(|(_, row)| row.painted.copy_omit.clone())
+                    .unwrap_or_default()
+            },
+        )
     }
 
     pub(crate) fn selected_cells(
         &self,
         selection: TextSelection,
         offset: usize,
-    ) -> Option<std::ops::Range<usize>> {
-        let selectable = self.selectable_line(offset)?;
-        selected_cell_range(selection, offset, selectable)
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.line_at(offset)
+            .and_then(|(_, row)| {
+                let line = &row.painted;
+                Some((line.selectable.as_ref()?, &line.copy_omit))
+            })
+            .into_iter()
+            .flat_map(move |(line, omitted)| selected_segments(selection, offset, line, omitted))
+            .map(|(_, cells)| cells)
     }
 
     fn entries_in_view(&self, offset: usize, height: usize) -> &[CachedEntry] {
@@ -657,6 +676,33 @@ impl ScrollbackCache {
             .partition_point(|entry| entry.start_line + entry.lines.len() <= offset);
         let len = self.entries[first..].partition_point(|entry| entry.start_line < visible_end);
         &self.entries[first..first + len]
+    }
+
+    /// Check every wrapped display row of this tool, including rows outside the viewport.
+    pub(crate) fn tool_display_fully_visible(
+        &self,
+        id: EntryId,
+        visible: std::ops::Range<usize>,
+    ) -> bool {
+        let Some(entry) = self
+            .entries_in_view(visible.start, visible.len())
+            .iter()
+            .find(|entry| entry.member_ids.contains(&id))
+        else {
+            return false;
+        };
+        let mut found = false;
+        for (index, line) in entry.lines.iter().enumerate() {
+            if line.anchor_entry_id == id
+                && anchor_region_matches(line.painted.anchor, ContentRegion::ToolDisplay)
+            {
+                if !visible.contains(&(entry.start_line + index)) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
     }
 
     pub(crate) fn running_tool_in_view(&self, offset: usize, height: usize) -> bool {
@@ -2750,6 +2796,263 @@ mod tests {
         );
     }
 
+    fn live_retry(path: &str) -> TranscriptModel {
+        let mut edit = crate::tui::render::retry_edit_display();
+        edit.path = path.into();
+        live_edit(edit)
+    }
+
+    fn live_edit(edit: tools::EditDisplay) -> TranscriptModel {
+        let path = edit.path.as_str();
+        let mut model = TranscriptModel::default();
+        for event in [
+            SessionEvent::ToolStarted {
+                call_id: "retry".into(),
+                name: "edit_file".into(),
+                summary: path.into(),
+                display: None,
+            },
+            SessionEvent::ToolFinished {
+                call_id: "retry".into(),
+                name: "edit_file".into(),
+                ok: true,
+                outcome: InvocationOutcome::Succeeded,
+                summary: path.into(),
+                preview: format!("updated {path}"),
+                preview_truncated: false,
+                display: Some(ToolDisplayData::Edit(edit)),
+            },
+        ] {
+            model.apply_event(&event, now(), tick());
+        }
+        model
+    }
+
+    fn retry_selection(cache: &ScrollbackCache) -> TextSelection {
+        let rows = cache.visible_painted(0, cache.total_lines());
+        let first = rows
+            .iter()
+            .position(|l| flatten(l).contains("c >= 400"))
+            .unwrap();
+        let last = rows
+            .iter()
+            .rposition(|l| flatten(l).ends_with('}'))
+            .unwrap();
+        TextSelection {
+            anchor: cache.text_point(first, 0, false).unwrap(),
+            head: cache.text_point(last, usize::MAX, false).unwrap(),
+        }
+    }
+
+    #[test]
+    fn records_5b_copy_trailing_spaces_across_gutter_transition() {
+        let source = format!("{}  ", "a".repeat(55));
+        let mut edit = crate::tui::render::retry_edit_display();
+        edit.path = "notes.md".into();
+        edit.additions = 1;
+        edit.deletions = 0;
+        edit.hunks = vec![tools::DiffHunk {
+            header: "@@ -0,0 +1 @@".into(),
+            lines: vec![tools::DiffLine {
+                kind: tools::DiffLineKind::Insert,
+                old_line: None,
+                new_line: Some(1),
+                text: source.clone(),
+            }],
+        }];
+        let mut model = live_edit(edit);
+        model.set_collapsed(model.entries()[0].id(), false);
+        let mut cache = ScrollbackCache::new();
+        for width in [63, 64, 65] {
+            cache.sync(&model, width);
+            let rows = cache.visible_painted(0, cache.total_lines());
+            let first = rows
+                .iter()
+                .position(|r| flatten(r).contains("aaaa"))
+                .unwrap();
+            let row = cache.selectable_line(first).unwrap();
+            let start = cache
+                .text_point(
+                    first,
+                    row.display_start + row.text.find("aaaa").unwrap(),
+                    true,
+                )
+                .unwrap();
+            let end = (first..rows.len())
+                .rev()
+                .find_map(|line| cache.text_point(line, usize::MAX, false))
+                .unwrap();
+            for (anchor, head) in [(start, end), (end, start)] {
+                assert_eq!(
+                    cache
+                        .selected_text(TextSelection { anchor, head })
+                        .as_deref(),
+                    Some(source.as_str()),
+                    "width {width}, {anchor:?} to {head:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn records_5b_fold_invalidates_header_drag_when_copy_changes() {
+        let mut model = live_retry("src/http/retry.rs");
+        let id = model.entries()[0].id();
+        let mut cache = ScrollbackCache::new();
+        model.set_collapsed(id, false);
+        cache.sync(&model, 76);
+        let header = cache.selectable_line(0).unwrap().clone();
+        let anchor = cache.text_point(0, 0, false).unwrap();
+        let head = cache.text_point(0, usize::MAX, false).unwrap();
+        let selection = TextSelection { anchor, head };
+        assert_eq!(
+            cache.selected_text(selection).unwrap(),
+            "Edit  src/http/retry.rs"
+        );
+
+        model.set_collapsed(id, true);
+        cache.sync(&model, 76);
+        assert_eq!(cache.selectable_line(0), Some(&header));
+        assert_eq!(
+            cache.selected_text(selection).unwrap(),
+            "Edit  src/http/retry.rs  +2/-1"
+        );
+        assert!(!cache.unchanged(head));
+    }
+
+    #[test]
+    fn records_5b_copy_and_anchor() {
+        use protocol::ConversationItem;
+        let mut model = live_retry("src/http/retry.rs");
+        let original_entry = model.entries()[0].id();
+        let mut cache = ScrollbackCache::new();
+        model.set_collapsed(original_entry, true);
+        cache.sync(&model, 36);
+        let collapsed_copy = copy_line_containing(&cache, "retry.rs");
+        assert_eq!(collapsed_copy, "Edit  src/http/retry.rs  +2/-1");
+        model.set_collapsed(original_entry, false);
+        cache.sync(&model, 76);
+        let expanded_copy = copy_line_containing(&cache, "retry.rs");
+        let deleted_copy = copy_line_containing(&cache, "c >= 400");
+        let last_copy = copy_line_containing(&cache, "106   }");
+        assert_eq!(expanded_copy, "Edit  src/http/retry.rs");
+        assert_eq!(deleted_copy, "19 -     c >= 400");
+        assert_eq!(last_copy, "106   }");
+
+        let selection = retry_selection(&cache);
+        let forward_copy = cache.selected_text(selection).unwrap();
+        let reverse_copy = cache
+            .selected_text(TextSelection {
+                anchor: selection.head,
+                head: selection.anchor,
+            })
+            .unwrap();
+        assert_eq!(forward_copy, "19 -     c >= 400\n19 +     c >= 500\n20   }\n… 83 unchanged lines\n104   fn check_retry() {\n105 +     assert!(!retry(404));\n106   }");
+        assert_eq!(reverse_copy, forward_copy);
+        let inserted = selection.anchor.line + 1;
+        let row = cache.selectable_line(inserted).unwrap();
+        let select = |needle: &str| {
+            let column = row.display_start + row.text.find(needle).unwrap();
+            cache
+                .selected_text(TextSelection {
+                    anchor: TextPoint {
+                        line: inserted,
+                        column,
+                    },
+                    head: TextPoint {
+                        line: inserted,
+                        column: column + needle.len() - 1,
+                    },
+                })
+                .unwrap()
+        };
+        let code_only = select("c >= 500");
+        assert_eq!(code_only, "c >= 500");
+        assert_eq!(select("19"), "19");
+        let anchor = cache.anchor_at(inserted).unwrap();
+        cache.sync(&model, 36);
+        let resolved = cache.resolve(&model, &anchor);
+        let restored = cache.anchor_at(resolved).unwrap();
+        let resolved_entry = restored.entry_id();
+        assert_eq!(resolved_entry, original_entry);
+        assert_eq!(restored.point, anchor.point);
+        assert_eq!(
+            cache.selected_text(retry_selection(&cache)).unwrap(),
+            forward_copy
+        );
+
+        let display = ToolDisplayData::Edit(crate::tui::render::retry_edit_display());
+        let mut replay = TranscriptModel::default();
+        let call = protocol::ToolCall {
+            id: "retry".into(),
+            name: "edit_file".into(),
+            arguments: r#"{"file_path":"src/http/retry.rs","old_string":"400","new_string":"500"}"#
+                .into(),
+        };
+        let result = serde_json::from_value(serde_json::json!({
+            "type": "tool_result",
+            "tool_call_id": "retry",
+            "content": "updated src/http/retry.rs",
+            "ok": true,
+            "display": display,
+        }))
+        .unwrap();
+        replay.replace_items(&[ConversationItem::assistant("", vec![call]), result]);
+        replay.set_collapsed(replay.entries()[0].id(), false);
+        let mut cache = ScrollbackCache::new();
+        cache.sync(&replay, 76);
+        let replayed_copy = cache.selected_text(retry_selection(&cache)).unwrap();
+        assert_eq!(replayed_copy, forward_copy);
+    }
+
+    #[test]
+    fn records_5b_omit_only_visual_padding_and_extra_numbers() {
+        let mut model = live_retry("路径  名/e\u{301}  retry.rs");
+        let id = model.entries()[0].id();
+        let mut cache = ScrollbackCache::new();
+        model.set_collapsed(id, true);
+        cache.sync(&model, 76);
+        assert_eq!(
+            copy_line_containing(&cache, "retry.rs"),
+            "Edit  路径  名/e\u{301}  retry.rs  +2/-1"
+        );
+        model.set_collapsed(id, false);
+        cache.sync(&model, 76);
+        assert_eq!(
+            copy_line_containing(&cache, "retry.rs"),
+            "Edit  路径  名/e\u{301}  retry.rs"
+        );
+        let selection = retry_selection(&cache);
+        let last = selection.head.line;
+        let point = |column| TextPoint { line: last, column };
+        assert_eq!(
+            cache.selected_text(TextSelection {
+                anchor: point(2),
+                head: point(4)
+            }),
+            None
+        );
+        assert_eq!(
+            cache
+                .selected_text(TextSelection {
+                    anchor: point(5),
+                    head: point(8)
+                })
+                .as_deref(),
+            Some("106")
+        );
+        let previous = cache.text_point(last - 1, 0, false).unwrap();
+        assert_eq!(
+            cache
+                .selected_text(TextSelection {
+                    anchor: previous,
+                    head: point(4)
+                })
+                .as_deref(),
+            Some("105 +     assert!(!retry(404));")
+        );
+    }
+
     #[test]
     fn cancelled_edit_cache_hides_and_restores_structured_body() {
         let mut model = TranscriptModel::default();
@@ -3477,7 +3780,7 @@ mod tests {
                 cache
                     .visible_painted(i, 1)
                     .first()
-                    .is_some_and(|line| flatten(line).contains("… +"))
+                    .is_some_and(|line| flatten(line).contains("rows hidden"))
             })
             .expect("local hidden-lines notice");
         let (start, _) = cache.entry_span(id).unwrap();

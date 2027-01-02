@@ -1743,6 +1743,9 @@ impl PromptRig {
     pub async fn collect(&mut self) -> Vec<Value> {
         self.rig.collect().await
     }
+    pub async fn receive_frames(&mut self) {
+        self.rig.receive_frames().await;
+    }
     pub async fn close_client(&mut self) {
         self.rig.close_client().await;
     }
@@ -6248,6 +6251,11 @@ impl Observed {
         // Distinct classification lets the completed-owner control verify this
         // exact guard, even if a later continuation check also rejects it.
         if !case.before.preserves_busy_owner(&case.after) {
+            eprintln!(
+                "V2 busy fork owner changed: content_bytes={} -> {}, active={} -> {}, submits={} -> {}",
+                before.content_bytes, after.content_bytes, before.active, after.active,
+                before.submits, after.submits,
+            );
             return Err(EvidenceError::WrongEffect {
                 effect: "BusyForkOwner".into(),
                 sessions_before: before.lifecycle.sessions,

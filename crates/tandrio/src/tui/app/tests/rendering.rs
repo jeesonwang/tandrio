@@ -1803,3 +1803,93 @@ fn theme_painters_use_the_requested_theme_outside_a_draw() {
         assert_eq!(footer.spans[0].style.fg, Some(rgb(colors.accent_primary)));
     }
 }
+
+#[test]
+fn records_5c_focus_survives_paint() {
+    check_edit_focus(80, "    c", false);
+}
+
+#[test]
+fn records_5c_focus_survives_continuation_paint() {
+    check_edit_focus(40, "threshold_for_current_request_value", true);
+}
+
+fn check_edit_focus(width: u16, operand: &str, continuation: bool) {
+    let path = "src/retry.rs";
+    let mut display = view_edit_display(path, &format!("{operand} >= 500"));
+    let tools::ToolDisplayData::Edit(edit) = &mut display else {
+        unreachable!()
+    };
+    edit.hunks[0].lines[0].text = format!("{operand} >= 400");
+    for theme in [ThemePreference::Oscura, ThemePreference::Paper] {
+        let mut preview = edit_permission_preview(path);
+        preview.display = Some(display.clone());
+        let mut pending = TuiView::headless_for_test(80, 24);
+        pending.set_theme(theme);
+        pending.set_permission_card(Some(&crate::ui::PermissionCardSnapshot {
+            prompt_id: uuid::Uuid::from_u128(7),
+            name: "edit_file".into(),
+            summary: path.into(),
+            preview: Some(preview),
+            can_allow_session: false,
+            can_guide: true,
+            grant_label: None,
+        }));
+        pending.draw().unwrap();
+
+        let mut view = TuiView::headless_for_test(width, 24);
+        view.set_theme(theme);
+        view.apply_event(&SessionEvent::ToolStarted {
+            call_id: "e".into(),
+            name: "edit_file".into(),
+            summary: path.into(),
+            display: None,
+        });
+        view.apply_event(&SessionEvent::ToolFinished {
+            call_id: "e".into(),
+            name: "edit_file".into(),
+            summary: path.into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            preview: String::new(),
+            preview_truncated: false,
+            display: Some(display.clone()),
+        });
+        view.draw().unwrap();
+        for digits in ["400", "500"] {
+            let pending_digit = cell_of_text(&pending, find_row(&pending, digits).unwrap(), digits);
+            assert!(!pending_digit.modifier.contains(Modifier::UNDERLINED));
+            let y = find_row(&view, digits).unwrap();
+            let digit = cell_of_text(&view, y, digits);
+            let adjacent = cell_of_text(&view, y, ">=");
+            let rail = cell_of_text(&view, y, "│");
+            let right = view.geometry.transcript_area.right() - 1;
+            if continuation {
+                let first = cell_of_text(&view, y - 1, "threshold");
+                let colors = theme.colors();
+                let wash = if digits == "400" {
+                    colors.diff_delete_bg
+                } else {
+                    colors.diff_insert_bg
+                };
+                assert_eq!(first.bg, rgb(wash));
+                assert_eq!(adjacent.bg, first.bg);
+            }
+            assert_eq!(adjacent.bg, view.test_backend().buffer()[(right, y)].bg);
+            assert_ne!(rail.bg, adjacent.bg);
+            assert_eq!(digit.fg, pending_digit.fg);
+            assert_ne!(digit.bg, adjacent.bg);
+            assert!(digit.modifier.contains(Modifier::UNDERLINED));
+        }
+        let y = find_row(&view, "500").unwrap();
+        let x = (0..view.width)
+            .find(|&x| view.test_backend().buffer()[(x, y)].symbol() == "5")
+            .unwrap();
+        view.handle_crossterm(mouse_down(x, y));
+        view.handle_crossterm(mouse_drag(x + 2, y));
+        view.draw().unwrap();
+        assert!(view.test_backend().buffer()[(x, y)]
+            .modifier
+            .contains(Modifier::REVERSED));
+    }
+}

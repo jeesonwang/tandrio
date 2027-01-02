@@ -220,6 +220,7 @@ impl TuiView {
         }
         self.backfill_subagent_session_ids();
         self.reconcile_subagent_mirrors();
+        self.recheck_approval_entry();
         self.subagent_cancelling.retain(|id| {
             let Some(row) = self.subagents.iter().find(|row| {
                 row.status == tools::AgentStatus::Running
@@ -426,6 +427,7 @@ impl SessionView for TuiView {
                 upsert_subagent(&mut self.subagents, snapshot.clone());
                 self.backfill_subagent_session_ids();
                 self.note_subagent_unloaded(snapshot);
+                self.recheck_approval_entry();
                 self.clear_subagent_cancelling_for_snapshot(snapshot);
                 let now_local = Local::now();
                 let now_instant = Instant::now();
@@ -537,6 +539,17 @@ impl SessionView for TuiView {
         }
     }
 
+    fn set_pending_approval_count(&mut self, prompt_id: uuid::Uuid, count: usize) {
+        if let Some(card) = self
+            .permission
+            .as_mut()
+            .filter(|card| card.prompt_id == Some(prompt_id) && card.pending_count != count)
+        {
+            card.pending_count = count;
+            self.dirty = true;
+        }
+    }
+
     fn set_permission_guidance(&mut self, prompt_id: uuid::Uuid, active: bool) {
         let Some(state) = self.permission.as_ref() else {
             return;
@@ -572,6 +585,10 @@ impl SessionView for TuiView {
 
     fn permission_presented(&self) -> bool {
         self.permission_frame_drawn
+    }
+
+    fn stale_permission_hold(&self, pressed_at: Instant) -> bool {
+        self.stale_approval_input(pressed_at)
     }
 
     fn permission_resolved(&mut self, allowed: bool) {
@@ -697,6 +714,27 @@ impl SessionView for TuiView {
                 || self.transcript.running_prompt_id() != queue.running_prompt_id.as_deref())
         {
             self.queue_interrupt = None;
+        }
+        // An edit suspended behind a child must never be rebound to a
+        // replacement row or overwrite a newer version. Its stash is already
+        // the ordinary root draft, so invalidating it leaves child input alone.
+        if let Some(edit) = &self.suspended_queue_edit {
+            let old = self
+                .queued
+                .iter()
+                .find(|row| row.prompt_id == edit.prompt_id);
+            let new = queue
+                .queued
+                .iter()
+                .find(|row| row.prompt_id == edit.prompt_id);
+            if !old.zip(new).is_some_and(|(old, new)| {
+                !new.leased
+                    && old.kind == new.kind
+                    && old.text == new.text
+                    && old.image_spans == new.image_spans
+            }) {
+                self.suspended_queue_edit = None;
+            }
         }
         self.queued = queue.queued.clone();
         let new_len = self.queued.len();
@@ -1001,6 +1039,8 @@ impl SessionView for TuiView {
         self.active_parent_turn_id = None;
         self.turn_status.clear();
         self.bound_changes_parent_name = None;
+        self.suspended_queue_edit = None;
+        self.child_reading.clear();
         self.subagent_view_stack.clear();
         self.subagent_mirrors.clear();
         self.subagent_seen_resident.clear();
@@ -1462,6 +1502,7 @@ impl TuiView {
         let mut state = PermissionCardState::new(name, summary);
         state.focus = focus;
         state.prompt_id = prompt_id;
+        state.root_session_id.clone_from(&self.root_session_id);
         state.can_allow_session = can_allow_session;
         state.can_guide = can_guide;
         state.grant_label = grant_label;
@@ -1482,6 +1523,9 @@ impl TuiView {
             state.requirement = preview.requirement;
             state.source_agent_id = source_agent.clone();
             state.source_agent_path = preview.source_agent_path.clone();
+            state
+                .source_session_id
+                .clone_from(&preview.source_session_id);
             state.classifier_reason = preview
                 .classifier_reason
                 .as_deref()
@@ -1515,6 +1559,28 @@ impl TuiView {
                     // Child mirrors receive the prepared call, not the diff from
                     // preflight. Render the latter once for this prompt only.
                     state.inline_edit = crate::tui::tool_renderers::edit_lines(edit);
+                    if source_agent.is_none() {
+                        // Only this exact root preflight may replace the inline copy on return.
+                        state.root_edit_entry =
+                            self.transcript
+                                .entries()
+                                .iter()
+                                .rev()
+                                .find_map(|entry| match entry {
+                                    TranscriptEntry::Tool {
+                                        id,
+                                        call_id: Some(call),
+                                        display,
+                                        status: ToolStatus::AwaitingApproval,
+                                        ..
+                                    } if call == &preview.call_id
+                                        && display == &preview.display =>
+                                    {
+                                        Some(*id)
+                                    }
+                                    _ => None,
+                                });
+                    }
                 }
             }
         } else {

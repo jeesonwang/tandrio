@@ -75,6 +75,99 @@ fn todos(v: &mut TuiView) {
 }
 
 #[test]
+fn records_5b_resize_round_trip() {
+    let mut v = view(80, 24);
+    v.set_subagents(&[running_agent("Inspect tests")]);
+    let path = "src/http/retry.rs";
+    let mut display = view_edit_display(path, "first");
+    let ToolDisplayData::Edit(edit) = &mut display else {
+        unreachable!()
+    };
+    edit.hunks[0]
+        .lines
+        .extend((2..=120).map(|n| tools::DiffLine {
+            old_line: Some(n),
+            new_line: Some(n),
+            kind: tools::DiffLineKind::Context,
+            text: if n == 31 {
+                "中文".repeat(35)
+            } else {
+                format!("source_{n}")
+            },
+        }));
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "edit".into(),
+        name: "edit_file".into(),
+        summary: path.into(),
+        display: None,
+    });
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "edit".into(),
+        name: "edit_file".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: path.into(),
+        preview: String::new(),
+        preview_truncated: false,
+        display: Some(display),
+    });
+    v.draw().unwrap();
+    let id = tool_id(&v, "edit");
+    let selected_target = Some(InteractionTarget::Member(id));
+    v.focus = Focus::Scrollback;
+    v.selection = selected_target;
+    v.follow = false;
+    v.seen_revision = v.transcript.content_revision();
+    v.scroll = v
+        .scrollback
+        .visible_painted(0, v.scrollback.total_lines())
+        .iter()
+        .position(|line| line.visual_text().ends_with("source_42"))
+        .unwrap();
+    v.anchor = v.scrollback.anchor_at(v.scroll);
+    let offset = |v: &TuiView| {
+        let anchor = v.scrollback.anchor_at(v.scroll).unwrap();
+        assert_eq!(anchor.entry_id(), id);
+        let AnchorPoint::Content {
+            region: crate::tui::ContentRegion::ToolDisplay,
+            source_offset,
+        } = anchor.point
+        else {
+            panic!("{anchor:?}")
+        };
+        source_offset
+    };
+    let pinned_source_offset = offset(&v);
+    for (w, h) in SIZES.into_iter().chain(SIZES.into_iter().rev()) {
+        resize_view(&mut v, w, h);
+        assert_no_horizontal_overflow(&v);
+        assert_eq!(v.selection, selected_target);
+        assert!(!v.follow);
+        let restored_source_offset = offset(&v);
+        assert_eq!(restored_source_offset, pinned_source_offset);
+        let net_width = v.geometry.transcript_area.width;
+        assert_eq!(net_width < v.geometry.footer_area.width, w >= 78);
+        let expected_gutter = if net_width >= 64 {
+            "│  42  42   "
+        } else {
+            "│  42   "
+        };
+        let row = v.scrollback.visible_painted(v.scroll, 1)[0].visual_text();
+        let actual_gutter = row.strip_suffix("source_42").unwrap();
+        assert_eq!(actual_gutter, expected_gutter);
+        assert!(buffer_has(&v, &row));
+    }
+    for (key, expanded) in [(KeyCode::Left, false), (KeyCode::Right, true)] {
+        v.handle_crossterm(key_code(key));
+        v.draw().unwrap();
+        assert_no_horizontal_overflow(&v);
+        assert_eq!(v.selection, selected_target);
+        assert_eq!(painted_has(&v, "source_42"), expanded);
+        assert!(!v.follow);
+    }
+}
+
+#[test]
 fn selected_command_and_user_timestamp_have_readable_contrast() {
     let mut v = view(100, 28);
     v.set_show_timestamps(ShowTimestamps::On);
@@ -133,7 +226,7 @@ fn idle_commands_and_model_picker() {
     assert!(!v.modal_overlay_open());
 }
 
-fn completed_reply_with_todos() -> TuiView {
+pub(super) fn completed_reply_with_todos() -> TuiView {
     let mut v = view(120, 36);
     let start = Instant::now();
     v.echo_user("规划任务");
@@ -162,6 +255,89 @@ fn completed_reply_with_todos() -> TuiView {
         start + Duration::from_secs(2),
     );
     v
+}
+
+#[test]
+fn rail7c_layout_round_trip() {
+    let mut v = completed_reply_with_todos();
+    let draft = "draft";
+    v.set_input(draft);
+    for (width, height) in SIZES.into_iter().chain(SIZES.into_iter().rev().skip(1)) {
+        resize_view(&mut v, width, height);
+        assert_no_horizontal_overflow(&v);
+        assert_eq!(v.input.buffer(), draft);
+        assert!(matches!(v.focus, Focus::Input));
+        assert_eq!(!v.geometry.rail_area.is_empty(), width >= 78);
+        let area = v.geometry.todo_list_area;
+        if width <= 55 {
+            assert_eq!(area.height, 1);
+            assert_eq!(v.todo_scroll, 1);
+            let buf = v.test_backend().buffer();
+            let mut x = area.x;
+            let mut row = String::new();
+            while x < area.right() {
+                let symbol = buf[(x, area.y)].symbol();
+                row.push_str(symbol);
+                x += symbol.width().max(1) as u16;
+            }
+            assert!(
+                row.starts_with("▶ 提取问候语函数") && row.ends_with(" Todos 1/3"),
+                "{row:?}"
+            );
+        } else {
+            assert_eq!(area.height, 5);
+            assert_eq!(v.todo_scroll, 0);
+            assert!(buffer_row_in(&v, area, area.y).contains("≡ Todos 1/3"));
+        }
+    }
+    for height in [6, 7] {
+        resize_view(&mut v, 20, height);
+        assert_no_horizontal_overflow(&v);
+        assert_eq!(v.input.buffer(), draft);
+        assert_eq!(v.test_backend().buffer().area().height, height);
+        let area = v.geometry.todo_list_area;
+        assert!(area.height <= 1);
+        if !area.is_empty() {
+            assert!(buffer_row_in(&v, area, area.y).ends_with("Todos 1/3"));
+        }
+    }
+    // Zero-height frames skip painting and retain the previous geometry.
+    resize_view(&mut v, 20, 0);
+    assert!(v.test_backend().buffer().content.is_empty());
+    resize_view(&mut v, 78, 24);
+    assert_eq!(v.input.buffer(), draft);
+    assert_eq!(v.geometry.todo_list_area.height, 5);
+    v.clear_todos();
+    v.draw().unwrap();
+    assert!(v.geometry.todo_list_area.is_empty());
+    assert!(!buffer_has(&v, "Todos"));
+}
+
+#[test]
+fn rail7c_retry_stays_manual() {
+    let toggle = || key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    let mut v = completed_reply_with_todos();
+    resize_view(&mut v, 55, 11);
+    let draft = "one\ntwo\nthree\nfour\nfive";
+    v.set_input(draft);
+    v.draw().unwrap();
+    v.handle_crossterm(toggle());
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Resize to expand todos"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(v.todo_expanded_for_reply.is_none());
+    resize_view(&mut v, 55, 14);
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+    assert_eq!(v.input.buffer(), draft);
+    v.clear_input();
+    v.draw().unwrap();
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+    v.handle_crossterm(toggle());
+    v.draw().unwrap();
+    assert!(v.geometry.todo_list_area.height >= 3);
 }
 
 #[test]
@@ -373,6 +549,93 @@ fn completed_reply_with_todos_across_the_rail_breakpoint() {
     assert!(buffer_has(&v, "Check the result"));
 }
 
+fn assert_project_status_row(v: &TuiView) {
+    let w = v.width;
+    if w >= 39 {
+        assert!(v.geometry.footer_area.height >= 2, "width {w}");
+    }
+    if v.geometry.footer_area.height < 2 {
+        assert_eq!(v.geometry.footer_area.height, 1);
+        assert_eq!(footer_row(v), v.geometry.footer_area.y);
+        return;
+    }
+    let row = visual_buffer_row(v, status_footer_row(v));
+    match w {
+        39 => assert_eq!(row.trim_end(), " Qwen3-Coder-30B-… · 7K/131K · tandrio"),
+        40 => assert_eq!(row.trim_end(), "  Qwen3-Coder-30B… · 7K/131K · tandrio"),
+        55 => assert_eq!(
+            row.trim_end(),
+            "  Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · tandrio"
+        ),
+        77.. => assert_eq!(
+            row.trim_end(),
+            "  Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · /work/projects/tandrio"
+        ),
+        _ => assert!(row.trim_end().width() <= usize::from(w)),
+    }
+}
+
+#[test]
+fn project_status_initial_40_columns() {
+    let mut v = view(40, 12);
+    v.draw().unwrap();
+    assert_project_status_row(&v);
+}
+
+#[test]
+fn project_status_initial_55_columns() {
+    let mut v = view(55, 14);
+    v.draw().unwrap();
+    assert_project_status_row(&v);
+}
+
+#[test]
+fn project_status_resize_round_trip() {
+    let draft = "补充测试";
+    let prepare = |v: &mut TuiView| {
+        todos(v);
+        v.handle_crossterm(Event::Paste(draft.into()));
+    };
+    let mut v = view(80, 24);
+    prepare(&mut v);
+    v.draw().unwrap();
+    let sizes = [
+        (20, 6),
+        (39, 12),
+        (40, 12),
+        (55, 14),
+        (77, 24),
+        (78, 24),
+        (80, 24),
+        (120, 36),
+    ];
+    for (w, h) in sizes.into_iter().chain(sizes.into_iter().rev().skip(1)) {
+        resize_view(&mut v, w, h);
+        let mut control = view(w, h);
+        control.cwd_disp.clear();
+        prepare(&mut control);
+        control.draw().unwrap();
+
+        assert_no_horizontal_overflow(&v);
+        assert_eq!(v.geometry.input_area, control.geometry.input_area);
+        assert_eq!(v.geometry.footer_area, control.geometry.footer_area);
+        assert_eq!(v.geometry.transcript_area, control.geometry.transcript_area);
+        assert_eq!(v.geometry.rail_area, control.geometry.rail_area);
+        assert_eq!(v.geometry.rail_area.width > 0, w >= 78);
+        assert_eq!(
+            buffer_row(&v, footer_row(&v)),
+            buffer_row(&control, footer_row(&control))
+        );
+        assert_eq!(v.cwd_disp, "/work/projects/tandrio");
+        assert_eq!(v.input_text(), draft);
+        let inner = v.geometry.input_area.inner(Margin::new(1, 1));
+        let y = find_visual_row(&v, draft).expect("draft line");
+        v.test_backend_mut()
+            .assert_cursor_position(Position::new(inner.x + 2 + draft.width() as u16, y));
+        assert_project_status_row(&v);
+    }
+}
+
 #[test]
 fn streaming_queue_and_agent_keep_the_draft_across_resizes() {
     let mut v = view(80, 24);
@@ -465,10 +728,7 @@ pub(super) fn long_edit_review() -> TuiView {
     edit_review_with_lines(approval("edit_file", false))
 }
 
-fn edit_review_with_lines(mut card: PermissionCardSnapshot) -> TuiView {
-    let mut v = view(80, 24);
-    v.echo_user("Review the replacement");
-    v.begin_turn();
+fn add_edit_lines(card: &mut PermissionCardSnapshot) {
     let Some(ToolDisplayData::Edit(edit)) = card.preview.as_mut().unwrap().display.as_mut() else {
         unreachable!();
     };
@@ -481,6 +741,13 @@ fn edit_review_with_lines(mut card: PermissionCardSnapshot) -> TuiView {
             kind: tools::DiffLineKind::Insert,
             text: format!("added_line_{i:02}"),
         }));
+}
+
+fn edit_review_with_lines(mut card: PermissionCardSnapshot) -> TuiView {
+    let mut v = view(80, 24);
+    v.echo_user("Review the replacement");
+    v.begin_turn();
+    add_edit_lines(&mut card);
     v.set_permission_card(Some(&card));
     v.draw().unwrap();
     v
@@ -518,8 +785,8 @@ fn edit_review_distinguishes_a_literal_final_question_mark_from_the_prompt() {
         v.handle_crossterm(key_code(KeyCode::PageDown));
         v.draw().unwrap();
         if !suffix.is_empty() {
-            assert!(card_has(&v, "[-] 1. Allow once"), "{}", v.test_backend());
-            assert_eq!(v.handle_crossterm(key('a')), None);
+            assert!(card_has(&v, "(●) 1. Allow once"), "{}", v.test_backend());
+            assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
             v.handle_crossterm(key_code(KeyCode::PageDown));
             assert_eq!(v.handle_crossterm(key('y')), None);
             v.draw().unwrap();
@@ -615,7 +882,7 @@ fn wrapped_edit_paths_keep_spaces_visible_before_approval() {
             }
             assert_no_horizontal_overflow(&v);
             if index + 1 < expected.len() {
-                assert_eq!(v.handle_crossterm(key('y')), None);
+                assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
                 v.handle_crossterm(key_code(KeyCode::PageDown));
                 assert_eq!(v.handle_crossterm(key('a')), None);
                 v.draw().unwrap();
@@ -626,7 +893,7 @@ fn wrapped_edit_paths_keep_spaces_visible_before_approval() {
 }
 
 #[test]
-fn edit_review_requires_painted_filename_pages_after_reflow() {
+fn edit_path_stays_pageable_and_actionable_after_reflow() {
     let name = format!("{}Z", "x".repeat(47));
     let path = format!("{}/{name}", "d".repeat(30));
     let card = session_edit(&path);
@@ -647,20 +914,13 @@ fn edit_review_requires_painted_filename_pages_after_reflow() {
             v.test_backend_mut().resize(55, 14);
             v.draw().unwrap();
         }
-        assert!(card_has(&v, "PgDn review"), "{}", v.test_backend());
-        assert!(card_has(&v, "[-] 1. Allow once"));
-        for event in [key_enter(), key('1'), key('y'), key('a'), key('c')] {
-            assert_eq!(v.handle_crossterm(event), None);
-        }
-        // Batched paging must not skip an unpainted filename fragment.
-        for _ in 0..3 {
+        assert!(card_has(&v, "(●) 1. Allow once"));
+        assert_permission_action(&mut v, key_enter(), PermissionAction::AllowOnce);
+        assert_permission_action(&mut v, key('a'), PermissionAction::AllowSession);
+        // Repeated PageDown is not limited to the prefix painted so far.
+        for _ in 0..2 {
             v.handle_crossterm(key_code(KeyCode::PageDown));
         }
-        v.draw().unwrap();
-        assert!(card_has(&v, &"x".repeat(47)), "{}", v.test_backend());
-        assert_eq!(v.handle_crossterm(key('a')), None);
-        v.handle_crossterm(key_code(KeyCode::PageDown));
-        assert_eq!(v.handle_crossterm(key('a')), None);
         v.draw().unwrap();
         assert!(card_has(&v, "Z?"));
         assert_eq!(
@@ -721,7 +981,7 @@ fn edit_review_can_revisit_the_path_without_moving_the_diff() {
             v.test_backend()
         );
         assert_eq!(v.scroll, bottom);
-        assert_eq!(v.handle_crossterm(key('a')), None);
+        assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
         v.handle_crossterm(page(false));
         assert_eq!(v.handle_crossterm(key('y')), None);
         v.draw().unwrap();
@@ -758,10 +1018,10 @@ fn page_up_at_the_start_of_an_edit_path_pages_the_diff_without_approving() {
     page(&mut v, KeyCode::PageUp);
     assert_eq!(v.scroll, bottom - step);
     assert!(card_has(&v, "Allow Edit to reports/"));
-    assert!(card_has(&v, "[-] 1. Allow once"));
-    assert_eq!(v.handle_crossterm(key('a')), None);
+    assert!(card_has(&v, "(●) 1. Allow once"));
+    assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
     page(&mut v, KeyCode::PageDown);
-    assert_eq!(v.handle_crossterm(key('y')), None);
+    assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
     page(&mut v, KeyCode::PageDown);
     assert!(card_has(&v, "Z?") && card_has(&v, "(●) 1. Allow once"));
     assert_eq!(v.scroll, bottom - step);
@@ -770,7 +1030,7 @@ fn page_up_at_the_start_of_an_edit_path_pages_the_diff_without_approving() {
 }
 
 #[test]
-fn long_edit_path_must_reach_the_filename_before_approval() {
+fn long_edit_path_can_be_approved_before_the_filename_page() {
     let path = "reports/project-very-long-path-to-reproducing-the-problem/actual-target-file.txt";
     for session in [true, false] {
         let mut card = approval("edit_file", session);
@@ -794,15 +1054,10 @@ fn long_edit_path_must_reach_the_filename_before_approval() {
                 break;
             }
             saw_directory |= card_has(&v, "reports/");
-            assert!(card_has(&v, "PgDn review"), "{}", v.test_backend());
-            assert!(card_has(&v, "[-] 1. Allow once"));
-            for event in [key_enter(), key('1'), key('y'), key('a'), key('c')] {
-                assert_eq!(v.handle_crossterm(event), None);
-            }
-            let area = v.geometry.card_layout.as_ref().unwrap().footer;
-            for _ in 0..2 {
-                assert_eq!(v.handle_crossterm(mouse_down(area.x, area.y)), None);
-                assert_eq!(v.handle_crossterm(mouse_up(area.x, area.y)), None);
+            assert!(card_has(&v, "(●) 1. Allow once"), "{}", v.test_backend());
+            assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+            if !session {
+                assert_eq!(v.handle_crossterm(key('a')), None);
             }
             assert_eq!(v.handle_crossterm(key_code(KeyCode::PageDown)), None);
             assert_eq!(v.handle_crossterm(key('y')), None, "unpainted page");
@@ -919,11 +1174,11 @@ fn delegated_edit_pages_keep_the_diff_and_target_bound_to_the_prompt() {
                 seen.push(needle);
             }
         }
-        if card_has(&v, "(●) 1. Allow once") {
+        assert!(card_has(&v, "(●) 1. Allow once"));
+        assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+        if card_has(&v, "Allow Edit to src/main.rs?") {
             break;
         }
-        assert_eq!(v.handle_crossterm(key('a')), None);
-        assert!(card_has(&v, "PgDn review"), "{}", v.test_backend());
         v.handle_crossterm(key_code(KeyCode::PageDown));
         assert_eq!(v.handle_crossterm(key('y')), None);
         v.draw().unwrap();
@@ -948,7 +1203,7 @@ fn delegated_edit_pages_keep_the_diff_and_target_bound_to_the_prompt() {
     v.handle_crossterm(key_code(KeyCode::PageUp));
     v.draw().unwrap();
     assert!(card_has(&v, "1 + new_value"));
-    assert_eq!(v.handle_crossterm(key('a')), None);
+    assert_permission_action(&mut v, key('a'), PermissionAction::AllowSession);
     v.permission_resolved(false);
     v.draw().unwrap();
     assert!(!buffer_has(&v, "new_value"));
@@ -966,11 +1221,11 @@ fn edit_review_does_not_hide_a_distinct_session_target_inside_a_longer_name() {
         "{}",
         v.test_backend()
     );
-    assert_eq!(v.handle_crossterm(key('a')), None);
+    assert_permission_action(&mut v, key('a'), PermissionAction::AllowSession);
     v.handle_crossterm(key_code(KeyCode::PageDown));
     v.draw().unwrap();
     assert!(card_has(&v, "Allow Edit to report final.txt?"));
-    assert!(card_has(&v, "(●) 1. Allow once"));
+    assert!(card_has(&v, "(●) 2. Allow for this session"));
 }
 
 #[test]
@@ -988,11 +1243,11 @@ fn edit_session_scope_preserves_spaces_at_its_own_wrap_boundary() {
     let (area, lines) = permission_overlay::selectable_lines(&v).unwrap();
     let y = v.geometry.card_layout.as_ref().unwrap().body.y;
     assert_eq!(lines[usize::from(y - area.y)].as_ref().unwrap().text, " Z");
-    assert_eq!(v.handle_crossterm(key('a')), None);
+    assert_permission_action(&mut v, key('a'), PermissionAction::AllowSession);
     v.handle_crossterm(key_code(KeyCode::PageDown));
     v.draw().unwrap();
     assert!(card_has(&v, "Allow Edit to alias.txt?"));
-    assert!(card_has(&v, "(●) 1. Allow once"));
+    assert!(card_has(&v, "(●) 2. Allow for this session"));
 }
 
 #[test]
@@ -1079,7 +1334,7 @@ fn pending_edit_keeps_changed_lines_above_the_card_with_todos() {
                     buffer_blob(&v)
                 );
             }
-            assert!(card_has(&v, "Allow Edit to src/main.rs?") || card_has(&v, "PgDn review"));
+            assert!(card_has(&v, "(●) 1. Allow once"), "{}", v.test_backend());
             assert!(card_has(&v, "Deny"));
         }
         v.permission_resolved(false);
@@ -1412,32 +1667,31 @@ fn displayed_numbers_shortcuts_and_mouse_agree_on_each_approval_action() {
 }
 
 #[test]
-fn approval_options_match_the_visible_review_context() {
+fn approval_options_stay_active_when_the_command_is_below_the_fold() {
     let mut v = view(55, 14);
     let card = approval("bash", false);
     v.begin_turn();
     v.set_permission_card(Some(&card));
     v.draw().unwrap();
-    assert!(card_has(&v, "PgDn review"), "{}", v.test_backend());
-    assert!(card_has(&v, "[-] 1. Allow once"), "{}", v.test_backend());
+    assert!(!card_has(&v, "printf approval-probe"));
+    assert!(card_has(&v, "(●) 1. Allow once"));
     assert!(card_has(&v, "(○) 2. Deny"));
-    assert!(card_has(&v, "[-] 3. Deny and tell"));
+    assert!(card_has(&v, "(○) 3. Deny and tell"));
     let y = find_row(&v, "Allow once").unwrap();
     let x = v.geometry.card_layout.as_ref().unwrap().footer.x + 7;
     v.handle_crossterm(mouse_move(x, y));
     v.draw().unwrap();
     let cell = cell_of_text(&v, y, "Allow once");
-    assert_eq!(cell.bg, rgb(v.theme.colors().permission_bg));
-    assert_eq!(cell.fg, rgb(v.theme.colors().muted));
-    for _ in 0..2 {
-        assert_eq!(v.handle_crossterm(mouse_down(x, y)), None);
-        assert_eq!(v.handle_crossterm(mouse_up(x, y)), None);
-    }
+    assert_ne!(cell.fg, rgb(v.theme.colors().muted));
+    assert_eq!(v.handle_crossterm(mouse_down(x, y)), None);
+    assert_eq!(v.handle_crossterm(mouse_up(x, y)), None);
+    assert_eq!(v.handle_crossterm(mouse_down(x, y)), None);
+    assert_permission_action(&mut v, mouse_up(x, y), PermissionAction::AllowOnce);
     for _ in 0..8 {
-        if !card_has(&v, "PgDn review") {
+        if card_has(&v, "printf approval-probe") {
             break;
         }
-        assert_eq!(v.handle_crossterm(key_enter()), None);
+        assert_permission_action(&mut v, key_enter(), PermissionAction::AllowOnce);
         assert_eq!(v.handle_crossterm(key_code(KeyCode::PageDown)), None);
         assert_eq!(v.handle_crossterm(key('y')), None);
         v.draw().unwrap();
@@ -1458,7 +1712,7 @@ fn approval_options_match_the_visible_review_context() {
 }
 
 #[test]
-fn resize_preserves_draft_and_blocks_blind_approval_until_reviewed() {
+fn resize_preserves_draft_and_blocks_approval_only_when_content_cannot_fit() {
     for tool in ["edit_file", "bash"] {
         for session in [false, true] {
             let mut v = view(120, 36);
@@ -1473,14 +1727,15 @@ fn resize_preserves_draft_and_blocks_blind_approval_until_reviewed() {
             v.draw().unwrap();
             resize_view(&mut v, 40, 12);
             assert!(buffer_has(&v, "Esc deny"), "{}", v.test_backend());
-            assert!(card_has(&v, "[-] 1. Allow once"), "{}", v.test_backend());
-            if session {
-                assert!(card_has(&v, "[-] 2. Allow for"), "{}", v.test_backend());
+            if card_has(&v, "Resize") {
+                assert!(card_has(&v, "[-] 1. Allow once"), "{}", v.test_backend());
+                for ch in ['1', 'y', 'a', 'c'] {
+                    assert_eq!(v.handle_crossterm(key(ch)), None);
+                }
+                assert_eq!(v.handle_crossterm(key_enter()), None);
+            } else {
+                assert_permission_action(&mut v, key_enter(), PermissionAction::AllowOnce);
             }
-            for ch in ['1', 'y', 'a', 'c'] {
-                assert_eq!(v.handle_crossterm(key(ch)), None, "{}", v.test_backend());
-            }
-            assert_eq!(v.handle_crossterm(key_enter()), None);
             resize_view(&mut v, 120, 36);
             assert!(buffer_has(
                 &v,
@@ -1536,4 +1791,294 @@ fn theme_changes_repaint_the_live_diff_and_selected_approval() {
             }
         }
     }
+}
+
+fn assert_permission_action(v: &mut TuiView, event: Event, action: PermissionAction) {
+    let prompt_id = v.permission.as_ref().unwrap().prompt_id.unwrap();
+    assert_eq!(
+        v.handle_crossterm(event),
+        Some(InputEvent::PermissionAction { prompt_id, action }),
+        "{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn approval_long_command_is_actionable_before_paging_and_still_readable() {
+    let mut card = approval("bash", true);
+    let command = format!("printf '{}END_OF_COMMAND'", "abcdefgh ".repeat(130));
+    card.preview.as_mut().unwrap().display =
+        Some(ToolDisplayData::Execute(tools::ExecuteDisplay {
+            command,
+            task_id: None,
+            terminal_id: None,
+        }));
+    card.preview.as_mut().unwrap().classifier_reason = Some("Check this operation. ".repeat(18));
+    let mut v = view(55, 14);
+    v.set_permission_card(Some(&card));
+    v.draw().unwrap();
+    assert!(!card_has(&v, "END_OF_COMMAND"));
+    assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+    assert_permission_action(&mut v, key('a'), PermissionAction::AllowSession);
+    assert_permission_action(&mut v, key('1'), PermissionAction::AllowOnce);
+    assert_permission_action(&mut v, key('2'), PermissionAction::AllowSession);
+    assert_permission_action(&mut v, key('c'), PermissionAction::EditGuidance);
+    assert!(!card_has(&v, "PgDn review") && !card_has(&v, "[-]"));
+    for _ in 0..64 {
+        if card_has(&v, "END_OF_COMMAND") {
+            break;
+        }
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+    }
+    assert!(card_has(&v, "END_OF_COMMAND"), "{}", v.test_backend());
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    v.draw().unwrap();
+    assert!(!card_has(&v, "PgUp review"));
+    assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+}
+
+#[test]
+fn rail7b2_f6_preserves_paging_and_immediate_actions() {
+    use super::subagents::{answer_key, approval_ask, approval_view, paint_approval};
+    use crate::session_ui::queue_permission_ask;
+    for edit in [true, false] {
+        let mut rt = crate::session_ui_tests::test_runtime();
+        let mut v = approval_view(80, 24, None);
+        let (mut ask, mut rx) = approval_ask(Some("reviewer"));
+        if edit {
+            let mut card = approval("edit_file", true);
+            add_edit_lines(&mut card);
+            ask.name = card.name;
+            ask.preview.as_mut().unwrap().display = card.preview.unwrap().display;
+            ask.grant = Some(tools::PermissionGrant::Path {
+                tool: ask.name.clone(),
+                path: "src/main.rs".into(),
+            });
+        } else {
+            ask.preview.as_mut().unwrap().display =
+                Some(ToolDisplayData::Execute(tools::ExecuteDisplay {
+                    command: "echo checking ; ".repeat(180),
+                    task_id: None,
+                    terminal_id: None,
+                }));
+            ask.summary = "long command description ".repeat(12);
+        }
+        queue_permission_ask(&mut rt, &mut v, ask);
+        paint_approval(&rt, &mut v);
+        if !edit {
+            v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+            v.draw().unwrap();
+        }
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        paint_approval(&rt, &mut v);
+        let offset = v.permission.as_ref().unwrap().body_scroll;
+        assert!(offset > 0);
+        let (pending, _pending_rx) = approval_ask(None);
+        queue_permission_ask(&mut rt, &mut v, pending);
+        paint_approval(&rt, &mut v);
+        assert_eq!(v.permission.as_ref().unwrap().body_scroll, offset);
+        let old = Instant::now();
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
+        assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
+        assert!(!v.permission_frame_drawn);
+        assert!(v.permission_press.is_none() && v.last_permission_click.is_none());
+        for event in [
+            key('y'),
+            key('a'),
+            key('n'),
+            key_enter(),
+            key_code(KeyCode::Esc),
+        ] {
+            assert_eq!(v.handle_crossterm(event), None);
+        }
+        paint_approval(&rt, &mut v);
+        assert_eq!(v.handle_crossterm_at(key('y'), old), None);
+        assert_eq!(v.permission.as_ref().unwrap().body_scroll, offset);
+        assert!(!card_has(&v, "PgDn review") && !card_has(&v, "[-]"));
+        assert!(!buffer_has(&v, "F6"));
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
+        assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
+        assert_eq!(v.permission.as_ref().unwrap().body_scroll, offset);
+        assert_permission_action(&mut v, key_enter(), PermissionAction::AllowOnce);
+        assert_permission_action(&mut v, key('n'), PermissionAction::Deny);
+        assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+        answer_key(&mut rt, &mut v, key('y'));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            tools::ApprovalReply::Decision(tools::PermissionDecision::Allow)
+        );
+    }
+}
+
+#[test]
+fn rail7b2_root_edit_single_preview() {
+    for (scrolled, collapsed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut v = super::subagents::approval_view(120, 36, None);
+        if collapsed {
+            v.transcript.set_run_edit_cards(RunEditCards::Collapsed);
+        }
+        if scrolled {
+            for i in 0..50 {
+                v.echo_user(&format!("earlier message {i}"));
+            }
+            v.draw().unwrap();
+            v.scroll_by(-1_000);
+            v.draw().unwrap();
+            assert!(!v.follow && buffer_has(&v, "earlier message 0"));
+        }
+        v.open_live_subagent("/root/b".into());
+        let card = approval("edit_file", true);
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        assert_eq!(buffer_text(&v).matches("1 + new_value").count(), 1);
+        let child_frame = Instant::now();
+        v.handle_crossterm(key_code(KeyCode::F(6)));
+        assert_eq!(v.active_subagent_path(), None);
+        assert_eq!(v.handle_crossterm(key('y')), None);
+        v.draw().unwrap();
+        assert_eq!(v.handle_crossterm_at(key('y'), child_frame), None);
+        if scrolled {
+            assert!(!v.follow && buffer_has(&v, "earlier message 0"));
+        }
+        let id = v.permission.as_ref().unwrap().root_edit_entry.unwrap();
+        assert!(matches!(
+            v.transcript.entry(id),
+            Some(TranscriptEntry::Tool { collapsed: actual, .. }) if *actual == collapsed
+        ));
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        assert_eq!(
+            (body.y..body.bottom()).any(|y| buffer_row(&v, y).contains("1 + new_value")),
+            collapsed || scrolled,
+            "only a fully visible transcript can replace the inline diff"
+        );
+        if scrolled && !collapsed {
+            // A short diff can move between the two surfaces. Neither surface
+            // inherits an approval key captured while the other was visible.
+            let inline = Instant::now();
+            for _ in 0..32 {
+                if !card_has(&v, "new_value") {
+                    break;
+                }
+                v.handle_crossterm(key_code(KeyCode::PageDown));
+                assert_eq!(v.handle_crossterm(key('y')), None);
+                v.draw().unwrap();
+            }
+            assert!(!card_has(&v, "new_value") && buffer_has(&v, "new_value"));
+            assert_eq!(v.handle_crossterm_at(key('y'), inline), None);
+            let transcript = Instant::now();
+            v.handle_crossterm(key_code(KeyCode::PageUp));
+            assert_eq!(v.handle_crossterm(key('y')), None);
+            v.draw().unwrap();
+            assert!(card_has(&v, "new_value"));
+            assert_eq!(v.handle_crossterm_at(key('y'), transcript), None);
+        }
+        assert_eq!(
+            buffer_text(&v).matches("1 + new_value").count(),
+            1,
+            "{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::PermissionAction {
+                prompt_id: card.prompt_id,
+                action: PermissionAction::AllowOnce,
+            })
+        );
+    }
+}
+
+#[test]
+fn rail7b2_partial_root_diff_is_pageable_without_locking_approval() {
+    let mut v = super::subagents::approval_view(80, 24, None);
+    v.open_live_subagent("/root/b".into());
+    let mut card = approval("edit_file", true);
+    add_edit_lines(&mut card);
+    v.set_permission_card(Some(&card));
+    v.draw().unwrap();
+    assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+    v.handle_crossterm(key_code(KeyCode::F(6)));
+    v.draw().unwrap();
+    assert_eq!(v.active_subagent_path(), None);
+    let area = v.geometry.transcript_area;
+    let transcript = (area.y..area.bottom())
+        .map(|y| buffer_row(&v, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        transcript.contains("added_line_24") && !transcript.contains("old_value"),
+        "{transcript}"
+    );
+    let first = Instant::now();
+    assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+    assert_permission_action(&mut v, key('a'), PermissionAction::AllowSession);
+    assert_permission_action(&mut v, key('1'), PermissionAction::AllowOnce);
+    assert_permission_action(&mut v, key('2'), PermissionAction::AllowSession);
+    assert_permission_action(&mut v, key_enter(), PermissionAction::AllowSession);
+    let mut seen = String::new();
+    for _ in 0..32 {
+        let layout = v.geometry.card_layout.as_ref().unwrap();
+        for y in layout.body.y..layout.body.bottom() {
+            seen.push_str(&buffer_row(&v, y));
+        }
+        if seen.contains("added_line_24") {
+            break;
+        }
+        assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+    }
+    assert!(
+        seen.contains("old_value") && seen.contains("new_value"),
+        "{seen}"
+    );
+    for i in 2..=24 {
+        assert!(
+            seen.contains(&format!("added_line_{i:02}")),
+            "missed line {i}: {seen}"
+        );
+    }
+    assert_eq!(v.handle_crossterm_at(key('y'), first), None);
+    assert_eq!(
+        v.handle_crossterm(key('a')),
+        Some(InputEvent::PermissionAction {
+            prompt_id: card.prompt_id,
+            action: PermissionAction::AllowSession,
+        })
+    );
+}
+
+#[test]
+fn rail7b2_root_edit_resize_keeps_actions_and_switches_preview_source() {
+    let mut v = super::subagents::approval_view(80, 60, Some("/root/b"));
+    let mut card = approval("edit_file", true);
+    add_edit_lines(&mut card);
+    v.set_permission_card(Some(&card));
+    v.draw().unwrap();
+    v.handle_crossterm(key_code(KeyCode::F(6)));
+    v.draw().unwrap();
+    assert_eq!(v.active_subagent_path(), None);
+    for _ in 0..2 {
+        assert_eq!(buffer_text(&v).matches("added_line_12").count(), 1);
+        assert!(!card_has(&v, "new_value"));
+        assert!(buffer_has(&v, "new_value") && buffer_has(&v, "added_line_24"));
+        let full = Instant::now();
+        resize_view(&mut v, 80, 24);
+        assert_permission_action(&mut v, key('y'), PermissionAction::AllowOnce);
+        assert!(card_has(&v, "new_value"));
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        assert!(v.permission.as_ref().unwrap().body_scroll > 0);
+        resize_view(&mut v, 80, 60);
+        assert_eq!(v.handle_crossterm_at(key('y'), full), None);
+        assert_eq!(v.permission.as_ref().unwrap().body_scroll, 0);
+    }
+    assert_eq!(
+        v.handle_crossterm(key('y')),
+        Some(InputEvent::PermissionAction {
+            prompt_id: card.prompt_id,
+            action: PermissionAction::AllowOnce,
+        })
+    );
 }

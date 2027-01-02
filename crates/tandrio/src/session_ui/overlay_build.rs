@@ -139,29 +139,11 @@ pub(crate) async fn sync_changes_parent_name_for_prompt_started(
     view.set_changes_parent_name(resolved.as_deref());
 }
 
-pub(crate) fn small_model_picker_token(
-    catalog: &ProviderCatalog,
-    route: &SmallModelRoute,
-) -> Option<String> {
-    let implicit = catalog_is_implicit_only(catalog);
-    match route {
-        SmallModelRoute::Available(snap) => {
-            let provider = if snap.route_name.is_empty() {
-                "default"
-            } else {
-                snap.route_name.as_str()
-            };
-            Some(model_footer_label(provider, &snap.model_id, implicit))
-        }
-        SmallModelRoute::UnavailableInConnection { provider, model } => {
-            let provider = if provider.is_empty() {
-                "default"
-            } else {
-                provider.as_str()
-            };
-            Some(model_footer_label(provider, model, implicit))
-        }
-        SmallModelRoute::Unconfigured => None,
+fn picker_provider(name: &str) -> &str {
+    if name.is_empty() {
+        "default"
+    } else {
+        name
     }
 }
 
@@ -171,9 +153,23 @@ pub(crate) fn model_overlay_from(
     model_id: &str,
     small_model: &SmallModelRoute,
 ) -> (String, Option<String>, Vec<ModelPickerEntry>) {
-    let implicit = catalog_is_implicit_only(catalog);
+    let route_name = picker_provider(route_name);
+    let small = match small_model {
+        SmallModelRoute::Available(snap) => {
+            Some((picker_provider(&snap.route_name), &snap.model_id))
+        }
+        SmallModelRoute::UnavailableInConnection { provider, model } => {
+            Some((picker_provider(provider), model))
+        }
+        SmallModelRoute::Unconfigured => None,
+    };
+    // A role may outlive its provider. Only omit the prefix if rows and both
+    // roles all belong to default, or a literal ID could inherit another role.
+    let implicit = catalog_is_implicit_only(catalog)
+        && route_name == "default"
+        && small.is_none_or(|(provider, _)| provider == "default");
     let current = model_footer_label(route_name, model_id, implicit);
-    let small = small_model_picker_token(catalog, small_model);
+    let small = small.map(|(provider, id)| model_footer_label(provider, id, implicit));
     let mut entries = Vec::new();
     for provider in &catalog.providers {
         for model in &provider.models {
@@ -955,7 +951,7 @@ pub(crate) async fn handle_model_command(
     let mut request_sequence = 0;
     if let Some(mut pending) = start_model_switch(
         handle,
-        id,
+        id.map(ModelTarget::Command),
         &None,
         queue,
         compact_rx,
@@ -1158,10 +1154,39 @@ impl SessionRuntime {
     }
 }
 
+pub(crate) enum ModelTarget {
+    Command(String),
+    Picker(String),
+}
+
+impl ModelTarget {
+    fn resolve(
+        self,
+        catalog: &ProviderCatalog,
+        preferred: Option<&str>,
+    ) -> Result<ResolvedModel, ModelTokenError> {
+        match self {
+            Self::Command(token) => {
+                resolve_model_token_preferring_provider(catalog, preferred, &token)
+            }
+            Self::Picker(token) => {
+                // A removed provider must not turn a qualified selection into a bare ID.
+                let known_provider = token.split_once('/').is_some_and(|(provider, _)| {
+                    catalog.providers.iter().any(|p| p.route_name == provider)
+                });
+                if !known_provider {
+                    return Err(ModelTokenError::Unknown { token });
+                }
+                resolve_model_token(catalog, &token)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_model_switch(
     handle: &SessionHandle,
-    id: Option<String>,
+    id: Option<ModelTarget>,
     route_receipt: &Option<RouteReceipt>,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
@@ -1211,7 +1236,7 @@ pub(crate) async fn start_model_switch(
         }
         return None;
     };
-    let resolved = match resolve_model_token(catalog, &id) {
+    let resolved = match id.resolve(catalog, None) {
         Ok(resolved) => resolved,
         Err(ModelTokenError::Unknown { token }) if token_is_current_session(&token, status) => {
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
@@ -1264,7 +1289,7 @@ pub(crate) async fn start_model_switch(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_small_model_command(
     handle: &SessionHandle,
-    target: Option<String>,
+    target: Option<ModelTarget>,
     route_receipt: &Option<RouteReceipt>,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
@@ -1333,27 +1358,26 @@ pub(crate) async fn handle_small_model_command(
     } else {
         status.route_name.as_str()
     };
-    let resolved =
-        match resolve_model_token_preferring_provider(catalog, Some(parent_provider), &token) {
-            Ok(resolved) => resolved,
-            Err(ModelTokenError::Unknown { token }) => {
-                model_notice(
-                    view,
-                    &format!("unknown model: {token}. Use /model to select a configured model."),
-                );
-                return;
-            }
-            Err(ModelTokenError::Ambiguous { token, choices }) => {
-                model_notice(
-                    view,
-                    &format!(
-                        "ambiguous model: {token} ({}). Specify one of these provider/model pairs.",
-                        choices.join(", ")
-                    ),
-                );
-                return;
-            }
-        };
+    let resolved = match token.resolve(catalog, Some(parent_provider)) {
+        Ok(resolved) => resolved,
+        Err(ModelTokenError::Unknown { token }) => {
+            model_notice(
+                view,
+                &format!("unknown model: {token}. Use /model to select a configured model."),
+            );
+            return;
+        }
+        Err(ModelTokenError::Ambiguous { token, choices }) => {
+            model_notice(
+                view,
+                &format!(
+                    "ambiguous model: {token} ({}). Specify one of these provider/model pairs.",
+                    choices.join(", ")
+                ),
+            );
+            return;
+        }
+    };
     let snapshot = memory
         .routes()
         .into_iter()

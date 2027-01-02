@@ -8,6 +8,7 @@ on:
       - "docs/**"
       - "README.md"
       - "README.zh-CN.md"
+      - "AGENTS.md"
   pull_request:
     paths-ignore: *docs_only
   workflow_dispatch:

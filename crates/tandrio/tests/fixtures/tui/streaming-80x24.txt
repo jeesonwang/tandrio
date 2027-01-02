@@ -1,5 +1,5 @@
 01|
-02|  › Review the patch                            │ Subagents 1               ▾
+02|  › Review the patch                            │ Subagents 1     1 running ▾
 03|                                                │ ⠋ Inspect tests
 04|  Checking                                      │ See all
 05|                                                │

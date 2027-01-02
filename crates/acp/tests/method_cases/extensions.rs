@@ -46,7 +46,7 @@ pub(super) async fn record_extension_responses(
                 {
                     break frame.clone();
                 }
-                rig.collect().await;
+                rig.receive_frames().await;
             }
         })
         .await
@@ -65,6 +65,10 @@ pub(super) async fn record_extension_responses(
         }
         receipts.push(confirm_written(&rig.gateway(), &ids[i]).await.unwrap());
     }
+    // Include late duplicate responses in the ledger before certifying the batch.
+    tokio::time::timeout(Duration::from_secs(5), rig.collect())
+        .await
+        .expect("extension responses did not settle");
     assert_advertisement_controls(&rig, flavor);
     let absent = "version = 4\npackage = []";
     let current = include_str!("../../../../Cargo.lock");

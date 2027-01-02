@@ -347,6 +347,7 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
 #[derive(Clone, Copy)]
 struct BoundPermissionKey {
     prompt_id: uuid::Uuid,
+    pressed_at: Instant,
     last_seen: Instant,
 }
 
@@ -355,6 +356,8 @@ pub(crate) struct CapturedTerminalEvent {
     pub(crate) event: Event,
     pub(crate) prompt_id: Option<uuid::Uuid>,
     blocked_prompt: Option<uuid::Uuid>,
+    // The start of a legacy press burst can precede this event's capture time.
+    held_since: Option<Instant>,
     captured_at: Instant,
 }
 
@@ -531,11 +534,12 @@ impl TerminalEventCapture {
         now: Instant,
     ) -> CapturedTerminalEvent {
         let mut blocked_prompt = None;
+        let mut held_since = None;
         if let Event::Key(key) = &event {
             let code = match key.code {
                 KeyCode::Enter if !key.modifiers.contains(KeyModifiers::CONTROL) => KeyCode::Enter,
                 KeyCode::Esc => key.code,
-                KeyCode::Tab if key.modifiers.is_empty() => key.code,
+                KeyCode::Tab | KeyCode::F(6) if key.modifiers.is_empty() => key.code,
                 KeyCode::Char(ch @ ('1'..='9' | 'y' | 'Y' | 'a' | 'A' | 'c' | 'C' | 'n' | 'N'))
                     if !key.modifiers.intersects(
                         KeyModifiers::CONTROL
@@ -551,13 +555,16 @@ impl TerminalEventCapture {
                         event,
                         prompt_id,
                         blocked_prompt,
+                        held_since,
                         captured_at: now,
                     };
                 }
             };
             match key.kind {
                 KeyEventKind::Press
-                    if guidance_active && prompt_id.is_some() && code != KeyCode::Tab => {}
+                    if guidance_active
+                        && prompt_id.is_some()
+                        && !matches!(code, KeyCode::Tab | KeyCode::F(6)) => {}
                 KeyEventKind::Repeat
                     if guidance_active
                         && prompt_id.is_some()
@@ -579,32 +586,30 @@ impl TerminalEventCapture {
                     // and unlock once the key has been idle past the repeat window.
                     if let Some(current) = prompt_id {
                         match self.keys.get_mut(&code) {
-                            Some(entry) if entry.prompt_id == current => {
-                                entry.last_seen = now;
-                                prompt_id = Some(current);
-                            }
                             Some(entry) => {
                                 if now.saturating_duration_since(entry.last_seen)
                                     >= crate::ui::LEGACY_KEY_IDLE_UNLOCK
                                 {
                                     entry.prompt_id = current;
-                                    entry.last_seen = now;
+                                    entry.pressed_at = now;
                                     if self.blocked == Some((current, code)) {
                                         self.blocked = None;
                                     }
-                                    prompt_id = Some(current);
-                                } else {
-                                    entry.last_seen = now;
+                                } else if entry.prompt_id != current {
                                     self.blocked = Some((current, code));
                                     blocked_prompt = Some(current);
-                                    prompt_id = Some(entry.prompt_id);
+                                } else {
+                                    held_since = Some(entry.pressed_at);
                                 }
+                                entry.last_seen = now;
+                                prompt_id = Some(entry.prompt_id);
                             }
                             None => {
                                 self.keys.insert(
                                     code,
                                     BoundPermissionKey {
                                         prompt_id: current,
+                                        pressed_at: now,
                                         last_seen: now,
                                     },
                                 );
@@ -615,6 +620,7 @@ impl TerminalEventCapture {
                 }
                 KeyEventKind::Repeat => {
                     prompt_id = self.keys.get_mut(&code).map(|entry| {
+                        held_since = Some(entry.pressed_at);
                         entry.last_seen = now;
                         entry.prompt_id
                     });
@@ -634,6 +640,7 @@ impl TerminalEventCapture {
             event,
             prompt_id,
             blocked_prompt,
+            held_since,
             captured_at: now,
         }
     }
@@ -651,7 +658,28 @@ impl CapturedTerminalEvent {
         ) {
             let active = rt.active_ask.as_ref().map(|ask| ask.prompt_id);
             let presented = rt.permission.presented_prompt();
-            if self.prompt_id != active || self.prompt_id != presented {
+            if self.prompt_id != active
+                || self.prompt_id != presented
+                || rt
+                    .active_ask
+                    .as_ref()
+                    .is_some_and(|ask| ask.reply.is_closed())
+            {
+                // A zero-sized terminal cannot publish a presented request. Only a
+                // fresh interrupt for the same transition may reach this view.
+                if presented.is_none()
+                    && rt.active_ask.as_ref().is_some_and(|ask| {
+                        !ask.reply.is_closed()
+                            && self.prompt_id.is_none_or(|id| id == ask.prompt_id)
+                            && view.can_interrupt_transition(
+                                ask.prompt_id,
+                                &self.event,
+                                self.captured_at,
+                            )
+                    })
+                {
+                    return view.handle_terminal_at(self.event, self.captured_at);
+                }
                 // Never rebind a decision, a held shortcut, or input from a previous
                 // prompt. Only unbound edits may finish in an interrupted editor.
                 if let (None, Some(id), None) = (self.prompt_id, active, self.blocked_prompt) {
@@ -686,7 +714,26 @@ impl CapturedTerminalEvent {
                 return None;
             }
         }
-        let input = view.handle_terminal_at(self.event, self.captured_at)?;
+        // An F6 switch keeps the same prompt ID. A held shortcut can arrive
+        // after repaint even when its initial press was rejected as stale.
+        if self
+            .held_since
+            .is_some_and(|at| view.stale_permission_hold(at))
+        {
+            if let Some(id) = self.prompt_id {
+                view.permission_shortcut_held(id);
+            }
+            return None;
+        }
+        // Check F6 against the new entry using the start of the burst,
+        // even when the conversation and prompt have not changed.
+        let captured_at = match &self.event {
+            Event::Key(key) if key.code == KeyCode::F(6) => {
+                self.held_since.unwrap_or(self.captured_at)
+            }
+            _ => self.captured_at,
+        };
+        let input = view.handle_terminal_at(self.event, captured_at)?;
         match (self.prompt_id, input) {
             (Some(prompt_id), InputEvent::Line(line)) => {
                 Some(InputEvent::PermissionLine { prompt_id, line })
@@ -3014,4 +3061,152 @@ async fn rewind_refresh_failure_preserves_history_and_retry_only_reads() {
     assert_eq!(view.input_text(), "unsent draft");
     assert_eq!(view.toast.as_ref().unwrap().text, "History refreshed");
     assert!(commands.try_recv().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn rail7b2_closed_reply_drops_bound_input() {
+    use crate::tui::test_support::key;
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let mut v = crate::tui::TuiView::headless_for_test(100, 30);
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    let id = uuid::Uuid::now_v7();
+    let ask = PermissionAsk {
+        prompt_id: id,
+        name: "bash".into(),
+        summary: "cargo test".into(),
+        preview: None,
+        grant: None,
+        reply: crate::permission_ui::PermissionAskReply::Standard(reply),
+    };
+    super::session_ops::queue_permission_ask(&mut rt, &mut v, ask);
+    v.draw().unwrap();
+    rt.publish_presented_permission(&v);
+    let late = TerminalEventCapture::default().capture(key('n'), Some(id));
+    drop(rx);
+    assert!(late.route(&rt, &mut v).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn rail7b2_legacy_press_stays_with_first_view_until_release_or_idle() {
+    use crate::tui::test_support::{key, key_code};
+    use crate::ui::PermissionAction;
+    use crossterm::event::KeyEvent;
+
+    for held in [
+        KeyCode::Char('y'),
+        KeyCode::Char('a'),
+        KeyCode::Char('1'),
+        KeyCode::Enter,
+        KeyCode::Char('n'),
+        KeyCode::Esc,
+        KeyCode::F(6),
+    ] {
+        let mut rt = crate::session_ui_tests::test_runtime();
+        let mut v = crate::tui::TuiView::headless_for_test(120, 36);
+        v.root_session_id = "root".into();
+        v.set_subagents(&[crate::session_ui_tests::test_subagent_snapshot(
+            "root",
+            "child",
+            "/root/reviewer",
+            tools::AgentStatus::Running,
+            Some("turn"),
+        )]);
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        let id = uuid::Uuid::now_v7();
+        let mut preview = tools::PermissionPreview::new("call", "cargo test");
+        preview.source_session_id = Some("child".into());
+        preview.source_agent_path = Some("/root/reviewer".into());
+        let ask = PermissionAsk {
+            prompt_id: id,
+            name: "bash".into(),
+            summary: "cargo test".into(),
+            preview: Some(preview),
+            grant: Some(tools::PermissionGrant::Command {
+                command: "cargo test".into(),
+            }),
+            reply: crate::permission_ui::PermissionAskReply::Standard(reply),
+        };
+        super::session_ops::queue_permission_ask(&mut rt, &mut v, ask);
+        v.draw().unwrap();
+        rt.publish_presented_permission(&v);
+        let mut reader = TerminalEventCapture::default();
+        let first = Instant::now();
+        let switch = reader.capture_at(key_code(KeyCode::F(6)), Some(id), first);
+        let queued =
+            (held != KeyCode::F(6)).then(|| reader.capture_at(key_code(held), Some(id), first));
+        assert!(switch.route(&rt, &mut v).is_none());
+        rt.publish_presented_permission(&v);
+        assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
+        if let Some(queued) = queued {
+            assert!(queued.route(&rt, &mut v).is_none());
+        }
+        let mut now = Instant::now();
+        for _ in 0..12 {
+            now += Duration::from_millis(100);
+            let press = reader.capture_at(key_code(held), Some(id), now);
+            assert_eq!(
+                press.route(&rt, &mut v),
+                None,
+                "held {held:?} crossed views"
+            );
+            assert_eq!(
+                v.active_subagent_path(),
+                Some("/root/reviewer"),
+                "held F6 bounced"
+            );
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        let (other, action) = if held == KeyCode::Char('y') {
+            ('n', PermissionAction::Deny)
+        } else {
+            ('y', PermissionAction::AllowOnce)
+        };
+        assert_eq!(
+            reader
+                .capture_at(key(other), Some(id), now)
+                .route(&rt, &mut v),
+            Some(InputEvent::PermissionAction {
+                prompt_id: id,
+                action
+            })
+        );
+        if matches!(held, KeyCode::Char('y') | KeyCode::Esc | KeyCode::F(6)) {
+            let release = Event::Key(KeyEvent::new_with_kind(
+                held,
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ));
+            assert!(reader
+                .capture_at(release, Some(id), now)
+                .route(&rt, &mut v)
+                .is_none());
+        } else {
+            now += crate::ui::LEGACY_KEY_IDLE_UNLOCK;
+        }
+        let fresh = reader
+            .capture_at(key_code(held), Some(id), now)
+            .route(&rt, &mut v);
+        if held == KeyCode::F(6) {
+            assert!(fresh.is_none());
+            assert_eq!(v.active_subagent_path(), Some("/root/reviewer"));
+        } else {
+            let action = match held {
+                KeyCode::Char('a') => PermissionAction::AllowSession,
+                KeyCode::Char('n') | KeyCode::Esc => PermissionAction::Deny,
+                _ => PermissionAction::AllowOnce,
+            };
+            assert_eq!(
+                fresh,
+                Some(InputEvent::PermissionAction {
+                    prompt_id: id,
+                    action
+                })
+            );
+        }
+    }
 }

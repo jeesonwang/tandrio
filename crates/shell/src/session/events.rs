@@ -31,6 +31,10 @@ struct OutputBarrierState {
     receipts: AtomicUsize,
     receipts_dropped: tokio::sync::Notify,
     _hold: Option<ContentReservation>,
+    // Fields drop in declaration order. Signal only after _hold has refunded
+    // its credit, even if the last receipt is still running its destructor.
+    #[cfg(any(test, feature = "test-support"))]
+    refunded: std::sync::OnceLock<tokio_util::sync::DropGuard>,
 }
 
 pub struct OutputBarrierReceipt {
@@ -84,6 +88,8 @@ impl OutputBarrierReceipt {
             receipts: AtomicUsize::new(1),
             receipts_dropped: tokio::sync::Notify::new(),
             _hold: hold,
+            #[cfg(any(test, feature = "test-support"))]
+            refunded: std::sync::OnceLock::new(),
         });
         Ok((
             Self {
@@ -115,6 +121,20 @@ impl OutputBarrierReceipt {
 }
 
 impl OutputBarrierWaiter {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn wait_for_refund_for_test(self) -> Result<(), ()> {
+        // Register while the waiter still owns the state. The receipt count
+        // reaches zero before the receipt drops its own Arc.
+        let refunded = tokio_util::sync::CancellationToken::new();
+        self.state
+            .refunded
+            .set(refunded.clone().drop_guard())
+            .map_err(|_| ())?;
+        self.wait().await?;
+        refunded.cancelled().await;
+        Ok(())
+    }
+
     pub(crate) async fn wait(self) -> Result<(), ()> {
         let Self { state, receiver } = self;
         receiver.await.map_err(|_| ())?;
@@ -127,8 +147,7 @@ impl OutputBarrierWaiter {
             }
             notified.await;
         }
-        // Returning from this function permits sampling, so refund the last
-        // shared owner before making the result visible to that caller.
+        // Release the waiter's share. A receipt may still be dropping its Arc.
         drop(state);
         Ok(())
     }
@@ -6408,6 +6427,39 @@ mod tests {
             "the unconsumed receiver still owns channel memory"
         );
         assert!(receiver.wait().await.is_ok());
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn output_barrier_sampling_waits_for_the_last_state_reference() {
+        let budget = ContentBudget::new(8, 4096);
+        let (receipt, waiter) = OutputBarrierReceipt::channel(Some(&budget)).unwrap();
+        // Keep exactly the Arc that can outlive the final receipt's Drop body.
+        let last_reference = receipt.state.clone();
+        receipt.confirm();
+        drop(receipt);
+        assert_eq!(last_reference.receipts.load(Ordering::Acquire), 0);
+        let mut sampling = Box::pin(waiter.wait_for_refund_for_test());
+        tokio::select! {
+            biased;
+            result = &mut sampling => panic!("sampling resumed before refund: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(budget.snapshot().bytes, 1024);
+        drop(last_reference);
+        tokio::time::timeout(Duration::from_secs(1), sampling)
+            .await
+            .expect("last state reference dropped")
+            .expect("confirmed barrier");
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn output_barrier_sampling_rejects_abandonment_even_after_refund() {
+        let budget = ContentBudget::new(8, 4096);
+        let (receipt, waiter) = OutputBarrierReceipt::channel(Some(&budget)).unwrap();
+        drop(receipt);
+        assert_eq!(waiter.wait_for_refund_for_test().await, Err(()));
         assert_eq!(budget.snapshot().bytes, 0);
     }
 

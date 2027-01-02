@@ -97,7 +97,7 @@ async fn exchange(rig: &mut AcpTestRig, id: &RpcId, method: &str, params: Value)
                 break frame.clone();
             }
             assert!(!rig.trace().closed, "EOF before selected provider response");
-            rig.collect().await;
+            rig.receive_frames().await;
         }
     })
     .await
@@ -215,6 +215,9 @@ async fn finish(mut rig: AcpTestRig) {
     })
     .await
     .expect("actual EOF");
+    actual_ledger(&rig)
+        .validate()
+        .expect("provider exchanges through EOF");
     rig.join_agent().await;
     assert!(rig.observed_clean_eof());
     assert_eq!(

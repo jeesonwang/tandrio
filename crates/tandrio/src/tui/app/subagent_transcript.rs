@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use super::permission_navigation::ApprovalTarget;
 use super::*;
 use crate::tui::transcript::MirroredEntry;
 
@@ -374,6 +375,13 @@ fn child_activity(row: &tools::AgentSnapshot, width: usize) -> Option<String> {
     (!activity.is_empty()).then(|| truncate_ellipsis(&activity, width))
 }
 
+// Retain only the reading position when opening a sibling discards its view.
+pub(super) struct ChildReading {
+    root: String,
+    path: String,
+    anchor: ScrollAnchor,
+}
+
 /// One resident child's display events. Dropped when that child unloads
 /// unless its transcript is currently on screen.
 pub(crate) struct SubagentTranscriptView {
@@ -716,6 +724,13 @@ impl TuiView {
 
     pub(super) fn note_subagent_unloaded(&mut self, snapshot: &tools::AgentSnapshot) {
         let key = snapshot_mirror_key(snapshot).to_string();
+        self.child_reading.retain(|id, saved| {
+            (id != &snapshot.session_id && saved.path != snapshot.canonical_path)
+                || (snapshot.resident
+                    && saved.root == snapshot.root_session_id
+                    && id == &snapshot.session_id
+                    && saved.path == snapshot.canonical_path)
+        });
         if snapshot.resident {
             if let Some(mirror) = self.subagent_mirrors.get_mut(&key) {
                 mirror.sync_validation_failure(snapshot, &mut self.subagent_view_stack);
@@ -741,6 +756,14 @@ impl TuiView {
 
     pub(super) fn reconcile_subagent_mirrors(&mut self) {
         self.sync_seen_resident();
+        self.child_reading.retain(|id, saved| {
+            self.subagents.iter().any(|row| {
+                row.resident
+                    && row.root_session_id == saved.root
+                    && row.session_id == *id
+                    && row.canonical_path == saved.path
+            })
+        });
         if let Some(request) = self.subagent_open_request.clone() {
             let known = self
                 .subagents
@@ -770,6 +793,7 @@ impl TuiView {
                     self.sync_queue_card_slot();
                 }
             }
+            self.invalidate_approval_view();
         }
         // List refreshes and individual updates must freeze the same history.
         let unloaded: Vec<_> = self
@@ -1459,13 +1483,61 @@ impl TuiView {
         self.open_live_subagent_entry(session_id, agent_path);
     }
 
+    fn remember_child_reading(&mut self, view: &SubagentTranscriptView) {
+        if !view.live || !self.approval_agent_is_live(&view.session_id, &view.agent_path) {
+            return;
+        }
+        if let Some(mut anchor) = view.anchor.filter(|_| !view.follow) {
+            // A new scrollback cache has a different visual coordinate space.
+            anchor.visual = None;
+            self.child_reading.insert(
+                view.session_id.clone(),
+                ChildReading {
+                    root: self.root_session_id.clone(),
+                    path: view.agent_path.clone(),
+                    anchor,
+                },
+            );
+        } else {
+            self.child_reading.remove(&view.session_id);
+        }
+    }
+
+    pub(super) fn switch_approval_view(&mut self, target: &ApprovalTarget) -> bool {
+        if self.approval_target().as_ref() != Some(target) {
+            return false;
+        }
+        match target {
+            ApprovalTarget::Agent { session_id, path } => {
+                self.open_live_subagent_entry(session_id.clone(), path.clone())
+            }
+            ApprovalTarget::Root => {
+                self.save_active_session_draft();
+                for view in std::mem::take(&mut self.subagent_view_stack) {
+                    self.remember_child_reading(&view);
+                    self.drop_mirror_if_unresident(&view);
+                }
+                self.sync_subagent_scope();
+                self.restore_active_session_draft();
+                self.sync_queue_card_slot();
+            }
+        }
+        true
+    }
+
     fn open_live_subagent_entry(&mut self, session_id: String, agent_path: String) {
         let empty = ChildMirror::default();
         let mirror = self
             .subagent_mirrors
             .get(&session_id)
             .filter(|_| !session_id.is_empty())
-            .or_else(|| self.subagent_mirrors.get(&agent_path))
+            // A previous session can have occupied this path. Approval navigation
+            // may use only the live mirror belonging to the validated session.
+            .or_else(|| {
+                self.subagent_mirrors
+                    .get(&agent_path)
+                    .filter(|_| self.permission.is_none())
+            })
             .unwrap_or(&empty);
         let needs_disk = mirror.restored_report.is_some()
             || !mirror.restored_failures.is_empty()
@@ -1475,7 +1547,7 @@ impl TuiView {
         let loaded = self
             .subagent_reader
             .as_ref()
-            .filter(|_| needs_disk)
+            .filter(|_| needs_disk && self.permission.is_none())
             .and_then(|reader| reader.read_transcript(&agent_path).ok());
         if let Some(items) = loaded {
             replay_child_history(
@@ -1583,11 +1655,22 @@ impl TuiView {
     }
 
     fn save_active_session_draft(&mut self) {
-        if self.editing_queue.is_some() && self.subagent_view_stack.is_empty() {
-            return;
-        }
         let key = self.active_draft_key();
-        let draft = self.input_draft();
+        let draft = if key.is_empty() && self.editing_queue.is_some() {
+            if self.permission.is_none() {
+                return;
+            }
+            // F6 is view-only. Keep the actor's edit hold, but detach the
+            // target from the composer before installing any child draft.
+            let edit = self.editing_queue.take().expect("active root queue edit");
+            self.suspended_queue_edit = Some(SuspendedQueueEdit {
+                prompt_id: edit.prompt_id,
+                draft: self.input_draft(),
+            });
+            edit.stash.unwrap_or_default()
+        } else {
+            self.input_draft()
+        };
         let generation = match self.session_drafts.get(&key) {
             Some(prev) if prev.draft == draft => prev.generation,
             Some(prev) => prev.generation.saturating_add(1),
@@ -1606,7 +1689,16 @@ impl TuiView {
 
     fn restore_active_session_draft(&mut self) {
         let key = self.active_draft_key();
-        let entry = self.session_drafts.get(&key).cloned().unwrap_or_default();
+        let mut entry = self.session_drafts.get(&key).cloned().unwrap_or_default();
+        if key.is_empty() {
+            if let Some(edit) = self.suspended_queue_edit.take() {
+                self.editing_queue = Some(QueueEditSession {
+                    prompt_id: edit.prompt_id,
+                    stash: (!entry.draft.text.is_empty()).then_some(entry.draft),
+                });
+                entry.draft = edit.draft;
+            }
+        }
         self.cancel_esc_arm();
         self.input.switch_session_draft(
             &entry.draft.text,
@@ -1888,6 +1980,9 @@ impl TuiView {
         if keep_len < self.subagent_view_stack.len() {
             let removed = self.subagent_view_stack.split_off(keep_len);
             for previous in removed {
+                if self.permission.is_some() {
+                    self.remember_child_reading(&previous);
+                }
                 if !previous.same_target(&session_id, &agent_path) {
                     self.drop_mirror_if_unresident(&previous);
                 }
@@ -1896,15 +1991,20 @@ impl TuiView {
         self.text_selection = None;
         self.last_text_click = None;
         self.overlays.suspend_queue();
+        let reading = self.child_reading.remove(&session_id).filter(|saved| {
+            live && saved.root == self.root_session_id
+                && saved.path == agent_path
+                && self.approval_agent_is_live(&session_id, &agent_path)
+        });
         self.subagent_view_stack.push(SubagentTranscriptView {
             session_id,
             agent_path,
             transcript,
             live,
             missing,
-            follow: true,
+            follow: reading.is_none(),
             scroll: 0,
-            anchor: None,
+            anchor: reading.map(|saved| saved.anchor),
             scrollback: ScrollbackCache::new(),
             selection: None,
             activity_units: Vec::new(),

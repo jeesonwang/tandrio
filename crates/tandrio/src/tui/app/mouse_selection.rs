@@ -479,8 +479,15 @@ impl TuiView {
             if count >= 2 {
                 let cache = self.selection_cache();
                 let (start, end) = state.pinned.unwrap_or((0, cache.total_lines()));
-                state.selection =
-                    click_selection(hit.point, count, start..end, |i| cache.selectable_line(i));
+                // A word boundary can join gutter padding to a real source space.
+                let cell = TextSelection {
+                    anchor: hit.point,
+                    head: hit.point,
+                };
+                if count != 2 || cache.selected_cells(cell, hit.point.line).next().is_some() {
+                    state.selection =
+                        click_selection(hit.point, count, start..end, |i| cache.selectable_line(i));
+                }
             }
         } else {
             self.last_text_click = None;

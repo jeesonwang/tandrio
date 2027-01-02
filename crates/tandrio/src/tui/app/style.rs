@@ -276,13 +276,23 @@ pub(super) fn compose_body_style(
 }
 
 fn terminal_color(theme: ThemePreference, color: TerminalColor) -> Color {
+    let colors = palette(theme);
+    let focus = |from: (u8, u8, u8), to: (u8, u8, u8)| {
+        Color::Rgb(
+            blend_channel(from.0, to.0, 1, 4),
+            blend_channel(from.1, to.1, 1, 4),
+            blend_channel(from.2, to.2, 1, 4),
+        )
+    };
     match color {
         TerminalColor::Indexed(index) => Color::Indexed(index),
         TerminalColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
         TerminalColor::Syntax(r, g, b) => {
             rgb(crate::tui::syntax_highlight::syntax_rgb(theme, (r, g, b)))
         }
-        TerminalColor::DiffInsertBg => rgb(palette(theme).diff_insert_bg),
-        TerminalColor::DiffDeleteBg => rgb(palette(theme).diff_delete_bg),
+        TerminalColor::DiffInsertBg => rgb(colors.diff_insert_bg),
+        TerminalColor::DiffDeleteBg => rgb(colors.diff_delete_bg),
+        TerminalColor::DiffInsertFocusBg => focus(colors.diff_insert_bg, colors.diff_insert),
+        TerminalColor::DiffDeleteFocusBg => focus(colors.diff_delete_bg, colors.diff_delete),
     }
 }

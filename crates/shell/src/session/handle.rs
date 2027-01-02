@@ -1986,6 +1986,24 @@ impl SessionHandle {
     pub fn frozen_event_sender_for_test(&self) -> Option<SessionEventSender> {
         self.events.as_ref()?.frozen_test_sender()
     }
+
+    /// Wait for the consumer to retire the previously accepted output prefix.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn wait_for_output_barrier_for_test(&self) -> Result<(), &'static str> {
+        let events = self.events.as_ref().ok_or("no session event stream")?;
+        let budget = events.budget().ok_or("no event budget")?;
+        let (receipt, waiter) = super::events::OutputBarrierReceipt::channel(Some(&budget))
+            .map_err(|_| "output barrier budget exhausted")?;
+        events
+            .send(super::SessionEvent::OutputBarrier { receipt })
+            .map_err(|_| "output barrier rejected")?;
+        waiter
+            .wait_for_refund_for_test()
+            .await
+            .map_err(|_| "output barrier abandoned")
+    }
+
     pub fn processing_admission(&self) -> Option<Arc<super::EventProcessingAdmission>> {
         self.events.as_ref()?.processing_admission()
     }

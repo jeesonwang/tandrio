@@ -373,6 +373,25 @@ impl Scene {
         self.ingest();
         self.service().await;
     }
+    // Only use this for predicates satisfied by a received frame. Owner
+    // retirement and negative assertions still need the ordinary pump.
+    async fn until_frame(&mut self, label: &str, ready: impl Fn(&[Value], &str) -> bool) {
+        tokio::time::timeout(WAIT, async {
+            while !ready(&self.rig.trace().frames, &self.session) {
+                self.rig.receive_frames().await;
+                self.ingest();
+                self.service().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "stage={label} flavor={:?} trace={}",
+                self.flavor,
+                json!(self.rig.trace().frames)
+            )
+        });
+    }
     async fn until(&mut self, label: &str, ready: impl Fn(&Self) -> bool) {
         let result = tokio::time::timeout(WAIT, async {
             loop {
@@ -399,8 +418,8 @@ impl Scene {
         id
     }
     async fn response(&mut self, id: &RpcId) -> Value {
-        self.until("typed ordinary response", |scene| {
-            frames(&scene.rig.trace().frames).iter().any(|frame| {
+        self.until_frame("typed ordinary response", |trace, _| {
+            frames(trace).iter().any(|frame| {
                 frame.get("id") == Some(&id.value())
                     && (frame.get("result").is_some() || frame.get("error").is_some())
             })
@@ -446,12 +465,9 @@ impl Scene {
                 .filter(|id| !id.is_empty())
                 .expect("real insertion receipt")
                 .to_owned();
-            self.until(
+            self.until_frame(
                 "specific inserted user identity followed by actual v2 idle",
-                |scene| {
-                    inserted_idle(&scene.rig.trace().frames[start..], &scene.session, &message)
-                        .is_some()
-                },
+                |trace, session| inserted_idle(&trace[start..], session, &message).is_some(),
             )
             .await;
             let cell = self
@@ -1411,13 +1427,8 @@ pub async fn failed_waiting_rewrite_preserves_v2_accepted_message() {
         .to_owned();
     assert!(!message_id.is_empty());
     scene
-        .until("accepted answer error idle", |scene| {
-            inserted_idle(
-                &scene.rig.trace().frames[answer_start..],
-                &scene.session,
-                &message_id,
-            )
-            .is_some()
+        .until_frame("accepted answer error idle", |trace, session| {
+            inserted_idle(&trace[answer_start..], session, &message_id).is_some()
         })
         .await;
     let idle = inserted_idle(

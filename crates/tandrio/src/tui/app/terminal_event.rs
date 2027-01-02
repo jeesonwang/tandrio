@@ -104,7 +104,7 @@ impl TuiView {
                     .input
                     .insert_image(protocol::ImageRef::path(path.display().to_string()));
             }
-            self.input.dismiss_slash();
+            self.dismiss_slash();
             self.input.dismiss_mention();
         } else {
             self.input.insert_str(text);
@@ -213,6 +213,15 @@ impl TuiView {
                 }
             }
         }
+        // A fresh Ctrl+C can interrupt while the destination is waiting for a
+        // draw. Never carry a cancellation captured in the previous view across.
+        if self.permission.is_some()
+            && self.stale_approval_input(captured_at)
+            && !self.fresh_transition_cancel(&event, captured_at)
+            && matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_))
+        {
+            return None;
+        }
         if self.permission.is_none() && self.stale_confirmation_input(&event, captured_at) {
             self.dirty = true;
             return None;
@@ -280,6 +289,7 @@ impl TuiView {
         // A plain move reports no held button. Stop a drag even if the
         // terminal lost the release while focus was elsewhere.
         if matches!(event, Event::FocusLost) {
+            self.invalidate_approval_entry();
             let had_drag = self.text_selection.is_some_and(|s| s.held)
                 || self.input_drag.is_some()
                 || self
@@ -314,6 +324,7 @@ impl TuiView {
             return None;
         }
         if matches!(event, Event::FocusGained) {
+            self.dirty |= self.permission.is_some();
             return None;
         }
         if matches!(
@@ -401,7 +412,7 @@ impl TuiView {
             {
                 if key.code == KeyCode::Tab && key.modifiers.is_empty() {
                     if self.permission_frame_drawn && key.kind == KeyEventKind::Press {
-                        self.invalidate_permission_review();
+                        self.invalidate_permission_input();
                         if let Some(state) = self.permission.as_mut() {
                             state.focus = PermissionFocus::Review;
                         }
@@ -412,10 +423,10 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
-                self.invalidate_permission_review();
+                self.invalidate_permission_input();
                 if let Some(state) = self.permission.as_mut() {
                     state.expanded = !state.expanded;
-                    state.reset_body_scroll();
+                    state.body_scroll = 0;
                     self.permission_text_selection = None;
                 }
                 None
@@ -533,6 +544,7 @@ impl TuiView {
                 Some(InputEvent::Line("/help".into()))
             }
             Event::Resize(w, h) => {
+                self.painted_slash = None;
                 if let Some(picker) = self.overlays.permissions.as_mut() {
                     picker.note_frame(None);
                 }
@@ -542,7 +554,7 @@ impl TuiView {
                 self.invalidate_rail_frame();
                 self.geometry.queue_selection = None;
                 self.note_confirmation_frame(false, false);
-                self.invalidate_permission_review();
+                self.invalidate_permission_input();
                 self.width = w;
                 self.height = h;
                 self.text_selection = None;
@@ -663,6 +675,16 @@ impl TuiView {
             }
             _ => None,
         };
+        // A dismissed or edited query can reopen before the next draw.
+        // Explicit dismissals already reset the viewport. Layout and clicks
+        // validate the full candidate list, so pointer events need no rematch.
+        if !self.slash_viewport.entries.is_empty()
+            && (self.slash_viewport.query != self.input.buffer()
+                || self.slash_viewport.subagent != self.active_subagent_view().is_some()
+                || self.modal_overlay_open() && !self.slash_card_open())
+        {
+            self.reset_slash_viewport();
+        }
         if input.is_none() && self.subagent_open_request.is_some() {
             // The next draw installs the child. Restore the root stash and release
             // the actor's edit hold while this navigation can still emit an event.

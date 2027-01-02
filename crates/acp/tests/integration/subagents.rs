@@ -556,7 +556,6 @@ fn tool_response() -> Vec<sampler::SamplingEvent> {
 async fn permission_frame(r: &mut AcpTestRig) -> serde_json::Value {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let _ = r.collect().await;
             if let Some(v) = r
                 .trace()
                 .frames
@@ -565,6 +564,7 @@ async fn permission_frame(r: &mut AcpTestRig) -> serde_json::Value {
             {
                 return v.clone();
             }
+            r.receive_frames().await;
         }
     })
     .await
@@ -573,7 +573,6 @@ async fn permission_frame(r: &mut AcpTestRig) -> serde_json::Value {
 
 async fn wait_for_file_tool_completed(rig: &mut AcpTestRig, call: &str) {
     loop {
-        rig.collect().await;
         if rig.trace().frames.iter().any(|frame| {
             let update = &frame["params"]["update"];
             update["toolCallId"] == call
@@ -582,6 +581,7 @@ async fn wait_for_file_tool_completed(rig: &mut AcpTestRig, call: &str) {
         }) {
             return;
         }
+        rig.receive_frames().await;
     }
 }
 
@@ -697,6 +697,8 @@ async fn child_live_file_edits_preserve_paths_and_observed_hunks() {
                 .expect("child start");
             release.notify_one();
             let permission = permission_frame(&mut rig).await;
+            // A pending permission must leave the file untouched.
+            rig.collect().await;
             let subject = if flavor == ProtocolFlavor::V1 {
                 &permission["params"]["toolCall"]
             } else {
@@ -763,6 +765,10 @@ async fn child_live_file_edits_preserve_paths_and_observed_hunks() {
             })
             .await
             .expect("child completion and completed frame");
+            if !write {
+                // Include any late diff or full-file disclosure in the checks below.
+                rig.collect().await;
+            }
             let expected = if write {
                 "child-write-content\n".to_string()
             } else {
@@ -921,7 +927,7 @@ async fn parent_idle_child_permission_has_same_display_id_and_cancel_is_targeted
                 }) {
                     break;
                 }
-                let _ = r.collect().await;
+                r.receive_frames().await;
             }
         })
         .await;
@@ -1939,13 +1945,13 @@ async fn identical_provider_call_ids_are_scoped_to_root_and_each_child() {
             assert_ne!(call, "same-provider-call");
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
-                    let _ = r.collect().await;
                     if r.trace().frames.iter().any(|v| {
                         v["params"]["sessionId"] == session
                             && v["params"]["update"]["toolCallId"] == call
                     }) {
                         break;
                     }
+                    r.receive_frames().await;
                 }
             })
             .await

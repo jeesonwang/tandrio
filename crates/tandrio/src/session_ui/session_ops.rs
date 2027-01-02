@@ -1455,6 +1455,17 @@ pub(crate) fn show_queued_permission(
     }
 }
 
+fn sync_pending_approval_count(rt: &SessionRuntime, view: &mut dyn SessionView) {
+    if let Some(active) = rt.active_ask.as_ref().filter(|ask| !ask.reply.is_closed()) {
+        let count = rt
+            .queued_asks
+            .iter()
+            .filter(|ask| !ask.reply.is_closed())
+            .count();
+        view.set_pending_approval_count(active.prompt_id, count);
+    }
+}
+
 pub(crate) fn queue_permission_ask(
     rt: &mut SessionRuntime,
     view: &mut dyn SessionView,
@@ -1465,12 +1476,14 @@ pub(crate) fn queue_permission_ask(
     }
     if rt.active_ask.is_some() {
         rt.queued_asks.push_back(ask);
+        sync_pending_approval_count(rt, view);
         return;
     }
     rt.set_guidance_editing_prompt(None);
     let cwd = rt.handle.cwd();
     show_queued_permission(view, Some(&ask), &cwd);
     rt.active_ask = Some(ask);
+    sync_pending_approval_count(rt, view);
 }
 
 pub(crate) fn promote_permission_ask(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
@@ -1483,6 +1496,7 @@ pub(crate) fn promote_permission_ask(rt: &mut SessionRuntime, view: &mut dyn Ses
         }
         show_queued_permission(view, Some(&next), &cwd);
         rt.active_ask = Some(next);
+        sync_pending_approval_count(rt, view);
         return;
     }
     view.set_permission_card(None);
@@ -1563,29 +1577,15 @@ pub(crate) fn cancel_all_question_asks(rt: &mut SessionRuntime, view: &mut dyn S
 
 pub(crate) fn settle_idle_permissions(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
     let dropped_active = take_closed_active(rt);
-    if dropped_active {
-        rt.set_guidance_editing_prompt(None);
-    }
-    drop_closed_queued(rt);
     if rt.active_ask.is_some() {
+        drop_closed_queued(rt);
+        sync_pending_approval_count(rt, view);
         return;
     }
     if !dropped_active && rt.queued_asks.is_empty() {
         return;
     }
-    let cwd = rt.handle.cwd();
-    while let Some(next) = rt.queued_asks.pop_front() {
-        if next.reply.is_closed() {
-            continue;
-        }
-        rt.set_guidance_editing_prompt(None);
-        show_queued_permission(view, Some(&next), &cwd);
-        rt.active_ask = Some(next);
-        return;
-    }
-    if dropped_active {
-        view.set_permission_card(None);
-    }
+    promote_permission_ask(rt, view);
 }
 
 fn drop_matching_permission_asks(
@@ -1612,6 +1612,8 @@ fn drop_matching_permission_asks(
     rt.queued_asks = kept;
     if dropped_active {
         promote_permission_ask(rt, view);
+    } else {
+        sync_pending_approval_count(rt, view);
     }
     dropped_active
 }

@@ -39,6 +39,145 @@ async fn drag_copy(
     );
 }
 
+fn completed_diff_view() -> (TuiView, Arc<MemoryClipboard>) {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let clipboard = MemoryClipboard::new();
+    v.set_clipboard(clipboard.clone());
+    let mut edit = crate::tui::render::retry_edit_display();
+    edit.path = "路径/e\u{301}.rs".into();
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "retry".into(),
+        name: "edit_file".into(),
+        summary: edit.path.clone(),
+        display: None,
+    });
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "retry".into(),
+        name: "edit_file".into(),
+        summary: edit.path.clone(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        preview: format!("updated {}", edit.path),
+        preview_truncated: false,
+        display: Some(tools::ToolDisplayData::Edit(edit)),
+    });
+    v.draw().unwrap();
+    (v, clipboard)
+}
+
+fn reversed_columns(v: &TuiView, row: u16) -> Vec<u16> {
+    // TestBackend stores a wide glyph's style on its leading cell.
+    let mut columns = Vec::new();
+    let mut x = 0;
+    while x < v.width {
+        let cell = &v.test_backend().buffer()[(x, row)];
+        let next = x + cell.symbol().width().max(1) as u16;
+        if cell.modifier.contains(Modifier::REVERSED) {
+            columns.extend(x..next);
+        }
+        x = next;
+    }
+    columns
+}
+
+#[tokio::test]
+async fn diff_selection_blank_number_drag_has_no_highlight_or_copy() {
+    let (mut v, clipboard) = completed_diff_view();
+    let (x, y) = locate(&v, "19     -");
+    v.handle_crossterm(mouse_down(x + 3, y));
+    v.handle_crossterm(mouse_drag(x + 5, y));
+    v.draw().unwrap();
+    let drag = v.transcript_selection().expect("active drag");
+    assert_eq!(v.scrollback.selected_text(drag), None);
+    assert!(reversed_columns(&v, y).is_empty());
+    v.handle_crossterm(mouse_up(x + 5, y));
+    assert!(v.transcript_selection().is_none());
+    assert!(clipboard.texts().is_empty());
+}
+
+#[tokio::test]
+async fn diff_selection_header_uses_byte_omissions_after_unicode_path() {
+    let (mut v, clipboard) = completed_diff_view();
+    let (stats, y) = locate(&v, "+2/-1");
+    let (start, _) = locate(&v, "Edit  路径");
+    let end = start + "Edit  路径/e\u{301}.rs".width() as u16;
+    v.handle_crossterm(mouse_down(stats, y));
+    v.handle_crossterm(mouse_drag(stats + 4, y));
+    v.draw().unwrap();
+    assert!(v.transcript_selection().is_some());
+    assert!(reversed_columns(&v, y).is_empty());
+    v.handle_crossterm(mouse_drag(start, y));
+    v.draw().unwrap();
+    assert_eq!(reversed_columns(&v, y), (start..end).collect::<Vec<_>>());
+    v.handle_crossterm(mouse_up(start, y));
+    wait_clipboard(&mut v, &clipboard, 1).await;
+    assert_eq!(clipboard.texts(), ["Edit  路径/e\u{301}.rs"]);
+
+    let id = tool_id(&v, "retry");
+    v.transcript.set_collapsed(id, true);
+    v.draw().unwrap();
+    let (stats, y) = locate(&v, "+2/-1");
+    v.handle_crossterm(mouse_down(start, y));
+    v.handle_crossterm(mouse_drag(stats + 4, y));
+    v.draw().unwrap();
+    assert_eq!(
+        reversed_columns(&v, y),
+        (start..end + 2).chain(stats..stats + 5).collect::<Vec<_>>()
+    );
+    v.handle_crossterm(mouse_up(stats + 4, y));
+    wait_clipboard(&mut v, &clipboard, 2).await;
+    assert_eq!(clipboard.texts()[1], "Edit  路径/e\u{301}.rs  +2/-1");
+}
+
+#[tokio::test]
+async fn diff_selection_keeps_disjoint_ranges_across_rows_in_both_directions() {
+    for reverse in [false, true] {
+        let (mut v, clipboard) = completed_diff_view();
+        let (x, y) = locate(&v, "19     -");
+        let (last, next) = locate(&v, "500");
+        let (old_end, _) = locate(&v, "400");
+        let (new_number, _) = locate(&v, "19 +");
+        let mut from = (x, y);
+        let mut to = (last + 2, next);
+        if reverse {
+            std::mem::swap(&mut from, &mut to);
+        }
+        drag_copy(
+            &mut v,
+            &clipboard,
+            from,
+            to,
+            "19 -     c >= 400\n19 +     c >= 500",
+        )
+        .await;
+        assert_eq!(
+            reversed_columns(&v, y),
+            (x..x + 2).chain(x + 6..old_end + 3).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            reversed_columns(&v, next),
+            (new_number..last + 3).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test]
+async fn diff_selection_double_click_on_omitted_space_does_not_copy_neighbor() {
+    let (mut v, clipboard) = completed_diff_view();
+    let (x, y) = locate(&v, "19     -");
+    let t = Instant::now();
+    click_at(&mut v, x + 3, y, t);
+    click_at(&mut v, x + 3, y, t + Duration::from_millis(60));
+    assert!(v.transcript_selection().is_none());
+    v.draw().unwrap();
+    assert!(reversed_columns(&v, y).is_empty());
+    assert!(clipboard.texts().is_empty());
+    click_at(&mut v, x, y, t + Duration::from_secs(1));
+    click_at(&mut v, x, y, t + Duration::from_millis(1060));
+    wait_clipboard(&mut v, &clipboard, 1).await;
+    assert_eq!(clipboard.texts(), ["19"]);
+}
+
 #[tokio::test]
 async fn copying_wrapped_edit_paths_preserves_spaces_and_directory_separators() {
     for n in [46, 47] {
