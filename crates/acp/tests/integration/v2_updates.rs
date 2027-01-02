@@ -1617,9 +1617,12 @@ async fn pressure_deadline_partial_permission_cleanup_is_bounded() {
 #[cfg(unix)]
 async fn retained_bash_output_in_this_process() {
     let lines = 1_500usize;
+    // This fixture measures foreground output under backpressure. A slow
+    // journal can take longer than the default 30 s promotion interval.
     let args = json!({
         "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(\"%04d\\n\" % i for i in range(1500)))'",
         "timeout": 180_000,
+        "block_until_ms": 180_000,
     });
     let scripts = Scripts::new(vec![vec![
         finish(
