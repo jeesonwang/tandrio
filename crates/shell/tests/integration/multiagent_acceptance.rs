@@ -15497,8 +15497,10 @@ async fn check_native_foreground_receipt(case: NativeForeground) {
     let command = if case == NativeForeground::ExitSeven {
         // Install the handler before publishing the marker. The real exit
         // status wins even when the host's stop triggered the exit.
+        // Block in the shell's own read. Waiting on an external sleep can
+        // defer the trap beyond the SIGTERM grace period on Linux.
         format!(
-            "trap 'exit 7' TERM; ps -o pgid= -p $$ > '{}'; while :; do sleep 1; done",
+            "mkfifo hold && exec 3<>hold || exit 1; trap 'exit 7' TERM; echo $$ > '{}'; read -r line <&3",
             marker.display()
         )
     } else {

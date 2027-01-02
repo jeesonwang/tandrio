@@ -525,23 +525,31 @@ async fn headless_waits_for_session_shutdown_and_sets_exit_code_1_on_cleanup_unc
     )
     .await;
     let tasks = handle.tasks().expect("tasks registry");
-    let task_id = tasks.insert_test_task(
-        "sleep 100",
-        Arc::new(std::sync::Mutex::new(String::new())),
-        tools::TaskStatus::Running,
-    );
-    tasks.mark_cleanup_unconfirmed(&task_id);
-
+    // Isolate shutdown failure from the turn's terminal-delivery gate.
+    // A cleanup failure known before completion would reject the answer.
+    let mut task_id = None;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let code = run_headless(
+    let code = run_headless_with_event_observer(
         handle,
         "run".into(),
         &mut stdout,
         &mut stderr,
         CancellationToken::new(),
+        |event| {
+            if matches!(event, SessionEvent::TurnEnded { .. }) && task_id.is_none() {
+                let id = tasks.insert_test_task(
+                    "sleep 100",
+                    Arc::new(std::sync::Mutex::new(String::new())),
+                    tools::TaskStatus::Running,
+                );
+                tasks.mark_cleanup_unconfirmed(&id);
+                task_id = Some(id);
+            }
+        },
     )
     .await;
+    let task_id = task_id.expect("shutdown fault injected after turn completion");
     assert_eq!(
         code, 1,
         "exit code 0 must map to 1 when cleanup_unconfirmed is non-empty"
